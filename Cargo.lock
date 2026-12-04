@@ -1658,7 +1658,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "ondadb"
 version = "0.9.1"
-source = "git+https://github.com/yannick/ondadb.git?rev=72e043084c674316dc5a79929eed13f63e1af566#72e043084c674316dc5a79929eed13f63e1af566"
+source = "git+https://github.com/yannick/ondadb.git?rev=0112817da4dd0723649eed2188c29025521074d7#0112817da4dd0723649eed2188c29025521074d7"
 dependencies = [
  "crc32fast",
  "crossbeam-channel",
