@@ -458,6 +458,41 @@ impl Store {
             "MAREKVS_FINISH_COMPACTIONS_ON_CLOSE",
             opts.finish_compactions_on_close,
         );
+        // ondaDB 0.10 moved to format epoch 1, which a 0.9 binary cannot read.
+        // A 0.9 database (marekvs <= 0.3.6) is rebuilt next to itself on its
+        // first open, verified, swapped in by rename, and the old directory is
+        // kept as `<data_dir>/.db.pre-yolo-<nonce>` — the only way back. The
+        // rebuild needs the database's size again in free space and the kept
+        // backup holds it until an operator deletes it, so all three choices
+        // are the operator's: `forbid` refuses to start instead of converting,
+        // `counts` skips the entry-by-entry compare, and keep-backup `0`
+        // deletes the old directory once the new one has opened.
+        opts.format_upgrade = match std::env::var("MAREKVS_FORMAT_UPGRADE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            None | Some("") | Some("auto") => ondadb::FormatUpgrade::Auto,
+            Some("forbid") => ondadb::FormatUpgrade::Forbid,
+            Some(other) => {
+                anyhow::bail!("MAREKVS_FORMAT_UPGRADE must be `auto` or `forbid` (got {other:?})")
+            }
+        };
+        opts.format_upgrade_verify = match std::env::var("MAREKVS_FORMAT_UPGRADE_VERIFY")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            None | Some("") | Some("scan") => ondadb::FormatUpgradeVerify::Scan,
+            Some("counts") => ondadb::FormatUpgradeVerify::Counts,
+            Some(other) => anyhow::bail!(
+                "MAREKVS_FORMAT_UPGRADE_VERIFY must be `scan` or `counts` (got {other:?})"
+            ),
+        };
+        opts.format_upgrade_keep_backup = env_bool(
+            "MAREKVS_FORMAT_UPGRADE_KEEP_BACKUP",
+            opts.format_upgrade_keep_backup,
+        );
         tracing::info!(
             block_cache_bytes = opts.block_cache_size,
             max_open_readers = opts.max_open_readers,
@@ -470,6 +505,13 @@ impl Store {
             "ondaDB options"
         );
         let db = DB::open(opts)?;
+        if let Some(report) = db.last_format_upgrade() {
+            tracing::warn!(
+                report = ?report,
+                "ondaDB database upgraded from the 0.9 format to epoch 1; \
+                 marekvs <= 0.3.6 can no longer open it"
+            );
+        }
         // Range deletes (ondaDB 0.9.0 feature 1.2) back the cold-partition
         // purge: a rebalance drops this node's copy of an un-owned partition
         // with one record over `[pid, pid+1)` instead of a scan plus a
@@ -526,6 +568,11 @@ impl Store {
         let cf_config = move || ColumnFamilyConfig {
             sync_mode: cfg.sync_mode,
             compression: Compression::Lz4,
+            // ondaDB 0.10 defaults new families to graduated codecs (L0 raw,
+            // L1 LZ4, L2+ Zstd), and a non-empty per-level list overrides
+            // `compression`. Empty keeps LZ4 at every level, which is what
+            // every existing family already persists.
+            compression_per_level: Vec::new(),
             periodic_compaction_interval: periodic,
             enable_prefix_delta_keys: prefix_delta,
             max_cached_vlog_value_bytes: vlog_cache,
