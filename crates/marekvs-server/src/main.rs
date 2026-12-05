@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use marekvs_cluster::{Cluster, ClusterConfig, NodePhase};
+use marekvs_engine::backup::restore::{self, RestoreMode};
+use marekvs_engine::backup::BackupConfig;
 use marekvs_engine::store::{Store, StoreConfig};
 use marekvs_engine::{Engine, Session};
 use marekvs_repl::ReplEngine;
@@ -123,6 +125,37 @@ async fn main() -> anyhow::Result<()> {
         "marekvs starting"
     );
 
+    // Backups (plan 01): parsed before anything touches the data directory, so
+    // a bad MAREKVS_BACKUP_URL fails the start instead of the first backup.
+    let backup_cfg = BackupConfig::from_env(node_id)?;
+    if backup_cfg.is_some() {
+        prepare_scratch_dir(std::path::Path::new(&data_dir))?;
+    }
+    // Restore start-up mode: download a backup into an empty data directory
+    // before the store opens it. Blocking (the S3 client owns its own runtime).
+    if let Some(cfg) = backup_cfg.clone() {
+        if let Some(req) = cfg.restore.clone() {
+            if req.mode == RestoreMode::Cluster {
+                tracing::warn!(
+                    "MAREKVS_RESTORE_MODE=cluster: this node will rejoin as an authority. \
+                     Only correct when EVERY node of the cluster is being restored together; \
+                     a single node restored this way into a live cluster can resurrect deletes"
+                );
+            }
+            let dir = std::path::PathBuf::from(&data_dir);
+            let outcome =
+                tokio::task::spawn_blocking(move || restore::restore_if_requested(&cfg, &dir))
+                    .await??;
+            if let restore::RestoreOutcome::Restored { generation, .. } = &outcome {
+                tracing::info!(generation, "data directory restored from backup");
+            }
+            if req.only {
+                tracing::info!(?outcome, "MAREKVS_RESTORE_ONLY: exiting without serving");
+                return Ok(());
+            }
+        }
+    }
+
     // Storage + engine.
     let mut store_cfg = StoreConfig {
         data_dir,
@@ -163,6 +196,22 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let engine = Engine::new(store.clone());
+    if let Some(cfg) = backup_cfg {
+        tracing::info!(
+            destination = %cfg.target.describe(),
+            prefix = cfg.node_prefix(),
+            interval_secs = cfg.interval.as_secs(),
+            full_interval_secs = cfg.full_interval.as_secs(),
+            retain_generations = cfg.retain_generations,
+            "backups enabled"
+        );
+        engine.backup.configure(cfg, &store.data_dir);
+    }
+    if let Some(m) = &store.restored {
+        engine
+            .backup
+            .mark_restored(m.completed_unix_ms.unwrap_or(m.started_unix_ms));
+    }
     // Binding/descriptor warmer (design/17 availability): pull the hidden
     // registry records + compiled pools onto THIS node while the mesh is
     // healthy, so typed writes keep working here through partitions.
@@ -253,6 +302,32 @@ async fn main() -> anyhow::Result<()> {
         }));
     }
 
+    // Placement at a backup's cut, recorded in its catalog for restore
+    // pre-checks and for bootstrap-from-checkpoint (plan 02); `serving` gates
+    // scheduled backups.
+    {
+        let cluster = cluster.clone();
+        let metrics_engine = engine.clone();
+        engine.backup.set_cluster_snapshot(Arc::new(move || {
+            let view = cluster.view();
+            marekvs_engine::backup::catalog::ClusterSnapshot {
+                replicas_n: cluster.replicas_n,
+                members: view
+                    .members
+                    .iter()
+                    .map(|m| marekvs_engine::backup::catalog::MemberRec {
+                        node: m.node,
+                        zone: m.zone.clone(),
+                        phase: m.phase.as_str().to_string(),
+                    })
+                    .collect(),
+                owned_pids: cluster.owned_pids(),
+                serving: cluster.phase() == NodePhase::Active
+                    && metrics_engine.metrics.rejoin_active.get() == 0,
+            }
+        }));
+    }
+
     // CLUSTER SLOTS/NODES topology provider (design/15).
     {
         let cluster = cluster.clone();
@@ -337,6 +412,10 @@ async fn main() -> anyhow::Result<()> {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            // A running backup uploads from the database about to close and
+            // holds its deletion pause: cancel it first. Bounded, like the
+            // close, by the pod's termination grace period.
+            engine.backup.shutdown(Duration::from_secs(10)).await;
             close_storage(&engine).await;
             std::process::exit(0);
         });
@@ -391,6 +470,9 @@ async fn main() -> anyhow::Result<()> {
         // in marekvs-repl on why an eager per-pid AE kick was reverted.
     }
 
+    // Scheduled backups (no-op unless MAREKVS_BACKUP_INTERVAL_SECS > 0).
+    marekvs_engine::backup::spawn_scheduler(engine.clone());
+
     // RESP frontend — only after Active (readiness = port open).
     let listener = TcpListener::bind(resp_addr).await?;
     engine
@@ -416,6 +498,33 @@ async fn main() -> anyhow::Result<()> {
             engine.metrics.connections_closed_total.inc();
         });
     }
+}
+
+/// Point `TMPDIR` at `<data_dir>/tmp` (unless the operator set it) and clear
+/// what a crashed backup left there.
+///
+/// ondaDB stages an object-store checkpoint's MANIFEST in the system temp
+/// directory, and the production image has no `/tmp` and a root filesystem the
+/// server's uid cannot write, so without this every backup fails before its
+/// first upload.
+fn prepare_scratch_dir(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    if std::env::var_os("TMPDIR").is_some() {
+        return Ok(());
+    }
+    let dir = marekvs_engine::backup::target::scratch_dir(data_dir);
+    std::fs::create_dir_all(&dir)?;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with("ondadb-") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    // Single-threaded so far as the environment is concerned: nothing has
+    // read TMPDIR yet, and no other thread writes the environment.
+    std::env::set_var("TMPDIR", &dir);
+    tracing::info!(tmpdir = %dir.display(), "TMPDIR set for backup staging");
+    Ok(())
 }
 
 /// Batchable = parallel-safe data command (see `Engine::parallel_safe`).
