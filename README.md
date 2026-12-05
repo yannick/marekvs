@@ -212,6 +212,9 @@ and they move with ondaDB releases. Defaults below are ondaDB 0.8.0's.
 | `MAREKVS_BACKGROUND_IO_BURST_BYTES` | `0` (off) | burst allowance for the above |
 | `MAREKVS_OBSOLETE_DELETE_BPS` | `0` (off) | ceiling on the paced obsolete-file deletion worker |
 | `MAREKVS_VLOG_VALUE_CACHE_BYTES` | `0` (off) | cache decoded vlog values; values above `klog_value_threshold` (512 B) live there |
+| `MAREKVS_FORMAT_UPGRADE` | `auto` | what to do with a database written by marekvs ≤ 0.3.6 (ondaDB 0.9 format): `auto` converts it on start, `forbid` refuses to start |
+| `MAREKVS_FORMAT_UPGRADE_VERIFY` | `scan` | how the conversion is checked before it is swapped in: `scan` compares every entry, `counts` only entry counts and the highest sequence |
+| `MAREKVS_FORMAT_UPGRADE_KEEP_BACKUP` | `1` | keep the old database as `<data_dir>/.db.pre-yolo-<nonce>` after the conversion; `0` deletes it once the new one has opened |
 
 Reader memory is the one to watch: before ondaDB 0.7 it was unbounded and grew
 with *total stored bytes* rather than working set. `marekvs_db_reader_resident_bytes`
