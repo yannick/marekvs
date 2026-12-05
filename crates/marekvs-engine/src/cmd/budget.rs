@@ -637,8 +637,16 @@ pub(crate) fn grant_local(
 /// Boot grant-fence (design/13 fix 4): a fresh-epoch node (empty data dir)
 /// may hold none of the grants its earlier incarnation acked — it must merge
 /// its own slot/token records back from a home replica before granting.
+///
+/// A store restored from a backup (plan 01) is fenced the same way: it keeps
+/// its epoch (the data directory is not empty), but every grant acked after
+/// the backup's cut is missing locally.
+pub fn grant_fence_required(engine: &Engine) -> bool {
+    engine.store.epoch_fresh || engine.store.restored.is_some()
+}
+
 async fn ensure_grant_ready(engine: &Arc<Engine>, key: &[u8]) -> Result<(), BudgetErr> {
-    if !engine.store.epoch_fresh {
+    if !grant_fence_required(engine) {
         return Ok(());
     }
     if engine.budget_grant_ready.lock().contains(key) {

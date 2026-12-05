@@ -635,6 +635,8 @@ static TABLE: &[CommandDoc] = &[
         &[arg("host", "string"), arg("port", "string")]),
     with_args(cmd("shutdown", -1, &["admin", "noscript", "loading", "stale"], 0, 0, 0, "Shuts down the server.", "1.0.0", "server"),
         &[Arg { optional: true, ..arg("nosave-save", "string") }]),
+    with_args(cmd("backup", -1, &["admin", "noscript", "loading", "stale"], 0, 0, 0, "Starts, inspects, lists or aborts this node's online backup to the configured object store (marekvs).", "0.5.0", "server"),
+        &[Arg { optional: true, ..arg("subcommand", "string") }]),
     with_args(cmd("debug", -2, &["admin", "noscript", "loading", "stale"], 0, 0, 0, "A container for debugging commands.", "1.0.0", "server"),
         &[arg("subcommand", "string")]),
 

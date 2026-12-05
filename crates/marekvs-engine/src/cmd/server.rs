@@ -426,6 +426,9 @@ pub async fn info(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             .unwrap_or_else(|| "cluster_enabled:0\r\n".to_string());
         out.push_str(&format!("# Cluster\r\n{cluster}\r\n"));
     }
+    if want("backup") {
+        out.push_str(&backup_info(engine));
+    }
     if want("keyspace") {
         let stats = keyspace_stats(engine).await;
         out.push_str("# Keyspace\r\n");
@@ -726,4 +729,100 @@ pub async fn debug(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         }
     }
     Reply::ok()
+}
+
+/// `BACKUP [FULL] | STATUS | LIST | ABORT` (plan 01): node-local online
+/// backups to the object store configured by `MAREKVS_BACKUP_URL`.
+pub async fn backup(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
+    let sub = args
+        .get(1)
+        .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase());
+    match (sub.as_deref(), args.len()) {
+        (None, 1) | (Some("FULL"), 2) => match crate::backup::start(engine, sub.is_some()) {
+            Ok(id) => Reply::Bulk(id.into_bytes()),
+            Err(e) => Reply::err(e.to_string()),
+        },
+        (Some("STATUS"), 2) => {
+            let st = engine.backup.status(&engine.store.db, engine.store.epoch);
+            Reply::Map(
+                st.fields()
+                    .into_iter()
+                    .map(|(k, v)| {
+                        (
+                            Reply::Bulk(k.as_bytes().to_vec()),
+                            Reply::Bulk(v.into_bytes()),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        (Some("ABORT"), 2) => {
+            if engine.backup.config().is_none() {
+                return Reply::err(crate::backup::StartError::NotConfigured.to_string());
+            }
+            if engine.backup.abort("BACKUP ABORT") {
+                Reply::ok()
+            } else {
+                Reply::err("ERR no backup in progress")
+            }
+        }
+        (Some("LIST"), 2) => match crate::backup::list(engine).await {
+            Ok(entries) => Reply::Array(
+                entries
+                    .into_iter()
+                    .map(|e| {
+                        let mut kv: Vec<(&str, String)> = vec![
+                            ("generation", e.info.name.clone()),
+                            ("restorable", u8::from(e.info.complete).to_string()),
+                            ("current", u8::from(e.current).to_string()),
+                        ];
+                        if let Some(s) = &e.sidecar {
+                            kv.extend([
+                                ("sequence", s.sequence.to_string()),
+                                ("kind", s.kind.clone()),
+                                ("cut_unix_ms", s.cut_unix_ms.to_string()),
+                                ("completed_unix_ms", s.completed_unix_ms.to_string()),
+                                ("objects", s.objects.to_string()),
+                                ("total_bytes", s.total_bytes.to_string()),
+                                ("marekvs_version", s.marekvs_version.clone()),
+                            ]);
+                        }
+                        Reply::Map(
+                            kv.into_iter()
+                                .map(|(k, v)| {
+                                    (
+                                        Reply::Bulk(k.as_bytes().to_vec()),
+                                        Reply::Bulk(v.into_bytes()),
+                                    )
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            ),
+            Err(e) => Reply::err(format!("ERR {e:#}")),
+        },
+        _ => Reply::err(
+            "ERR syntax error: BACKUP [FULL] | BACKUP STATUS | BACKUP LIST | BACKUP ABORT",
+        ),
+    }
+}
+
+/// `INFO backup` lines.
+pub(crate) fn backup_info(engine: &Arc<Engine>) -> String {
+    let st = engine.backup.status(&engine.store.db, engine.store.epoch);
+    let mut out = String::from("# Backup\r\n");
+    for (k, v) in st.fields() {
+        // INFO values are single-line; error texts may carry anything.
+        let v: String = v
+            .chars()
+            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .collect();
+        out.push_str(&format!("backup_{k}:{v}\r\n"));
+    }
+    out.push_str(&format!(
+        "backup_restored_timestamp_seconds:{}\r\n\r\n",
+        engine.backup.metrics.restored_timestamp_seconds.get()
+    ));
+    out
 }
