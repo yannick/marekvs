@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+# Object-store (S3) backup destinations (`MAREKVS_BACKUP_URL=s3://...`). Pulls
+# in rust-s3, hyper and a TLS stack through ondaDB. Without it only `file://`
+# destinations are accepted and an `s3://` URL is a start-up error.
+s3 = ["ondadb/s3"]
+
 [dependencies]
 marekvs-core.workspace = true
 marekvs-diff.workspace = true

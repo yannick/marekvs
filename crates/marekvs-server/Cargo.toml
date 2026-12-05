@@ -8,6 +8,12 @@ rust-version.workspace = true
 name = "marekvs-server"
 path = "src/main.rs"
 
+[features]
+# On by default so the released image has one flavour (plan 01, decision 2).
+# `--no-default-features` builds a server without the S3/TLS dependency tree.
+default = ["s3"]
+s3 = ["marekvs-engine/s3"]
+
 [dependencies]
 marekvs-core.workspace = true
 marekvs-resp.workspace = true
