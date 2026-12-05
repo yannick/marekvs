@@ -174,8 +174,8 @@ has open, and refuses a directory holding both layouts. **Rolling back** to
 one level first; an older binary would otherwise start with an empty database.
 ```
 
-```note title="On-disk format upgrade (ondaDB 0.20)"
-marekvs ≤ 0.3.6 ran ondaDB 0.9. From the next release it runs ondaDB 0.20,
+```note title="On-disk format upgrade (ondaDB 0.23)"
+marekvs ≤ 0.3.6 ran ondaDB 0.9. From the next release it runs ondaDB 0.23,
 whose on-disk format (yoloDB format epoch 1) a 0.9 binary cannot read. On its
 first start over an older data directory the node **rebuilds the database**
 into `$MAREKVS_DATA_DIR/.db.yolo-upgrade-<nonce>`, verifies it against the
@@ -196,6 +196,14 @@ rolled back by the next start, and the original is never written to.
   database, `MAREKVS_FORMAT_UPGRADE_VERIFY=counts` skips the entry-by-entry
   compare, `MAREKVS_FORMAT_UPGRADE_KEEP_BACKUP=0` deletes the backup once the
   upgraded database has opened.
+- **Deadline:** ondaDB 0.28 removes the 0.9 readers. Every data directory,
+  including nodes that were offline and archived volumes, must have been
+  started once on a marekvs built on ondaDB 0.10–0.27 before marekvs moves
+  past that. An upgraded `db/MANIFEST` starts with `YOLODBMF`, an old one with
+  `FMVW`.
+- **Keys deleted before the upgrade** that ondaDB 0.9 had already brought back
+  (a tombstone dropped by a racing compaction) stay back; the upgrade stops
+  new ones.
 ```
 
 ```note title="Licensing"

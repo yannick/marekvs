@@ -1691,8 +1691,8 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "ondadb"
-version = "0.20.1"
-source = "git+https://github.com/yannick/ondadb.git?rev=3c988bbd65750473350bfb067aad7d78c00705c4#3c988bbd65750473350bfb067aad7d78c00705c4"
+version = "0.23.0"
+source = "git+https://github.com/yannick/ondadb.git?tag=v0.23.0#ba891d5b365083e6b7efdc782e96908cfd48ce65"
 dependencies = [
  "brotli-decompressor",
  "crc32c",
