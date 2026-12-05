@@ -17,7 +17,7 @@ use marekvs_cluster::{Cluster, NodePhase};
 use marekvs_core::envelope::Envelope;
 use marekvs_core::ikey::{self, Pid};
 use marekvs_core::NodeId;
-use marekvs_engine::store::{self, Store};
+use marekvs_engine::store::{self, disk_min_avail_bytes, disk_water_marks, Store};
 use marekvs_engine::{BudgetErr, BudgetGrant, BudgetPeer, Engine, ReadThrough};
 use marekvs_proto::{BudgetErrKind, BudgetGrantWire, BudgetTokenId, PeerMsg, ReplBatch, ReplOp};
 use mesh::Mesh;
@@ -157,6 +157,8 @@ const JOIN_PENDING_KEY: &[u8] = b"join:pending";
 /// measuring downtime from the PRE-death timestamp or the restart would
 /// skip the rejoin.
 const ALIVE_LAST_KEY: &[u8] = b"alive:last";
+/// Meta key: the replication ring's persisted high-water sequence.
+const RING_HW_KEY: &[u8] = b"ring:hw";
 
 /// gc_grace pull-only rejoin (assessment Tier-1 #3, Cassandra's oldest
 /// rule): a node down longer than gc_grace may hold live records whose
@@ -171,6 +173,107 @@ struct RejoinState {
     /// Scope resolved (requires a view with ≥1 Active other member).
     scoped: bool,
     unsynced: HashSet<Pid>,
+    /// Node-mode restore of a backup older than gc_grace (plan 01): when the
+    /// scope is resolved, drop every partition this node does not own in the
+    /// current view first. The rejoin only syncs home partitions, and the
+    /// stranded-record exchange would otherwise offer the backup's copies of
+    /// partitions that moved away since the backup — including records whose
+    /// tombstones the cluster has purged — back to their owners.
+    purge_non_owned: bool,
+}
+
+/// Range-delete every partition outside `owned` that holds data. Returns
+/// (partitions dropped, partitions that failed).
+async fn purge_partitions_except(store: &Arc<Store>, owned: &[Pid]) -> (u32, u32) {
+    let owned: HashSet<Pid> = owned.iter().copied().collect();
+    let (mut purged, mut failed) = (0u32, 0u32);
+    for pid in 0..marekvs_core::PARTITIONS as Pid {
+        if owned.contains(&pid) {
+            continue;
+        }
+        let outcome = store
+            .run(pid, move |ctx| -> anyhow::Result<bool> {
+                if !store::partition_has_data(ctx, pid)? {
+                    return Ok(false);
+                }
+                store::delete_partition_range(ctx, pid)?;
+                Ok(true)
+            })
+            .await;
+        match outcome {
+            Ok(true) => purged += 1,
+            Ok(false) => {}
+            Err(e) => {
+                failed += 1;
+                tracing::error!(pid, error = %e, "restore: dropping a non-owned partition failed");
+            }
+        }
+    }
+    (purged, failed)
+}
+
+/// Rollback repairs for a data directory restored from a backup (plan 01),
+/// applied before the ring high-water mark and the liveness heartbeat are
+/// read.
+///
+/// - `ring:hw` rises to at least wall-clock microseconds. The restored value
+///   is the backup's; restarting the ring just above it would put this node's
+///   sequence space below the cursors its peers still hold from before the
+///   failure, and the pump would ship nothing until the sequence passed them.
+///   Microseconds are far above any real op count and stay monotonic across
+///   repeated restores.
+/// - `cluster` mode sets `alive:last` to now: every node was restored, so the
+///   cohort must not run the gc_grace pull-only rejoin, in which the first
+///   node to go Active becomes the sync source and the others drop whatever
+///   it lacks. `node` mode keeps the backup's value, so a backup older than
+///   gc_grace rejoins pull-only against live peers.
+///
+/// Idempotent: the marker stays until the node has finished joining, and a
+/// restart before then applies the same repairs again.
+async fn apply_restore_repairs(store: &Arc<Store>) {
+    let Some(marker) = store.restored.clone() else {
+        return;
+    };
+    let cluster_mode = marker.mode == marekvs_engine::backup::restore::RestoreMode::Cluster;
+    let result = store
+        .run(0, move |ctx| -> Result<(u64, u64), ondadb::OndaError> {
+            let restored_hw = match ctx.db.get(&ctx.meta, RING_HW_KEY) {
+                Ok(v) if v.len() == 8 => u64::from_be_bytes(v.as_slice().try_into().unwrap()),
+                _ => 0,
+            };
+            let now = store::now_ms();
+            let hw = restored_hw.max(now.saturating_mul(1000));
+            ctx.db
+                .put(&ctx.meta, RING_HW_KEY, &hw.to_be_bytes(), Duration::ZERO)?;
+            if cluster_mode {
+                ctx.db.put(
+                    &ctx.meta,
+                    ALIVE_LAST_KEY,
+                    &now.to_be_bytes(),
+                    Duration::ZERO,
+                )?;
+            }
+            Ok((restored_hw, hw))
+        })
+        .await;
+    // Durable before anything is replicated from the new sequence space.
+    // Synced off the shard thread (see the alive:last heartbeat).
+    let db = store.db.clone();
+    let synced = tokio::task::spawn_blocking(move || db.sync_wal()).await;
+    match (result, synced) {
+        (Ok((from, to)), Ok(Ok(()))) => tracing::warn!(
+            generation = marker.generation,
+            mode = marker.mode.as_str(),
+            ring_hw_restored = from,
+            ring_hw = to,
+            alive_reset = cluster_mode,
+            "applied restore repairs"
+        ),
+        (r, s) => panic!(
+            "cannot apply the restore repairs to the meta family ({r:?}, {s:?}); refusing \
+             to start replication from a rolled-back sequence space"
+        ),
+    }
 }
 
 /// Join-gate state (design/06 §Join): a node holds phase Joining — invisible
@@ -233,42 +336,6 @@ fn join_ready(
         return cold_settled;
     }
     true
-}
-
-/// Disk write-stop thresholds: (high, low) used-percent, with hysteresis so
-/// the guard cannot flap at the boundary. `low` is clamped below `high`.
-fn disk_water_marks() -> (u8, u8) {
-    static V: OnceLock<(u8, u8)> = OnceLock::new();
-    *V.get_or_init(|| {
-        let pct = |name: &str, default: u8| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.parse::<u8>().ok())
-                .filter(|&v| v > 0 && v <= 100)
-                .unwrap_or(default)
-        };
-        let high = pct("MAREKVS_DISK_HIGH_WATER_PCT", 90);
-        let low = pct("MAREKVS_DISK_LOW_WATER_PCT", 85).min(high.saturating_sub(1));
-        (high, low)
-    })
-}
-
-/// Absolute-headroom gate for the write stop: percent alone misfires on a
-/// SHARED filesystem (a dev Docker VM disk routinely runs >90% used while
-/// tens of GB remain). ENOSPC is about absolute bytes, so the stop engages
-/// only when the percent threshold is crossed AND available space is below
-/// this floor. Dedicated volumes (k8s PVCs, the chaos tmpfs) are small
-/// enough that the floor is naturally breached at high-water.
-fn disk_min_avail_bytes() -> u64 {
-    static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("MAREKVS_DISK_MIN_AVAIL_MB")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(1024)
-            * 1024
-            * 1024
-    })
 }
 
 /// Compaction-debt write-stop thresholds in bytes: (high, low), with the same
@@ -694,13 +761,16 @@ impl ReplEngine {
             )),
             Some(engine.metrics.mesh_conn_timeouts_total.clone()),
         );
+        // A restored data directory is a rollback: repair the replication
+        // state it carries before anything below reads it.
+        apply_restore_repairs(&store).await;
         // Resume the ring seq space ABOVE anything consumers may have seen
         // from a previous incarnation (see Ring::new_starting_at). The jump
         // covers ops pushed after the last high-water persist.
         let ring_hw = {
             let store = store.clone();
             store
-                .run(0, |ctx| match ctx.db.get(&ctx.meta, b"ring:hw") {
+                .run(0, |ctx| match ctx.db.get(&ctx.meta, RING_HW_KEY) {
                     Ok(v) if v.len() == 8 => u64::from_be_bytes(v.as_slice().try_into().unwrap()),
                     _ => 0,
                 })
@@ -794,6 +864,10 @@ impl ReplEngine {
                 active: rejoin_needed,
                 scoped: false,
                 unsynced: HashSet::new(),
+                purge_non_owned: rejoin_needed
+                    && store.restored.as_ref().is_some_and(|m| {
+                        m.mode == marekvs_engine::backup::restore::RestoreMode::Node
+                    }),
             }),
             streams_served: Mutex::new(HashMap::new()),
             ae_roots: Mutex::new(HashMap::new()),
@@ -1055,6 +1129,12 @@ impl ReplEngine {
             .set(ranges.range_fragment_cache_builds as i64);
         m.db_range_fragment_cache_hits
             .set(ranges.range_fragment_cache_hits as i64);
+        // Backups hold ondaDB's deletion pause for their whole upload.
+        m.db_deletions_paused.set(ranges.deletions_paused as i64);
+        m.db_deletions_queued.set(ranges.deletions_queued as i64);
+        self.engine
+            .backup
+            .refresh_gauges(&self.store.db, self.store.epoch);
         m.db_excised_tables.set(cf.excised_tables as i64);
         m.db_excised_bytes.set(cf.excised_bytes as i64);
         m.db_periodic_compactions
@@ -1439,6 +1519,9 @@ impl ReplEngine {
                 let _ = ctx.db.delete(&ctx.meta, JOIN_PENDING_KEY);
             })
             .await;
+        // A restored node has now rejoined: its repairs are applied and its
+        // rejoin (if any) finished, so a later restart is an ordinary one.
+        self.store.clear_restore_marker();
     }
 
     // NOTE: writes committed on donors between a pid's bootstrap scan and
@@ -1485,10 +1568,14 @@ impl ReplEngine {
                         }
                         continue;
                     }
+                    let future_owned = self.cluster.future_owned_pids();
+                    if self.rejoin.lock().purge_non_owned {
+                        self.purge_non_owned_after_restore(&future_owned).await;
+                    }
                     // Scope: home partitions with local data need a full
                     // sync; empty ones take the normal bootstrap gate.
                     let mut unsynced: HashSet<Pid> = HashSet::new();
-                    for pid in self.cluster.future_owned_pids() {
+                    for pid in future_owned {
                         // Err = we could not read the partition. Scope it in:
                         // syncing a partition that turns out to be empty costs
                         // one round, while skipping one that holds data leaves
@@ -1560,6 +1647,24 @@ impl ReplEngine {
                 }
             }
         });
+    }
+
+    /// Node-mode restore of a backup older than gc_grace: range-delete every
+    /// partition outside `owned` (see `RejoinState::purge_non_owned`). Runs
+    /// once, while the node is still Joining and before the stranded-record
+    /// exchange can see the data.
+    async fn purge_non_owned_after_restore(&self, owned: &[Pid]) {
+        let (purged, failed) = purge_partitions_except(&self.store, owned).await;
+        if failed == 0 {
+            self.rejoin.lock().purge_non_owned = false;
+        }
+        tracing::warn!(
+            purged,
+            failed,
+            owned = owned.len(),
+            "restore (node mode, backup older than gc_grace): dropped partitions this \
+             node no longer owns"
+        );
     }
 
     fn finish_rejoin(&self) {
@@ -1900,7 +2005,7 @@ impl ReplEngine {
                         .run(0, move |ctx| {
                             let _ = ctx.db.put(
                                 &ctx.meta,
-                                b"ring:hw",
+                                RING_HW_KEY,
                                 &last.to_be_bytes(),
                                 Duration::ZERO,
                             );
@@ -3722,5 +3827,128 @@ mod cold_proof_protocol_tests {
         assert!(second.take(7, 2, old).is_none());
         second.boot = None;
         assert!(second.issue(8, 2, 1, 0, 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod restore_repair_tests {
+    use super::*;
+    use marekvs_engine::backup::restore::{RestoreMarker, RestoreMode};
+
+    fn open(dir: &std::path::Path) -> Arc<Store> {
+        Store::open(&store::StoreConfig {
+            data_dir: dir.to_string_lossy().into_owned(),
+            node_id: 1,
+            shard_threads: 2,
+            sync_mode: ondadb::SyncMode::Interval,
+        })
+        .unwrap()
+    }
+
+    fn meta_u64(store: &Store, key: &[u8]) -> u64 {
+        let v = store.db.get(&store.meta, key).unwrap();
+        u64::from_be_bytes(v.as_slice().try_into().unwrap())
+    }
+
+    /// A store whose meta carries pre-failure replication state, reopened as
+    /// restored in `mode`.
+    fn restored(dir: &std::path::Path, mode: RestoreMode) -> Arc<Store> {
+        {
+            let s = open(dir);
+            s.db.put(&s.meta, RING_HW_KEY, &5u64.to_be_bytes(), Duration::ZERO)
+                .unwrap();
+            s.db.put(
+                &s.meta,
+                ALIVE_LAST_KEY,
+                &123u64.to_be_bytes(),
+                Duration::ZERO,
+            )
+            .unwrap();
+        }
+        let marker = RestoreMarker {
+            format: 1,
+            mode,
+            generation: "gen-20261206T000000Z".into(),
+            sequence: Some(0),
+            source_cut_unix_ms: Some(1),
+            started_unix_ms: 2,
+            completed_unix_ms: Some(3),
+        };
+        std::fs::write(
+            marekvs_engine::backup::restore::marker_path(dir),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+        let s = open(dir);
+        assert_eq!(s.restored.as_ref().unwrap().mode, mode);
+        s
+    }
+
+    #[tokio::test]
+    async fn node_mode_raises_the_ring_and_keeps_the_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = restored(dir.path(), RestoreMode::Node);
+        let before = store::now_ms() * 1000;
+        apply_restore_repairs(&s).await;
+        let hw = meta_u64(&s, RING_HW_KEY);
+        assert!(
+            hw >= before,
+            "ring:hw {hw} not raised above wall-clock µs {before}"
+        );
+        assert_eq!(
+            meta_u64(&s, ALIVE_LAST_KEY),
+            123,
+            "node mode keeps alive:last"
+        );
+        // Idempotent and monotonic across a second application.
+        apply_restore_repairs(&s).await;
+        assert!(meta_u64(&s, RING_HW_KEY) >= hw);
+    }
+
+    #[tokio::test]
+    async fn cluster_mode_resets_the_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = restored(dir.path(), RestoreMode::Cluster);
+        let before = store::now_ms();
+        apply_restore_repairs(&s).await;
+        assert!(meta_u64(&s, ALIVE_LAST_KEY) >= before);
+        assert!(meta_u64(&s, RING_HW_KEY) >= before * 1000);
+    }
+
+    #[tokio::test]
+    async fn not_restored_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        s.db.put(&s.meta, RING_HW_KEY, &5u64.to_be_bytes(), Duration::ZERO)
+            .unwrap();
+        apply_restore_repairs(&s).await;
+        assert_eq!(meta_u64(&s, RING_HW_KEY), 5);
+    }
+
+    #[tokio::test]
+    async fn purge_keeps_only_owned_partitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        let key = |pid: Pid| {
+            let mut k = ikey::string_key(b"restore");
+            k[..2].copy_from_slice(&pid.to_be_bytes());
+            k
+        };
+        for pid in [1u16, 2, 3, 4095] {
+            let k = key(pid);
+            s.run(pid, move |ctx| {
+                ctx.db.put(&ctx.data, &k, b"v", Duration::ZERO).unwrap();
+            })
+            .await;
+        }
+        let (purged, failed) = purge_partitions_except(&s, &[2, 4095]).await;
+        assert_eq!((purged, failed), (2, 0));
+        for (pid, present) in [(1u16, false), (2, true), (3, false), (4095, true)] {
+            let k = key(pid);
+            let got = s
+                .run(pid, move |ctx| ctx.db.get(&ctx.data, &k).is_ok())
+                .await;
+            assert_eq!(got, present, "pid {pid}");
+        }
     }
 }
