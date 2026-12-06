@@ -52,6 +52,33 @@ never sent or never answered. The accepting side now answers with its own
 Hello. A local three-node scale-out (`tests/reclaim_cluster.sh`) purged every
 partition the old nodes gave up and returned a third of their `data` bytes.
 
+## Behaviour changes on upgrade
+
+The mesh fix that makes cleanup proofs work does more than that: every
+feature-gated behaviour that depends on knowing a peer's feature bits now
+works from both ends of a connection, where before only the higher node id
+of each pair knew the other's bits. Once every node runs this release:
+
+- **Cold purge runs for the first time.** Nodes drop partitions they gave up
+  (15 minutes after losing them, by default), and the reclaim worker then
+  flushes and excises. Expect disk use on nodes that went through a scale
+  event to fall, and `marekvs_cold_purged_partitions_total` to move.
+- **HINCRBY switches to counter-valued fields on every node.** The switch
+  needs every peer to announce the feature; before, only the highest-id node
+  saw that, so it alone used per-node PN counters and the rest kept LWW
+  (concurrent increments on different nodes could lose updates). Now all
+  nodes use PN counters, and concurrent increments from different nodes all
+  survive. Existing LWW values keep working: an increment on one starts a
+  counter from it.
+- **Seed donors include higher-id co-owners.** A seeding node picks donors
+  among co-owners that announced seed sync; it used to see that only for
+  lower-id nodes. Seed verification now spreads over all capable co-owners.
+
+During a rolling upgrade a node only uses these once every peer it depends
+on announces the feature, as before. A node whose peer is downgraded to a
+build that does not answer Hello forgets that peer's feature bits when the
+connection drops.
+
 ## Modes
 
 `MAREKVS_RECLAIM_MODE`:
@@ -147,12 +174,14 @@ background compaction.
 ondaDB's close neither waits for nor interrupts a `compact_range` running on a
 caller's thread. Every exit path (SIGTERM, `SHUTDOWN`, dropping the store)
 therefore goes through `Store::close`, which stops the worker, waits for the
-call in flight within `MAREKVS_CLOSE_TIMEOUT_SECS`, and only then closes the
-database. If the call outlasts the budget, the process exits **without**
+call in flight within half of `MAREKVS_CLOSE_TIMEOUT_SECS` (the other half is
+for `db.close()` itself), and only then closes the database. If the call outlasts the budget, the process exits **without**
 closing; the WAL replays at the next start and ondaDB removes the uninstalled
 compaction output. Keep `MAREKVS_RECLAIM_CHUNK_BYTES` divided by the device
-(or `MAREKVS_BACKGROUND_IO_BPS`) throughput well inside the close budget: at
-the defaults about 10 s at 100 MiB/s against 30 s.
+(or `MAREKVS_BACKGROUND_IO_BPS`) throughput well inside half the close
+budget: at the defaults about 10 s at 100 MiB/s against 15 s. The first chunk
+after a scattered purge can take much longer (see above); a shutdown during
+it exits without closing and replays the WAL.
 
 A shutdown also refuses client writes for its whole duration with
 `MISCONF server is shutting down`. That refusal is its own flag: earlier

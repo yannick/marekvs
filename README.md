@@ -205,7 +205,7 @@ and they move with ondaDB releases. Defaults below are ondaDB 0.8.0's.
 | `MAREKVS_FINISH_COMPACTIONS_ON_CLOSE` | `0` | drain the compaction backlog during shutdown |
 | `MAREKVS_COMPACTION_DEBT_HIGH_BYTES` | `6442450944` (6 GiB) | refuse client writes above this compaction backlog; `0` disables the guard |
 | `MAREKVS_COMPACTION_DEBT_LOW_BYTES` | `4294967296` (4 GiB) | accept them again below this (clamped under high) |
-| `MAREKVS_CLOSE_TIMEOUT_SECS` | `30` | budget for closing storage during shutdown (waiting for an in-flight reclaim `compact_range`, then `db.close()`); overrunning it exits and leaves the WAL to replay |
+| `MAREKVS_CLOSE_TIMEOUT_SECS` | `30` | budget for closing storage during shutdown (up to half of it waiting for an in-flight reclaim `compact_range`, the rest for `db.close()`); overrunning it exits and leaves the WAL to replay |
 | `MAREKVS_PERIODIC_COMPACTION_SECS` | `86400` (24 h) | revisit a table this long after its last compaction so an idle family still reclaims; `0` disables |
 | `MAREKVS_PREFIX_DELTA_KEYS` | `0` | store data-block keys as deltas against their predecessor; measured at only ~4.7% on a hash-heavy store, and the capability it claims is one-way |
 | `MAREKVS_TOMBSTONE_DENSITY_TRIGGER` | `0` (off) | compact a `data` table once this fraction of its entries are engine tombstones. Only sorted-set score changes produce those (DEL, expiry and CRDT deletes are puts), and a flushed table of pure score churn is about one third tombstones, so `0.5` rarely fires; see [performance](docs/performance.md#tombstone-density-compaction). **New data directories only** |

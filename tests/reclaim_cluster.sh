@@ -16,6 +16,8 @@
 #      within the close budget and restarts with every key.
 #   4. kill -9 while compacting: the node restarts (WAL replay, orphan
 #      compaction output removed) with every key.
+#   Between 2 and 3: concurrent HINCRBY on all three nodes converges to the
+#   exact sum everywhere (counter-valued fields enabled on every node).
 #
 # Needs redis-cli and curl. Uses ports 1750x-1753x and a temp directory.
 set -euo pipefail
@@ -147,6 +149,29 @@ for i in 0 1; do
   [ "$drop" -ge "$MIN_DROP_PCT" ] || { echo "FAIL: node $i freed only $drop%"; fail=1; }
 done
 for i in 0 1 2; do check_keys "$i" "after scale-out"; done
+
+echo "== HINCRBY across nodes (counter-valued fields need every peer's features)"
+# Before the mesh acceptor answered Hello, only the highest-id node knew all
+# its peers' features, so the others kept LWW HINCRBY and concurrent
+# increments on different nodes could lose updates.
+for i in 0 1 2; do
+  grep -q 'HINCRBY PN semantics) toggled.*enabled.*true' "$LOGS/n$i.log" \
+    || { echo "FAIL: node $i never enabled counter-valued fields"; fail=1; }
+done
+for i in 0 1 2; do
+  (for _ in $(seq 1 200); do printf 'HINCRBY ctr:h f 1\r\n'; done | redis-cli -p $((17500 + i)) --pipe >/dev/null) &
+done
+wait
+for i in 0 1 2; do
+  deadline=$((SECONDS + 60)); got=""
+  while [ $SECONDS -lt $deadline ]; do
+    got=$(r "$i" HGET ctr:h f)
+    [ "$got" = 600 ] && break
+    sleep 0.5
+  done
+  if [ "$got" = 600 ]; then echo "ok: node $i HGET ctr:h f = 600"
+  else echo "FAIL: node $i HGET ctr:h f = $got, wanted 600"; fail=1; fi
+done
 
 echo "== SIGTERM while compacting"
 r 0 DEBUG RECLAIM ALL FORCE >/dev/null
