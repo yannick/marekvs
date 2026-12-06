@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::cmd::{eq_ignore_case, fmt_f64, parse_f64, parse_i64, parse_u64};
 use crate::reply::Reply;
 use crate::store::{
-    check_type, miss_on_error, new_lww, new_tombstone, now_ms, read_envelope, read_lww, with_lww,
+    check_type, fault_on_error, new_lww, new_tombstone, now_ms, read_envelope, read_lww, with_lww,
     write_merged, ShardCtx,
 };
 use crate::Engine;
@@ -39,7 +39,7 @@ fn with_string<T>(
     key: &[u8],
     f: impl FnOnce(Cow<'_, [u8]>) -> T,
 ) -> Result<Option<T>, ()> {
-    let hit = miss_on_error(with_lww(ctx, &ikey::string_key(key), 0, |env, payload| {
+    let hit = fault_on_error(with_lww(ctx, &ikey::string_key(key), 0, |env, payload| {
         materialize_borrowed(env.rtype(), payload).map(f)
     }));
     if let Some(v) = hit {
@@ -97,7 +97,7 @@ fn write_string(ctx: &ShardCtx, key: &[u8], value: &[u8], ttl_deadline_ms: u64) 
 }
 
 fn current_ttl_deadline(ctx: &ShardCtx, key: &[u8]) -> u64 {
-    miss_on_error(read_envelope(ctx, &ikey::string_key(key), 0))
+    fault_on_error(read_envelope(ctx, &ikey::string_key(key), 0))
         .map_or(0, |env| env.ttl_deadline_ms)
 }
 
@@ -195,7 +195,7 @@ pub async fn set(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             let old: Option<(Envelope, Option<Vec<u8>>)> = if get_old {
                 read_lww(ctx, &ik, 0).map(|(env, v)| (env, materialize_string(env.rtype(), v)))
             } else if need_old {
-                miss_on_error(read_envelope(ctx, &ik, 0)).map(|env| (env, None))
+                fault_on_error(read_envelope(ctx, &ik, 0)).map(|env| (env, None))
             } else {
                 None
             };
@@ -238,7 +238,7 @@ pub async fn setnx(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             if check_type(ctx, &key, b's').is_err() {
                 return Reply::Int(0);
             }
-            if miss_on_error(read_envelope(ctx, &ikey::string_key(&key), 0)).is_some() {
+            if fault_on_error(read_envelope(ctx, &ikey::string_key(&key), 0)).is_some() {
                 return Reply::Int(0);
             }
             write_string(ctx, &key, &value, 0);
@@ -546,7 +546,7 @@ pub async fn mget(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     let mut tasks = tokio::task::JoinSet::new();
     for (_, (pid, keys)) in per_shard {
         let engine = engine.clone();
-        tasks.spawn(async move {
+        tasks.spawn(crate::store::fault::inherit(async move {
             engine
                 .store
                 .run(pid, move |ctx| {
@@ -563,10 +563,11 @@ pub async fn mget(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                         .collect::<Vec<_>>()
                 })
                 .await
-        });
+        }));
     }
     let mut replies = vec![Reply::Null; args.len() - 1];
-    while let Some(Ok(chunk)) = tasks.join_next().await {
+    while let Some(Ok((chunk, fault))) = tasks.join_next().await {
+        crate::store::fault::report(fault);
         for (i, r) in chunk {
             replies[i] = r;
         }
@@ -602,7 +603,7 @@ pub async fn mset(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     let mut tasks = tokio::task::JoinSet::new();
     for (_, (pid, pairs)) in per_shard {
         let engine = engine.clone();
-        tasks.spawn(async move {
+        tasks.spawn(crate::store::fault::inherit(async move {
             engine
                 .store
                 .run(pid, move |ctx| {
@@ -618,9 +619,13 @@ pub async fn mset(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                     crate::store::put_many_lww(ctx, &items);
                 })
                 .await;
-        });
+        }));
     }
-    while tasks.join_next().await.is_some() {}
+    while let Some(done) = tasks.join_next().await {
+        if let Ok(((), fault)) = done {
+            crate::store::fault::report(fault);
+        }
+    }
     Reply::ok()
 }
 
@@ -640,7 +645,7 @@ pub async fn msetnx(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         let exists = engine
             .store
             .run_key(&pair[0], move |ctx| {
-                miss_on_error(read_envelope(ctx, &ikey::string_key(&key), 0)).is_some()
+                fault_on_error(read_envelope(ctx, &ikey::string_key(&key), 0)).is_some()
             })
             .await;
         if exists {

@@ -187,16 +187,20 @@ fn token_suffix_fields(suffix: &[u8]) -> Option<(u64, u64, u16, u64)> {
 /// nothing enters the replication ring — [`budget_write`] pushes the ops
 /// manually AFTER the WAL sync.
 fn commit_ops(ctx: &ShardCtx, ops: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    // A budget mutation computed from a failed read must not commit.
+    if store::fault::writes_fenced() {
+        return false;
+    }
     let _g = store::suppress_commit_hook();
     let mut txn = ctx.db.begin();
     for (k, v) in ops {
         if let Err(e) = txn.put(&ctx.data, k, v, store::onda_ttl_for(v)) {
-            tracing::error!(?e, "budget txn put failed");
+            store::fault::record("budget txn put failed", &e);
             return false;
         }
     }
     if let Err(e) = txn.commit() {
-        tracing::error!(?e, "budget txn commit failed");
+        store::fault::record("budget txn commit failed", &e);
         return false;
     }
     true
@@ -219,7 +223,14 @@ where
     let (ops, out) = engine
         .store
         .run_key(key, move |ctx| {
-            let (ops, out) = f(ctx)?;
+            let r = f(ctx);
+            // A result computed from a failed read is not an answer: no
+            // commit (the fault scope fences it anyway), no publish, no reqid
+            // cache entry, no forwarding on a false "exhausted".
+            if store::fault::job_failed() {
+                return Err(BudgetErr::TryAgain("storage read failed"));
+            }
+            let (ops, out) = r?;
             if !ops.is_empty() && !commit_ops(ctx, &ops) {
                 return Err(BudgetErr::TryAgain("storage commit failed"));
             }
@@ -1283,6 +1294,26 @@ pub async fn serve_remote_reserve(
     ttl_ms: u64,
     reqid: u64,
 ) -> Result<BudgetGrant, BudgetErr> {
+    // A peer request is not dispatched through `cmd::dispatch`, so it gets
+    // its own fault scope here: a storage fault must reach the requester as
+    // a retryable error, never as an answer computed from a failed read.
+    let (r, faults) = store::fault::scoped(serve_remote_reserve_scoped(
+        engine, key, amount, ttl_ms, reqid,
+    ))
+    .await;
+    if faults.is_some() {
+        return Err(BudgetErr::TryAgain("storage fault on the issuer"));
+    }
+    r
+}
+
+async fn serve_remote_reserve_scoped(
+    engine: &Arc<Engine>,
+    key: &[u8],
+    amount: u64,
+    ttl_ms: u64,
+    reqid: u64,
+) -> Result<BudgetGrant, BudgetErr> {
     if reqid != 0 {
         if let Some(prev) = engine.budget_reqids.lock().get(key, reqid) {
             return Ok(prev);
@@ -1318,6 +1349,25 @@ pub async fn serve_remote_reserve(
 /// Serve a forwarded BG.COMMIT / BG.RELEASE / BG.DRAW: this node must be the
 /// token's issuer (the caller routed by the token id).
 pub async fn serve_remote_close(
+    engine: &Arc<Engine>,
+    key: &[u8],
+    tid: TokenId,
+    spent: Option<u64>,
+    draw: Option<u64>,
+    release: bool,
+) -> Result<u64, BudgetErr> {
+    // Own fault scope, as for serve_remote_reserve.
+    let (r, faults) = store::fault::scoped(serve_remote_close_scoped(
+        engine, key, tid, spent, draw, release,
+    ))
+    .await;
+    if faults.is_some() {
+        return Err(BudgetErr::TryAgain("storage fault on the issuer"));
+    }
+    r
+}
+
+async fn serve_remote_close_scoped(
     engine: &Arc<Engine>,
     key: &[u8],
     tid: TokenId,

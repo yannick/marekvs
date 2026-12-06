@@ -131,6 +131,15 @@ Rules:
    job. For large values (vlog-resident), the shard job copies once out of the
    pinned block; zero-copy pass-through to the socket is a v1.1 optimization
    ([09-performance.md](09-performance.md)).
+4. **A storage error is never a miss.** A point read or scan that fails in
+   ondaDB fails the command with an `IOERR` error reply; it never reads as
+   "key absent". Each command runs in a fault scope
+   (`store::fault`): once a read in it fails, its remaining writes on every
+   shard are refused, so a read-before-write (`SET NX`, `INCR`, a hash or set
+   update, `MSETNX`) writes nothing. Internal paths that handle errors
+   themselves (replication apply, read-through serving, seed, anti-entropy,
+   cold purge) use the `try_*` helpers and treat a failed read as "unknown",
+   never as "absent". Counted in `marekvs_storage_read_errors_total`.
 
 ## Crate layout (cargo workspace)
 

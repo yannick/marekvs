@@ -68,6 +68,11 @@ fn get_hint(ctx: &ShardCtx, key: &[u8]) -> Hint {
 }
 
 fn set_known(ctx: &ShardCtx, key: &[u8], head_pos: u64, tail_pos: u64) {
+    // A range derived from a failed read is not knowledge (store::fault).
+    if crate::store::fault::job_failed() {
+        invalidate_hint(ctx, key);
+        return;
+    }
     let mut v = Vec::with_capacity(16);
     v.extend_from_slice(&head_pos.to_be_bytes());
     v.extend_from_slice(&tail_pos.to_be_bytes());
@@ -75,6 +80,10 @@ fn set_known(ctx: &ShardCtx, key: &[u8], head_pos: u64, tail_pos: u64) {
 }
 
 fn set_empty(ctx: &ShardCtx, key: &[u8]) {
+    if crate::store::fault::job_failed() {
+        invalidate_hint(ctx, key);
+        return;
+    }
     ctx.pop_hints.borrow_mut().insert(hint_key(key), Vec::new());
 }
 
@@ -1066,10 +1075,11 @@ pub async fn bpop(engine: &Arc<Engine>, args: &[Vec<u8>], left: bool) -> Reply {
                 Ok(None) => {}
             }
         }
-        if let Some(d) = deadline {
-            if std::time::Instant::now() >= d {
-                return Reply::NullArray;
-            }
+        // A storage fault already fails this command: stop waiting.
+        if crate::store::fault::command_failed()
+            || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            return Reply::NullArray;
         }
         tokio::time::sleep(std::time::Duration::from_millis(POLL_MS)).await;
     }
@@ -1128,10 +1138,11 @@ pub async fn blmpop(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             Reply::NullArray => {}
             other => return other,
         }
-        if let Some(d) = deadline {
-            if std::time::Instant::now() >= d {
-                return Reply::NullArray;
-            }
+        // A storage fault already fails this command: stop waiting.
+        if crate::store::fault::command_failed()
+            || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            return Reply::NullArray;
         }
         tokio::time::sleep(std::time::Duration::from_millis(POLL_MS)).await;
     }
@@ -1149,10 +1160,11 @@ async fn poll_move(
             Reply::Null | Reply::NullArray => {}
             other => return other,
         }
-        if let Some(d) = deadline {
-            if std::time::Instant::now() >= d {
-                return Reply::Null;
-            }
+        // A storage fault already fails this command: stop waiting.
+        if crate::store::fault::command_failed()
+            || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            return Reply::Null;
         }
         tokio::time::sleep(std::time::Duration::from_millis(POLL_MS)).await;
     }

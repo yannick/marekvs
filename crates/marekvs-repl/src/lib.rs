@@ -2563,12 +2563,19 @@ impl ReplEngine {
             }
             PeerMsg::Fetch { id, ikey } => {
                 let k = ikey.clone();
-                let value = self
+                let read = self
                     .store
                     .run(ikey::parse(&ikey).map(|p| p.pid).unwrap_or(0), move |ctx| {
-                        store::get_raw(ctx, &k)
+                        store::try_get_raw(ctx, &k)
                     })
                     .await;
+                // A failed read is not "absent": the requester would cache
+                // that under a lease and serve nil. Stay silent so it times
+                // out and tries the next owner.
+                let Ok(value) = read else {
+                    tracing::warn!(peer, "read-through fetch: local read failed; not answering");
+                    return;
+                };
                 self.mesh.send_ctl(
                     peer,
                     PeerMsg::FetchResp {
@@ -2600,13 +2607,18 @@ impl ReplEngine {
             }
             PeerMsg::Check { id, ikey, hlc } => {
                 let k = ikey.clone();
-                let newer = self
+                let read = self
                     .store
                     .run(ikey::parse(&ikey).map(|p| p.pid).unwrap_or(0), move |ctx| {
-                        store::get_raw(ctx, &k)
-                            .filter(|v| Envelope::decode(v).is_some_and(|(e, _)| e.hlc > hlc))
+                        store::try_get_raw(ctx, &k)
                     })
                     .await;
+                // As for Fetch: "nothing newer" is an answer, an error is not.
+                let Ok(local) = read else {
+                    tracing::warn!(peer, "read-through check: local read failed; not answering");
+                    return;
+                };
+                let newer = local.filter(|v| Envelope::decode(v).is_some_and(|(e, _)| e.hlc > hlc));
                 self.mesh.send_ctl(
                     peer,
                     PeerMsg::CheckResp {
@@ -2861,16 +2873,19 @@ impl ReplEngine {
                     let mut dropped = 0u64;
                     for op in ops {
                         let ik = op.ikey;
-                        self.store
+                        let shed = self
+                            .store
                             .run(pid, move |ctx| {
                                 let _g = store::suppress_commit_hook();
                                 // With the record's node-local derived state:
                                 // a plain delete left a zset member's score
                                 // index entry behind for good.
                                 seed::shed_record(ctx, &ik);
+                                // A failed read fenced the delete.
+                                !store::fault::job_failed()
                             })
                             .await;
-                        dropped += 1;
+                        dropped += u64::from(shed);
                     }
                     if dropped > 0 {
                         self.engine
@@ -3056,6 +3071,12 @@ impl ReplEngine {
                         marekvs_engine::cmd::list::invalidate_hint(ctx, &userkey);
                     }
                 }
+                // A storage fault left the record unapplied (never applied
+                // against a false "absent": the fault scope fenced the
+                // write). Anti-entropy repairs it once storage recovers.
+                if store::fault::job_failed() {
+                    tracing::warn!(pid, "replicated record not applied: storage fault");
+                }
             })
             .await;
     }
@@ -3083,7 +3104,12 @@ impl ReplEngine {
         self.store
             .run(pid, move |ctx| {
                 let _guard = store::set_apply_origin(attr);
+                let mut failed = 0usize;
                 for op in &ops {
+                    // Each record in its own fault scope: a storage fault
+                    // fences the rest of THAT record's writes (a zset member's
+                    // index update after a failed read), not the batch's.
+                    let _scope = store::fault::enter_job();
                     let Some(p) = ikey::parse(&op.ikey) else {
                         continue;
                     };
@@ -3104,6 +3130,16 @@ impl ReplEngine {
                             marekvs_engine::cmd::list::invalidate_hint(ctx, p.userkey);
                         }
                     }
+                    if store::fault::job_failed() {
+                        failed += 1;
+                    }
+                }
+                if failed > 0 {
+                    tracing::warn!(
+                        pid,
+                        failed,
+                        "replicated records not applied: storage fault (anti-entropy repairs)"
+                    );
                 }
             })
             .await;
@@ -3124,7 +3160,11 @@ impl ReplEngine {
                     ikey::list_key(&uk),
                     ikey::head_key(&uk),
                 ] {
-                    if let Some(v) = store::get_raw(ctx, &k) {
+                    // A failed read must not leave the record out of a
+                    // response the requester treats as complete.
+                    let read = store::try_get_raw(ctx, &k)
+                        .map_err(|e| store::ScanIncomplete(format!("point read failed: {e:?}")))?;
+                    if let Some(v) = read {
                         ops.push(ReplOp { ikey: k, value: v });
                     }
                 }

@@ -287,6 +287,10 @@ them: [backup](../backup/), [disk reclaim](../disk-reclaim/) and read views in
 | `marekvs_expiry_tick_seconds` | histogram | Actual bounded expiry poll duration |
 | `marekvs_expiry_tombstones_total` | counter | Successfully committed active-expiry tombstones |
 | `marekvs_scan_errors_total` | counter | Storage scans that ended incomplete (a reply or digest would have been short) |
+| `marekvs_storage_fault_replies_total` | counter | Command replies replaced by an `IOERR` storage-fault error |
+| `marekvs_storage_read_errors_total` | counter | Point reads (`get`, `get_into`, one key of a `multi_get`) that failed with a storage error. Never reported as a miss: the command fails, or the internal job handles it. Alert on any non-zero rate |
+| `marekvs_storage_write_errors_total` | counter | Writes the storage engine refused |
+| `marekvs_storage_writes_fenced_total` | counter | Writes skipped because their command or job had already hit a storage fault (a read-before-write that failed writes nothing) |
 
 ### Cluster, join and rejoin
 

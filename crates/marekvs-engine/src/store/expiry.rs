@@ -1,7 +1,7 @@
 //! Advisory, generation-checked TTL discovery. All polling and data writes run
 //! on the owning shard. Iterator construction and one seek/next cannot be
 //! preempted; the elapsed budget is checked between those storage operations.
-use super::{bounded_iter, expiry_tombstone, scan_outcome, write_merged_checked, ShardCtx};
+use super::{bounded_iter, expiry_tombstone, scan_outcome, try_write_merged, ShardCtx};
 use marekvs_core::{
     envelope::Envelope,
     ikey::{self, Pid},
@@ -371,7 +371,7 @@ impl ExpiryScheduler {
                                     // non-preemptible record, never after an
                                     // unbounded drain of synchronous commits.
                                     let tombstone = expiry_tombstone(&env, pay);
-                                    match write_merged_checked(ctx, it.key(), &tombstone) {
+                                    match try_write_merged(ctx, it.key(), &tombstone) {
                                         Ok(true) => {
                                             progress.tombstones_written += 1;
                                             metrics.tombstones_written.inc();

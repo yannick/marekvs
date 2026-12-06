@@ -344,6 +344,17 @@ pub async fn bindings(engine: &Arc<Engine>) -> Vec<(Vec<u8>, BindingRecord)> {
 pub async fn refresh_bindings(engine: &Arc<Engine>) -> Vec<(Vec<u8>, BindingRecord)> {
     let now = now_ms();
     let (raw_entries, saw_trace) = hgetall_sys_traced(engine, SYS_BIND_KEY.to_vec()).await;
+    // A storage fault while reading the table makes it unreliable (short, or
+    // missing entries): keep the cache as it is and let the next call retry.
+    if store::fault::command_failed() {
+        return engine
+            .proto
+            .bindings
+            .lock()
+            .as_ref()
+            .map(|c| c.entries.clone())
+            .unwrap_or_default();
+    }
     let mut entries: Vec<(Vec<u8>, BindingRecord)> = raw_entries
         .into_iter()
         .filter_map(|(prefix, raw)| Some((prefix, postcard::from_bytes(&raw).ok()?)))
@@ -383,12 +394,17 @@ pub fn spawn_warmer(engine: Arc<Engine>) -> Option<tokio::task::JoinHandle<()>> 
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            let table = refresh_bindings(&engine).await;
-            for (_, rec) in &table {
-                // version 0 tracks latest: resolving it re-reads the latest
-                // pointer and warms that version's pool
-                let _ = pool_for(&engine, &rec.schema, rec.version).await;
-            }
+            // Own fault scope, as a command has: a storage fault must not
+            // replace the cached binding table with a short one.
+            store::fault::scoped(async {
+                let table = refresh_bindings(&engine).await;
+                for (_, rec) in &table {
+                    // version 0 tracks latest: resolving it re-reads the latest
+                    // pointer and warms that version's pool
+                    let _ = pool_for(&engine, &rec.schema, rec.version).await;
+                }
+            })
+            .await;
         }
     }))
 }

@@ -56,8 +56,11 @@ fn member_score(ctx: &ShardCtx, key: &[u8], member: &[u8], del: u64) -> Option<f
 
 /// Write an empty node-local index key (no envelope, no ondaDB TTL).
 fn put_index(ctx: &ShardCtx, idx_key: &[u8]) {
+    if crate::store::fault::writes_fenced() {
+        return;
+    }
     if let Err(e) = ctx.db.put(&ctx.data, idx_key, &[], Duration::ZERO) {
-        tracing::error!(?e, "zset score-index put failed");
+        crate::store::fault::record("zset score-index put failed", &e);
     }
     // ZPOPMIN pop-front cursor maintenance: an entry inserted BELOW the
     // cursor would be missed until wraparound, and ZPOPMIN must return the
@@ -1274,10 +1277,11 @@ pub async fn bzpop(engine: &Arc<Engine>, args: &[Vec<u8>], max: bool) -> Reply {
             }
             Ok(None) => {}
         }
-        if let Some(d) = deadline {
-            if std::time::Instant::now() >= d {
-                return Reply::NullArray;
-            }
+        // A storage fault already fails this command: stop waiting.
+        if crate::store::fault::command_failed()
+            || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            return Reply::NullArray;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -1301,10 +1305,11 @@ pub async fn bzmpop(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             Ok(Some(hit)) => return zmpop_reply(Some(hit)),
             Ok(None) => {}
         }
-        if let Some(d) = deadline {
-            if std::time::Instant::now() >= d {
-                return Reply::NullArray;
-            }
+        // A storage fault already fails this command: stop waiting.
+        if crate::store::fault::command_failed()
+            || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            return Reply::NullArray;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
