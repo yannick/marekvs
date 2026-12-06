@@ -1,6 +1,7 @@
 //! marekvs-engine — command engine: shard-threaded storage over ondaDB plus
 //! the Redis command families (design/01, design/03).
 
+pub mod backup;
 pub mod cmd;
 pub mod metrics;
 pub mod proto;
@@ -267,6 +268,9 @@ pub struct Engine {
     /// Protobuf registry/typed-value state (design/17): limits, descriptor-
     /// pool LRU, binding cache.
     pub proto: proto::ProtoState,
+    /// Online backups to an object store (plan 01). Unconfigured until the
+    /// server calls `configure` with `MAREKVS_BACKUP_URL` set.
+    pub backup: backup::BackupManager,
 }
 
 fn env_u64(key: &str, default: u64) -> u64 {
@@ -282,6 +286,7 @@ impl Engine {
         // Redis semantics only need it stable for the process lifetime).
         let metrics = metrics::Metrics::new(store.node_id);
         store.maintenance.metrics.register(&metrics.registry);
+        let backup = backup::BackupManager::new(&metrics.registry);
         let now = store::now_ms();
         let run_id = format!(
             "{:016x}{:016x}{:08x}",
@@ -338,6 +343,7 @@ impl Engine {
                 as usize)),
             budget_grant_ready: parking_lot::Mutex::new(std::collections::HashSet::new()),
             proto: proto::ProtoState::from_env(),
+            backup,
         })
     }
 

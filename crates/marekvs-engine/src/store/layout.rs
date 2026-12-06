@@ -21,9 +21,21 @@ use std::path::{Path, PathBuf};
 pub const DB_SUBDIR: &str = "db";
 /// Where a flat layout is gathered before it becomes [`DB_SUBDIR`].
 const STAGING: &str = "db.migrating";
-/// Data-directory entries that are never part of a flat database: our own two
-/// names, and the directory `mkfs.ext4` puts at the root of every volume.
-const NOT_DB: &[&str] = &[DB_SUBDIR, STAGING, "lost+found"];
+/// Data-directory entries that are never part of a flat database: our own
+/// names (the database and its staging directory, the backup state and restore
+/// marker with their temp files, the scratch directory `TMPDIR` points at when
+/// backups are configured), and the directory `mkfs.ext4` puts at the root of
+/// every volume.
+const NOT_DB: &[&str] = &[
+    DB_SUBDIR,
+    STAGING,
+    "lost+found",
+    "backup-state.json",
+    "backup-state.tmp",
+    "restore.pending",
+    "restore.tmp",
+    "tmp",
+];
 /// Present in every ondaDB database directory, so it identifies a flat layout.
 const DB_MARKER: &str = "MANIFEST";
 
@@ -176,6 +188,29 @@ mod tests {
         // Idempotent: a second open finds the final layout and moves nothing.
         assert_eq!(prepare(t.path()).unwrap(), db);
         assert_migrated(t.path(), &db);
+    }
+
+    #[test]
+    fn backup_files_beside_a_flat_layout_stay_put() {
+        let t = tempfile::tempdir().unwrap();
+        flat(t.path());
+        for f in [
+            "backup-state.json",
+            "restore.pending",
+            "tmp/ondadb-objckpt-1/MANIFEST",
+        ] {
+            touch(&t.path().join(f));
+        }
+        let db = prepare(t.path()).unwrap();
+        assert_migrated(t.path(), &db);
+        for f in [
+            "backup-state.json",
+            "restore.pending",
+            "tmp/ondadb-objckpt-1/MANIFEST",
+        ] {
+            assert!(t.path().join(f).is_file(), "{f} was swept into db/");
+            assert!(!db.join(f).exists());
+        }
     }
 
     #[test]

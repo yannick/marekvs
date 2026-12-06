@@ -85,6 +85,44 @@ fn env_bool(var: &str, default: bool) -> bool {
     }
 }
 
+/// Disk write-stop thresholds: (high, low) used-percent, with hysteresis so
+/// the guard cannot flap at the boundary. `low` is clamped below `high`.
+/// Read by the replication stats task (the write stop) and by backups (which
+/// refuse to start above `low` and give way before `high`).
+pub fn disk_water_marks() -> (u8, u8) {
+    static V: std::sync::OnceLock<(u8, u8)> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let pct = |name: &str, default: u8| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .filter(|&v| v > 0 && v <= 100)
+                .unwrap_or(default)
+        };
+        let high = pct("MAREKVS_DISK_HIGH_WATER_PCT", 90);
+        let low = pct("MAREKVS_DISK_LOW_WATER_PCT", 85).min(high.saturating_sub(1));
+        (high, low)
+    })
+}
+
+/// Absolute-headroom gate for the write stop: percent alone misfires on a
+/// SHARED filesystem (a dev Docker VM disk routinely runs >90% used while
+/// tens of GB remain). ENOSPC is about absolute bytes, so the stop engages
+/// only when the percent threshold is crossed AND available space is below
+/// this floor. Dedicated volumes (k8s PVCs, the chaos tmpfs) are small
+/// enough that the floor is naturally breached at high-water.
+pub fn disk_min_avail_bytes() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("MAREKVS_DISK_MIN_AVAIL_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1024)
+            * 1024
+            * 1024
+    })
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -339,6 +377,12 @@ pub struct Store {
     pub epoch_fresh: bool,
     /// Data directory, kept for filesystem usage stats (disk-full guard).
     pub data_dir: std::path::PathBuf,
+    /// Set when this data directory was restored from a backup and the
+    /// node has not finished joining since (`<data_dir>/restore.pending`).
+    /// The replication layer applies the rollback repairs at start and clears
+    /// the marker once the node is Active; the budget grant-fence treats a
+    /// restored store like a fresh one for the whole boot.
+    pub restored: Option<crate::backup::restore::RestoreMarker>,
     pub maintenance: Arc<expiry::MaintenanceState>,
     replication_observer: Arc<parking_lot::RwLock<Option<ondadb::CommitHookFn>>>,
     shards: Vec<Sender<Job>>,
@@ -403,6 +447,25 @@ impl Store {
         // ≤ 0.3.4 flat layout is moved there first. See `layout`.
         let db_dir = layout::prepare(std::path::Path::new(&cfg.data_dir))
             .with_context(|| format!("preparing data directory {}", cfg.data_dir))?;
+        // A restore marker without a database means a restore was interrupted
+        // and has not been retried: opening would create an empty database
+        // over the partial download.
+        let restored = crate::backup::restore::settle_marker(std::path::Path::new(&cfg.data_dir))?;
+        if let Some(m) = &restored {
+            anyhow::ensure!(
+                db_dir.join("MANIFEST").exists() && m.completed_unix_ms.is_some(),
+                "{}: a restore of {} was interrupted (restore.pending, no complete database); \
+                 start with MAREKVS_RESTORE_FROM set to retry it, or delete restore.pending \
+                 and db/ to start empty",
+                cfg.data_dir,
+                m.generation
+            );
+            tracing::warn!(
+                generation = m.generation,
+                mode = m.mode.as_str(),
+                "opening a data directory restored from backup"
+            );
+        }
         let db_dir = db_dir
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("data directory {} is not UTF-8", cfg.data_dir))?;
@@ -676,11 +739,23 @@ impl Store {
             epoch,
             epoch_fresh,
             data_dir: std::path::PathBuf::from(&cfg.data_dir),
+            restored,
             maintenance,
             replication_observer,
             shards,
             shard_handles,
         }))
+    }
+
+    /// Remove the restore marker once the repairs it asked for are applied
+    /// and the node has finished joining. `Store::restored` keeps its value
+    /// for the rest of this boot.
+    pub fn clear_restore_marker(&self) {
+        if self.restored.is_some() {
+            if let Err(e) = crate::backup::restore::remove_marker(&self.data_dir) {
+                tracing::warn!(error = %e, "could not remove the restore marker");
+            }
+        }
     }
 
     pub fn shard_count(&self) -> usize {

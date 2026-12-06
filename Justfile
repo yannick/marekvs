@@ -119,6 +119,13 @@ run *ARGS:
 run-cluster: build
     ./tests/local_cluster.sh target/debug/marekvs-server 3
 
+# whole-cluster backup/restore against a local 3-node cluster (ports
+# 17400-17432): ring:hw repair, restore of cuts taken at different times,
+# node mode refused
+[group('run')]
+backup-cluster-test *SCENARIOS: build
+    ./tests/backup_cluster.sh "${CARGO_TARGET_DIR:-target}/debug/marekvs-server" {{SCENARIOS}}
+
 # ══ docker ═══════════════════════════════════════════════════════════════
 
 # Stage a clean build context containing marekvs + the ondadb sibling, with

@@ -23,8 +23,9 @@ RUN cargo build --release -p marekvs-server -p marekvs-operator \
 
 # ---- debug runtime stage --------------------------------------------------
 FROM alpine:3.20
-# iproute2: tc (netem); iptables: grudge partitions; coreutils: GNU date -s.
-RUN apk add --no-cache iproute2 iptables coreutils
+# iproute2: tc (netem); iptables: grudge partitions; coreutils: GNU date -s;
+# ca-certificates: https:// backup destinations, as in the production image.
+RUN apk add --no-cache iproute2 iptables coreutils ca-certificates
 COPY --from=build /marekvs /marekvs
 COPY --from=build /marekvs-operator /marekvs-operator
 EXPOSE 6379 7373 7946/udp 9121

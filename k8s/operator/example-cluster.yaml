@@ -37,3 +37,29 @@ spec:
   #     value: caching
   #     effect: NoSchedule
   # hostnameSpreadWhenUnsatisfiable: DoNotSchedule
+  # Online per-node backups (docs/backup.md). The operator renders these into
+  # the pods and reports status.lastBackupTime and the BackupHealthy
+  # condition; the nodes schedule the backups themselves. The destination
+  # gets /<namespace>/<name> appended.
+  backup:
+    destination: s3://my-bucket/marekvs
+    s3:
+      endpoint: http://minio.storage.svc:9000
+      region: us-east-1
+      pathStyle: true
+    # Secret with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, exposed as env.
+    # Omit it for web-identity credentials via serviceAccountName.
+    credentialsSecret: marekvs-backup
+    intervalSeconds: 3600
+    fullIntervalSeconds: 604800
+    retainGenerations: 2
+  # Whole-cluster recovery (docs/backup.md): with every volume empty, each
+  # pod restores its own latest backup before starting. Each node restores
+  # once per id; pods replaced later start empty and bootstrap from their
+  # peers. Remove the block once the cluster has recovered. Restoring a single
+  # node into a live cluster is not supported yet.
+  # restore:
+  #   from: latest
+  #   mode: cluster
+  #   id: dr-2026-12-06
+  # serviceAccountName: marekvs

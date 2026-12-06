@@ -92,6 +92,19 @@ spec:
             #   value: "eu-central-1a"
             # - name: MAREKVS_ZONE_AWARE
             #   value: "1"
+            # Online backups (docs/backup.md), opt-in. Credentials come from
+            # the standard AWS_* variables (e.g. envFrom a Secret) or web
+            # identity; restore only ever runs on an empty volume.
+            # - name: MAREKVS_BACKUP_URL
+            #   value: "s3://my-bucket/marekvs/$(NAMESPACE)"
+            # - name: MAREKVS_BACKUP_S3_ENDPOINT
+            #   value: "http://minio.storage.svc:9000"
+            # - name: MAREKVS_BACKUP_S3_PATH_STYLE
+            #   value: "true"
+            # - name: MAREKVS_BACKUP_INTERVAL_SECS
+            #   value: "3600"
+            # - name: MAREKVS_RESTORE_FROM
+            #   value: "latest"
             - name: RUST_LOG
               value: info
           volumeMounts:

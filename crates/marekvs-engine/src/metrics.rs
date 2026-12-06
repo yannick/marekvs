@@ -147,6 +147,12 @@ pub struct Metrics {
     /// never advances, which is what makes it a durability assertion rather
     /// than a restatement of config.
     pub db_wal_syncs_total: IntGauge,
+    /// Deletion pauses ondaDB currently holds (nesting depth). A backup holds
+    /// one for its whole upload; while it does, compaction's retired inputs
+    /// are queued instead of unlinked and disk usage grows.
+    pub db_deletions_paused: IntGauge,
+    /// Obsolete table files queued behind those pauses.
+    pub db_deletions_queued: IntGauge,
     pub ring_ops: IntGauge,
     pub ring_bytes: IntGauge,
     pub join_gate_pending_pids: IntGauge,
@@ -455,6 +461,16 @@ impl Metrics {
                 registry,
                 "marekvs_db_wal_syncs_total",
                 "Successful physical WAL sync_data() calls"
+            ),
+            db_deletions_paused: gauge!(
+                registry,
+                "marekvs_db_deletions_paused",
+                "Obsolete-file deletion pauses held (backups, checkpoints); nesting depth"
+            ),
+            db_deletions_queued: gauge!(
+                registry,
+                "marekvs_db_deletions_queued",
+                "Obsolete table files queued behind a deletion pause"
             ),
             ring_ops: gauge!(
                 registry,

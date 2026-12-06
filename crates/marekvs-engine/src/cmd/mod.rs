@@ -136,12 +136,19 @@ async fn dispatch_inner(
             // the SIGTERM path does, or the memtable goes unflushed and the
             // next open pays a WAL replay for a shutdown the operator asked
             // for politely. `DB::close` is idempotent and takes `&self`.
+            // A running backup holds ondaDB's deletion pause and uploads from
+            // the database being closed: cancel it first (bounded).
+            engine
+                .backup
+                .shutdown(std::time::Duration::from_secs(10))
+                .await;
             if let Err(e) = engine.store.db.close() {
                 tracing::error!(?e, "storage close failed on SHUTDOWN; exiting anyway");
             }
             std::process::exit(0)
         }
         "DEBUG" => server::debug(engine, &args).await,
+        "BACKUP" => server::backup(engine, &args).await,
 
         // --- cluster topology, read-only (design/15) ---
         "CLUSTER" => cluster::cluster(engine, sess, &args),

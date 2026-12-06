@@ -78,6 +78,82 @@ pub struct MarekvsClusterSpec {
     /// don't count as empty domains and wedge scheduling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname_spread_when_unsatisfiable: Option<String>,
+
+    /// Online per-node backups to an object store (docs/backup.md). The
+    /// operator only renders the configuration into the pods; the nodes
+    /// schedule their own backups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupSpec>,
+
+    /// Whole-cluster recovery: every pod that starts on an empty volume
+    /// restores its own latest backup from `backup.destination` first (pods
+    /// whose volume holds a database ignore it). Each node restores at most
+    /// once per `restore.id`: a pod replaced later, or a node added by a
+    /// scale-up, starts empty and bootstraps from its peers, so leaving the
+    /// block in place is safe. Remove it once the cluster has recovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreSpec>,
+
+    /// ServiceAccount for the marekvs pods, e.g. one annotated for
+    /// web-identity (IRSA) object-store credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_account_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSpec {
+    /// `s3://bucket[/prefix]` or `file:///path`. The operator appends
+    /// `/<namespace>/<name>`, so clusters sharing a bucket never share a
+    /// prefix (every operator-managed cluster gossips as `marekvs`).
+    pub destination: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3: Option<BackupS3Spec>,
+    /// Secret exposed to the pods as environment (`envFrom`), holding
+    /// `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (/ `AWS_SESSION_TOKEN`).
+    /// Leave unset for web-identity credentials via `serviceAccountName`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials_secret: Option<String>,
+    /// MAREKVS_BACKUP_INTERVAL_SECS; unset or 0 = backups only on `BACKUP`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<i64>,
+    /// MAREKVS_BACKUP_FULL_INTERVAL_SECS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_interval_seconds: Option<i64>,
+    /// MAREKVS_BACKUP_RETAIN_GENERATIONS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_generations: Option<i32>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupS3Spec {
+    /// Full endpoint URL; AWS's regional endpoint when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Path-style addressing (MinIO).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_style: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSpec {
+    /// `latest` or a generation name (`gen-20261206T120000Z`).
+    pub from: String,
+    /// `cluster`: every node restored together. Restoring one node into a
+    /// live cluster (`node`) is not supported yet and is refused by the
+    /// nodes; a replaced node bootstraps from its peers instead.
+    pub mode: String,
+    /// Names this recovery (1-64 of `[A-Za-z0-9._-]`, e.g. the date). Each
+    /// node runs a given id once; use a new id for a new recovery.
+    pub id: String,
+    /// Restore backups cut more than half their gc_grace ago, accepting that
+    /// keys deleted between the nodes' cuts may come back (docs/backup.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_expired_tombstones: Option<bool>,
 }
 
 /// core/v1 Toleration, restated locally: the CRD schema needs JsonSchema,
@@ -191,6 +267,10 @@ pub struct MarekvsClusterStatus {
     /// Pods already carrying the target pod template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_nodes: Option<i32>,
+    /// Oldest "last successful backup" across the scraped pods (RFC3339);
+    /// absent until every scraped pod has completed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_backup_time: Option<String>,
 }
 
 /// A standard Kubernetes status condition.
@@ -204,7 +284,7 @@ pub struct MarekvsClusterStatus {
 #[serde(rename_all = "camelCase")]
 pub struct Condition {
     /// `MetricsAvailable` | `ReconcileSucceeded` | `PvcReclaim` |
-    /// `RolloutHealthy`.
+    /// `RolloutHealthy` | `BackupHealthy`.
     pub r#type: String,
     /// `"True"` | `"False"` | `"Unknown"` (k8s uses strings, not bools).
     pub status: String,
@@ -224,6 +304,7 @@ impl Condition {
     pub const RECONCILE_SUCCEEDED: &'static str = "ReconcileSucceeded";
     pub const PVC_RECLAIM: &'static str = "PvcReclaim";
     pub const ROLLOUT_HEALTHY: &'static str = "RolloutHealthy";
+    pub const BACKUP_HEALTHY: &'static str = "BackupHealthy";
 
     pub fn new(r#type: &str, ok: bool, reason: &str, message: impl Into<String>) -> Condition {
         Condition {
@@ -298,5 +379,9 @@ mod tests {
         assert_eq!(a.target_ops_per_node, 5000.0);
         assert_eq!(a.scale_down_stabilization_seconds, 300);
         assert!(!spec.reclaim_pvcs);
+        let b = spec.backup.expect("example demonstrates backups");
+        assert!(b.destination.starts_with("s3://"));
+        assert_eq!(b.interval_seconds, Some(3600));
+        assert!(spec.restore.is_none(), "the example must not restore");
     }
 }

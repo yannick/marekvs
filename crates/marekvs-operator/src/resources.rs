@@ -8,7 +8,7 @@ use kube::api::Resource;
 use kube::ResourceExt;
 use serde_json::json;
 
-use crate::types::MarekvsCluster;
+use crate::types::{BackupSpec, MarekvsCluster};
 
 fn owner_ref(cr: &MarekvsCluster) -> serde_json::Value {
     let oref = cr.controller_owner_ref(&()).expect("cr has uid");
@@ -40,6 +40,19 @@ pub fn statefulset(cr: &MarekvsCluster, replicas: i32, partition: i32) -> Statef
                "value": spec.replication_factor.to_string()}),
         json!({"name": "MAREKVS_DATA_DIR", "value": "/data"}),
     ];
+    if let Some(b) = &spec.backup {
+        env.extend(backup_env(b, &ns, &name));
+        if let Some(r) = &spec.restore {
+            env.push(json!({"name": "MAREKVS_RESTORE_FROM", "value": r.from}));
+            env.push(json!({"name": "MAREKVS_RESTORE_MODE", "value": r.mode}));
+            env.push(json!({"name": "MAREKVS_RESTORE_ID", "value": r.id}));
+            if r.allow_expired_tombstones == Some(true) {
+                env.push(
+                    json!({"name": "MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES", "value": "true"}),
+                );
+            }
+        }
+    }
     for (k, v) in &spec.extra_env {
         env.push(json!({"name": k, "value": v}));
     }
@@ -141,6 +154,16 @@ pub fn statefulset(cr: &MarekvsCluster, replicas: i32, partition: i32) -> Statef
         },
     });
     let pod = &mut sts["spec"]["template"]["spec"];
+    if let Some(secret) = spec
+        .backup
+        .as_ref()
+        .and_then(|b| b.credentials_secret.as_ref())
+    {
+        pod["containers"][0]["envFrom"] = json!([{"secretRef": {"name": secret}}]);
+    }
+    if let Some(sa) = &spec.service_account_name {
+        pod["serviceAccountName"] = json!(sa);
+    }
     if !spec.node_selector.is_empty() {
         pod["nodeSelector"] = json!(spec.node_selector);
     }
@@ -149,6 +172,38 @@ pub fn statefulset(cr: &MarekvsCluster, replicas: i32, partition: i32) -> Statef
             serde_json::to_value(&spec.tolerations).expect("tolerations serialize");
     }
     serde_json::from_value(sts).expect("statefulset json is valid")
+}
+
+/// The `MAREKVS_BACKUP_*` environment for `spec.backup`. The destination gets
+/// `/<namespace>/<name>` appended: every operator-managed cluster gossips under
+/// the default cluster name, so without it two clusters sharing a bucket would
+/// write `node-0` into the same prefix. (`TMPDIR` is left to the server, which
+/// points it at `<data_dir>/tmp` and clears stale staging there.)
+fn backup_env(b: &BackupSpec, ns: &str, name: &str) -> Vec<serde_json::Value> {
+    let url = format!("{}/{ns}/{name}", b.destination.trim_end_matches('/'));
+    let mut env = vec![json!({"name": "MAREKVS_BACKUP_URL", "value": url})];
+    let mut push = |k: &str, v: String| env.push(json!({"name": k, "value": v}));
+    if let Some(s3) = &b.s3 {
+        if let Some(e) = &s3.endpoint {
+            push("MAREKVS_BACKUP_S3_ENDPOINT", e.clone());
+        }
+        if let Some(r) = &s3.region {
+            push("MAREKVS_BACKUP_S3_REGION", r.clone());
+        }
+        if let Some(p) = s3.path_style {
+            push("MAREKVS_BACKUP_S3_PATH_STYLE", p.to_string());
+        }
+    }
+    if let Some(v) = b.interval_seconds {
+        push("MAREKVS_BACKUP_INTERVAL_SECS", v.max(0).to_string());
+    }
+    if let Some(v) = b.full_interval_seconds {
+        push("MAREKVS_BACKUP_FULL_INTERVAL_SECS", v.max(1).to_string());
+    }
+    if let Some(v) = b.retain_generations {
+        push("MAREKVS_BACKUP_RETAIN_GENERATIONS", v.max(0).to_string());
+    }
+    env
 }
 
 pub fn client_service(cr: &MarekvsCluster) -> Service {
@@ -235,11 +290,98 @@ mod tests {
                 node_selector: Default::default(),
                 tolerations: Default::default(),
                 hostname_spread_when_unsatisfiable: None,
+                backup: None,
+                restore: None,
+                service_account_name: None,
             },
         );
         cr.metadata.namespace = Some("ns1".into());
         cr.metadata.uid = Some("uid-1".into());
         cr
+    }
+
+    fn env_of(sts: &StatefulSet) -> std::collections::BTreeMap<String, String> {
+        sts.spec
+            .as_ref()
+            .unwrap()
+            .template
+            .spec
+            .as_ref()
+            .unwrap()
+            .containers[0]
+            .env
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| (e.name, e.value.unwrap_or_default()))
+            .collect()
+    }
+
+    #[test]
+    fn statefulset_renders_no_backup_by_default() {
+        let sts = statefulset(&cr(), 3, 0);
+        let env = env_of(&sts);
+        assert!(!env
+            .keys()
+            .any(|k| k.starts_with("MAREKVS_BACKUP") || k.starts_with("MAREKVS_RESTORE")));
+        let pod = sts.spec.unwrap().template.spec.unwrap();
+        assert!(pod.service_account_name.is_none());
+        assert!(pod.containers[0].env_from.is_none());
+    }
+
+    #[test]
+    fn statefulset_renders_backup_and_restore() {
+        let mut c = cr();
+        c.spec.backup = Some(BackupSpec {
+            destination: "s3://bkt/base/".into(),
+            s3: Some(crate::types::BackupS3Spec {
+                endpoint: Some("http://minio:9000".into()),
+                region: Some("eu-west-1".into()),
+                path_style: Some(true),
+            }),
+            credentials_secret: Some("mkv-backup".into()),
+            interval_seconds: Some(3600),
+            full_interval_seconds: Some(86400),
+            retain_generations: Some(3),
+        });
+        c.spec.restore = Some(crate::types::RestoreSpec {
+            from: "latest".into(),
+            mode: "cluster".into(),
+            id: "dr-1".into(),
+            allow_expired_tombstones: Some(true),
+        });
+        c.spec.service_account_name = Some("mkv".into());
+        let sts = statefulset(&c, 3, 0);
+        let env = env_of(&sts);
+        let get = |k: &str| env.get(k).map(String::as_str);
+        assert_eq!(get("MAREKVS_BACKUP_URL"), Some("s3://bkt/base/ns1/demo"));
+        assert_eq!(get("MAREKVS_BACKUP_S3_ENDPOINT"), Some("http://minio:9000"));
+        assert_eq!(get("MAREKVS_BACKUP_S3_REGION"), Some("eu-west-1"));
+        assert_eq!(get("MAREKVS_BACKUP_S3_PATH_STYLE"), Some("true"));
+        assert_eq!(get("MAREKVS_BACKUP_INTERVAL_SECS"), Some("3600"));
+        assert_eq!(get("MAREKVS_BACKUP_FULL_INTERVAL_SECS"), Some("86400"));
+        assert_eq!(get("MAREKVS_BACKUP_RETAIN_GENERATIONS"), Some("3"));
+        assert_eq!(get("MAREKVS_RESTORE_FROM"), Some("latest"));
+        assert_eq!(get("MAREKVS_RESTORE_MODE"), Some("cluster"));
+        assert_eq!(get("MAREKVS_RESTORE_ID"), Some("dr-1"));
+        assert_eq!(
+            get("MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES"),
+            Some("true")
+        );
+        let pod = sts.spec.unwrap().template.spec.unwrap();
+        assert_eq!(pod.service_account_name.as_deref(), Some("mkv"));
+        let from = pod.containers[0].env_from.clone().unwrap();
+        assert_eq!(from[0].secret_ref.as_ref().unwrap().name, "mkv-backup");
+
+        // A restore without a backup destination renders nothing.
+        let mut c = cr();
+        c.spec.restore = Some(crate::types::RestoreSpec {
+            from: "latest".into(),
+            mode: "cluster".into(),
+            id: "dr-1".into(),
+            allow_expired_tombstones: None,
+        });
+        assert!(!env_of(&statefulset(&c, 3, 0)).contains_key("MAREKVS_RESTORE_FROM"));
     }
 
     #[test]
