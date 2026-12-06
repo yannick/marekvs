@@ -30,12 +30,15 @@ use super::BackupConfig;
 pub const MARKER: &str = "restore.pending";
 
 /// What a restore is for (see `docs/backup.md`).
+///
+/// Only `cluster` exists. Restoring a single node into a live cluster
+/// (`node`) is deliberately left to bootstrap-from-checkpoint (plan 02), which
+/// adds it as its seed mode with the node's own backup as the source: a
+/// variant here, the meta scrub, the non-owned purge and the one-pass sync
+/// there. Until then `MAREKVS_RESTORE_MODE=node` is refused with an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RestoreMode {
-    /// One node rejoining a live cluster: the restored data is a warm seed;
-    /// correctness comes from the peers (gc_grace rejoin or anti-entropy).
-    Node,
     /// Every node restored together: the restored data is the authority.
     Cluster,
 }
@@ -43,17 +46,24 @@ pub enum RestoreMode {
 impl RestoreMode {
     pub fn parse(s: &str) -> anyhow::Result<RestoreMode> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "" | "node" => Ok(RestoreMode::Node),
             "cluster" => Ok(RestoreMode::Cluster),
-            other => {
-                anyhow::bail!("MAREKVS_RESTORE_MODE must be `node` or `cluster` (got {other:?})")
-            }
+            "node" => anyhow::bail!(
+                "MAREKVS_RESTORE_MODE=node is not yet supported: restoring one node into a \
+                 live cluster is planned as bootstrap-from-checkpoint. Start the node on \
+                 an empty volume without MAREKVS_RESTORE_FROM and it bootstraps from its \
+                 peers"
+            ),
+            "" => anyhow::bail!(
+                "MAREKVS_RESTORE_FROM is set but MAREKVS_RESTORE_MODE is not: set \
+                 MAREKVS_RESTORE_MODE=cluster when restoring every node of the cluster \
+                 together (docs/backup.md)"
+            ),
+            other => anyhow::bail!("MAREKVS_RESTORE_MODE must be `cluster` (got {other:?})"),
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            RestoreMode::Node => "node",
             RestoreMode::Cluster => "cluster",
         }
     }
@@ -335,8 +345,11 @@ mod tests {
 
     #[test]
     fn parses_modes_and_sources() {
-        assert_eq!(RestoreMode::parse("").unwrap(), RestoreMode::Node);
         assert_eq!(RestoreMode::parse("Cluster").unwrap(), RestoreMode::Cluster);
+        let node = RestoreMode::parse("node").unwrap_err().to_string();
+        assert!(node.contains("not yet supported"), "{node}");
+        let unset = RestoreMode::parse("").unwrap_err().to_string();
+        assert!(unset.contains("MAREKVS_RESTORE_MODE=cluster"), "{unset}");
         assert!(RestoreMode::parse("all").is_err());
         assert_eq!(RestoreFrom::parse("LATEST").unwrap(), RestoreFrom::Latest);
         assert_eq!(

@@ -173,43 +173,6 @@ struct RejoinState {
     /// Scope resolved (requires a view with ≥1 Active other member).
     scoped: bool,
     unsynced: HashSet<Pid>,
-    /// Node-mode restore of a backup older than gc_grace (plan 01): when the
-    /// scope is resolved, drop every partition this node does not own in the
-    /// current view first. The rejoin only syncs home partitions, and the
-    /// stranded-record exchange would otherwise offer the backup's copies of
-    /// partitions that moved away since the backup — including records whose
-    /// tombstones the cluster has purged — back to their owners.
-    purge_non_owned: bool,
-}
-
-/// Range-delete every partition outside `owned` that holds data. Returns
-/// (partitions dropped, partitions that failed).
-async fn purge_partitions_except(store: &Arc<Store>, owned: &[Pid]) -> (u32, u32) {
-    let owned: HashSet<Pid> = owned.iter().copied().collect();
-    let (mut purged, mut failed) = (0u32, 0u32);
-    for pid in 0..marekvs_core::PARTITIONS as Pid {
-        if owned.contains(&pid) {
-            continue;
-        }
-        let outcome = store
-            .run(pid, move |ctx| -> anyhow::Result<bool> {
-                if !store::partition_has_data(ctx, pid)? {
-                    return Ok(false);
-                }
-                store::delete_partition_range(ctx, pid)?;
-                Ok(true)
-            })
-            .await;
-        match outcome {
-            Ok(true) => purged += 1,
-            Ok(false) => {}
-            Err(e) => {
-                failed += 1;
-                tracing::error!(pid, error = %e, "restore: dropping a non-owned partition failed");
-            }
-        }
-    }
-    (purged, failed)
 }
 
 /// Rollback repairs for a data directory restored from a backup (plan 01),
@@ -222,17 +185,11 @@ async fn purge_partitions_except(store: &Arc<Store>, owned: &[Pid]) -> (u32, u32
 ///   failure, and the pump would ship nothing until the sequence passed them.
 ///   Microseconds are far above any real op count and stay monotonic across
 ///   repeated restores.
-/// - `cluster` mode sets `alive:last` to now: every node was restored, so the
-///   cohort must not run the gc_grace pull-only rejoin, in which the first
-///   node to go Active becomes the sync source and the others drop whatever
-///   it lacks.
-/// - `node` mode sets `alive:last` to the backup's cut (a lower bound read
-///   before the checkpoint), so a backup older than gc_grace rejoins
-///   pull-only against live peers. The restored heartbeat alone is not
-///   enough: a backup taken before the node's first heartbeat has none, and
-///   a node without one bootstraps as a fresh member, merging the backup's
-///   records whose tombstones the cluster has since purged back in. With no
-///   known cut, a missing heartbeat becomes 1, which forces the rejoin.
+/// - `alive:last` is set to now: every node was restored together
+///   (`cluster` mode, the only one so far), so the cohort must not run the
+///   gc_grace pull-only rejoin, in which the first node to go Active becomes
+///   the sync source and the others drop whatever it lacks. A restore of one
+///   node into a live cluster needs the opposite (plan 02's seed mode).
 ///
 /// Idempotent: the marker stays until the node has finished joining, and a
 /// restart before then applies the same repairs again.
@@ -240,38 +197,25 @@ async fn apply_restore_repairs(store: &Arc<Store>) {
     let Some(marker) = store.restored.clone() else {
         return;
     };
-    let cluster_mode = marker.mode == marekvs_engine::backup::restore::RestoreMode::Cluster;
-    let source_cut = marker.source_cut_unix_ms;
     let result = store
         .run(
             0,
             move |ctx| -> Result<(u64, u64, u64), ondadb::OndaError> {
-                let read_u64 = |key: &[u8]| match ctx.db.get(&ctx.meta, key) {
-                    Ok(v) if v.len() == 8 => {
-                        Some(u64::from_be_bytes(v.as_slice().try_into().unwrap()))
-                    }
-                    _ => None,
+                let restored_hw = match ctx.db.get(&ctx.meta, RING_HW_KEY) {
+                    Ok(v) if v.len() == 8 => u64::from_be_bytes(v.as_slice().try_into().unwrap()),
+                    _ => 0,
                 };
-                let restored_hw = read_u64(RING_HW_KEY).unwrap_or(0);
                 let now = store::now_ms();
                 let hw = restored_hw.max(now.saturating_mul(1000));
                 ctx.db
                     .put(&ctx.meta, RING_HW_KEY, &hw.to_be_bytes(), Duration::ZERO)?;
-                let alive = if cluster_mode {
-                    now
-                } else {
-                    source_cut
-                        .filter(|&c| c > 0)
-                        .or_else(|| read_u64(ALIVE_LAST_KEY))
-                        .unwrap_or(1)
-                };
                 ctx.db.put(
                     &ctx.meta,
                     ALIVE_LAST_KEY,
-                    &alive.to_be_bytes(),
+                    &now.to_be_bytes(),
                     Duration::ZERO,
                 )?;
-                Ok((restored_hw, hw, alive))
+                Ok((restored_hw, hw, now))
             },
         )
         .await;
@@ -883,10 +827,6 @@ impl ReplEngine {
                 active: rejoin_needed,
                 scoped: false,
                 unsynced: HashSet::new(),
-                purge_non_owned: rejoin_needed
-                    && store.restored.as_ref().is_some_and(|m| {
-                        m.mode == marekvs_engine::backup::restore::RestoreMode::Node
-                    }),
             }),
             streams_served: Mutex::new(HashMap::new()),
             ae_roots: Mutex::new(HashMap::new()),
@@ -1588,9 +1528,6 @@ impl ReplEngine {
                         continue;
                     }
                     let future_owned = self.cluster.future_owned_pids();
-                    if self.rejoin.lock().purge_non_owned {
-                        self.purge_non_owned_after_restore(&future_owned).await;
-                    }
                     // Scope: home partitions with local data need a full
                     // sync; empty ones take the normal bootstrap gate.
                     let mut unsynced: HashSet<Pid> = HashSet::new();
@@ -1666,24 +1603,6 @@ impl ReplEngine {
                 }
             }
         });
-    }
-
-    /// Node-mode restore of a backup older than gc_grace: range-delete every
-    /// partition outside `owned` (see `RejoinState::purge_non_owned`). Runs
-    /// once, while the node is still Joining and before the stranded-record
-    /// exchange can see the data.
-    async fn purge_non_owned_after_restore(&self, owned: &[Pid]) {
-        let (purged, failed) = purge_partitions_except(&self.store, owned).await;
-        if failed == 0 {
-            self.rejoin.lock().purge_non_owned = false;
-        }
-        tracing::warn!(
-            purged,
-            failed,
-            owned = owned.len(),
-            "restore (node mode, backup older than gc_grace): dropped partitions this \
-             node no longer owns"
-        );
     }
 
     fn finish_rejoin(&self) {
@@ -3882,33 +3801,26 @@ mod restore_repair_tests {
     }
 
     /// A store whose meta carries pre-failure replication state, reopened as
-    /// restored in `mode`.
-    fn restored(dir: &std::path::Path, mode: RestoreMode) -> Arc<Store> {
-        restored_at(dir, mode, Some(456), Some(123))
-    }
-
-    /// The same, from a backup cut at `cut` that carried heartbeat `alive`.
-    fn restored_at(
-        dir: &std::path::Path,
-        mode: RestoreMode,
-        cut: Option<u64>,
-        alive: Option<u64>,
-    ) -> Arc<Store> {
+    /// restored.
+    fn restored(dir: &std::path::Path) -> Arc<Store> {
         {
             let s = open(dir);
             s.db.put(&s.meta, RING_HW_KEY, &5u64.to_be_bytes(), Duration::ZERO)
                 .unwrap();
-            if let Some(a) = alive {
-                s.db.put(&s.meta, ALIVE_LAST_KEY, &a.to_be_bytes(), Duration::ZERO)
-                    .unwrap();
-            }
+            s.db.put(
+                &s.meta,
+                ALIVE_LAST_KEY,
+                &123u64.to_be_bytes(),
+                Duration::ZERO,
+            )
+            .unwrap();
         }
         let marker = RestoreMarker {
             format: 1,
-            mode,
+            mode: RestoreMode::Cluster,
             generation: "gen-20261206T000000Z".into(),
             sequence: Some(0),
-            source_cut_unix_ms: cut,
+            source_cut_unix_ms: Some(456),
             started_unix_ms: 2,
             completed_unix_ms: Some(3),
         };
@@ -3918,53 +3830,26 @@ mod restore_repair_tests {
         )
         .unwrap();
         let s = open(dir);
-        assert_eq!(s.restored.as_ref().unwrap().mode, mode);
+        assert!(s.restored.is_some());
         s
     }
 
     #[tokio::test]
-    async fn node_mode_raises_the_ring_and_dates_the_heartbeat_to_the_cut() {
+    async fn cluster_mode_raises_the_ring_and_resets_the_heartbeat() {
         let dir = tempfile::tempdir().unwrap();
-        let s = restored(dir.path(), RestoreMode::Node);
-        let before = store::now_ms() * 1000;
+        let s = restored(dir.path());
+        let before = store::now_ms();
         apply_restore_repairs(&s).await;
         let hw = meta_u64(&s, RING_HW_KEY);
         assert!(
-            hw >= before,
-            "ring:hw {hw} not raised above wall-clock µs {before}"
+            hw >= before * 1000,
+            "ring:hw {hw} not raised above wall-clock µs {}",
+            before * 1000
         );
-        assert_eq!(
-            meta_u64(&s, ALIVE_LAST_KEY),
-            456,
-            "node mode: alive:last = the cut"
-        );
+        assert!(meta_u64(&s, ALIVE_LAST_KEY) >= before);
         // Idempotent and monotonic across a second application.
         apply_restore_repairs(&s).await;
         assert!(meta_u64(&s, RING_HW_KEY) >= hw);
-    }
-
-    #[tokio::test]
-    async fn node_mode_without_a_cut_forces_the_rejoin_if_no_heartbeat_was_backed_up() {
-        // A generation without a catalog, backed up before the first heartbeat.
-        let dir = tempfile::tempdir().unwrap();
-        let s = restored_at(dir.path(), RestoreMode::Node, None, None);
-        apply_restore_repairs(&s).await;
-        assert_eq!(meta_u64(&s, ALIVE_LAST_KEY), 1);
-        // With a heartbeat but no cut, the heartbeat stands.
-        let dir = tempfile::tempdir().unwrap();
-        let s = restored_at(dir.path(), RestoreMode::Node, None, Some(77));
-        apply_restore_repairs(&s).await;
-        assert_eq!(meta_u64(&s, ALIVE_LAST_KEY), 77);
-    }
-
-    #[tokio::test]
-    async fn cluster_mode_resets_the_heartbeat() {
-        let dir = tempfile::tempdir().unwrap();
-        let s = restored(dir.path(), RestoreMode::Cluster);
-        let before = store::now_ms();
-        apply_restore_repairs(&s).await;
-        assert!(meta_u64(&s, ALIVE_LAST_KEY) >= before);
-        assert!(meta_u64(&s, RING_HW_KEY) >= before * 1000);
     }
 
     #[tokio::test]
@@ -3975,32 +3860,5 @@ mod restore_repair_tests {
             .unwrap();
         apply_restore_repairs(&s).await;
         assert_eq!(meta_u64(&s, RING_HW_KEY), 5);
-    }
-
-    #[tokio::test]
-    async fn purge_keeps_only_owned_partitions() {
-        let dir = tempfile::tempdir().unwrap();
-        let s = open(dir.path());
-        let key = |pid: Pid| {
-            let mut k = ikey::string_key(b"restore");
-            k[..2].copy_from_slice(&pid.to_be_bytes());
-            k
-        };
-        for pid in [1u16, 2, 3, 4095] {
-            let k = key(pid);
-            s.run(pid, move |ctx| {
-                ctx.db.put(&ctx.data, &k, b"v", Duration::ZERO).unwrap();
-            })
-            .await;
-        }
-        let (purged, failed) = purge_partitions_except(&s, &[2, 4095]).await;
-        assert_eq!((purged, failed), (2, 0));
-        for (pid, present) in [(1u16, false), (2, true), (3, false), (4095, true)] {
-            let k = key(pid);
-            let got = s
-                .run(pid, move |ctx| ctx.db.get(&ctx.data, &k).is_ok())
-                .await;
-            assert_eq!(got, present, "pid {pid}");
-        }
     }
 }

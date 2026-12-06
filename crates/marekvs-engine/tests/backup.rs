@@ -251,7 +251,7 @@ async fn backup_wipe_restore_round_trip() {
 
     // Restore into an empty data directory.
     let data2 = tempfile::tempdir().unwrap();
-    let cfg = restore_cfg(dest.path(), RestoreFrom::Latest, RestoreMode::Node);
+    let cfg = restore_cfg(dest.path(), RestoreFrom::Latest, RestoreMode::Cluster);
     match restore::restore_if_requested(&cfg, data2.path()).unwrap() {
         RestoreOutcome::Restored {
             generation,
@@ -264,7 +264,7 @@ async fn backup_wipe_restore_round_trip() {
     }
     let store = open_store(data2.path()).unwrap();
     let marker = store.restored.clone().expect("restored store");
-    assert_eq!(marker.mode, RestoreMode::Node);
+    assert_eq!(marker.mode, RestoreMode::Cluster);
     assert_eq!(marker.generation, gen);
     assert_eq!(
         store.epoch, epoch,
@@ -454,7 +454,7 @@ async fn abort_releases_the_deletion_pause_and_keeps_the_previous_manifest() {
     // The previous MANIFEST is intact and restorable.
     let data2 = tempfile::tempdir().unwrap();
     restore::restore_if_requested(
-        &restore_cfg(dest.path(), RestoreFrom::Latest, RestoreMode::Node),
+        &restore_cfg(dest.path(), RestoreFrom::Latest, RestoreMode::Cluster),
         data2.path(),
     )
     .unwrap();
@@ -610,7 +610,7 @@ async fn restore_refusals_and_retry() {
         .to_string();
     let want = dump_data(&engine.store);
     close(engine);
-    let latest = restore_cfg(dest.path(), RestoreFrom::Latest, RestoreMode::Node);
+    let latest = restore_cfg(dest.path(), RestoreFrom::Latest, RestoreMode::Cluster);
 
     // Not requested.
     assert_eq!(
@@ -648,7 +648,7 @@ async fn restore_refusals_and_retry() {
         &restore_cfg(
             dest.path(),
             RestoreFrom::Generation(half.into()),
-            RestoreMode::Node,
+            RestoreMode::Cluster,
         ),
         tempfile::tempdir().unwrap().path(),
     )
@@ -711,7 +711,7 @@ async fn state_from_another_incarnation_starts_a_new_generation() {
     // used, so the state must not be trusted.
     let data2 = tempfile::tempdir().unwrap();
     restore::restore_if_requested(
-        &restore_cfg(dest.path(), RestoreFrom::Latest, RestoreMode::Node),
+        &restore_cfg(dest.path(), RestoreFrom::Latest, RestoreMode::Cluster),
         data2.path(),
     )
     .unwrap();
@@ -790,7 +790,7 @@ async fn s3_backup_round_trip() {
     let rcfg = BackupConfig {
         restore: Some(RestoreRequest {
             from: RestoreFrom::Latest,
-            mode: RestoreMode::Node,
+            mode: RestoreMode::Cluster,
             only: false,
         }),
         ..cfg
