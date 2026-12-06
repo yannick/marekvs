@@ -121,10 +121,18 @@ run-cluster: build
 
 # whole-cluster backup/restore against a local 3-node cluster (ports
 # 17400-17432): ring:hw repair, restore of cuts taken at different times,
-# node mode refused
+# node mode (seed from the node's own backup)
 [group('run')]
 backup-cluster-test *SCENARIOS: build
     ./tests/backup_cluster.sh "${CARGO_TARGET_DIR:-target}/debug/marekvs-server" {{SCENARIOS}}
+
+# joining a node from a checkpoint (plan 02) on a local cluster (ports
+# 17500-17534): no resurrection past gc_grace, scale-up, seed.adopt, writes
+# during the join, donor crash, join timeout; OLD_BIN=<binary> adds the
+# mixed-version scenario
+[group('run')]
+seed-cluster-test *SCENARIOS: build
+    ./tests/seed_cluster.sh "${CARGO_TARGET_DIR:-target}/debug/marekvs-server" {{SCENARIOS}}
 
 # ══ docker ═══════════════════════════════════════════════════════════════
 
