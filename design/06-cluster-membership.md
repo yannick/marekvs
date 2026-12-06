@@ -89,6 +89,14 @@ Streaming ── BootstrapDone{pid} ──► pid leaves the gate's pending set
 - Chunks apply through the normal **merge** path, one batch per shard
   closure (idempotent — a crashed bootstrap restarts safely; a concurrent
   client write to the joining node can't be clobbered).
+- **`BootstrapDone.as_of_seq`** is the donor's ring sequence read *before*
+  the first chunk: every write with a ring sequence at or below it is in the
+  stream (or superseded by a newer version that is). It is a lower bound and
+  nothing more: each 256-op chunk is its own on-shard read, so the stream is
+  a fuzzy image, and a write that lands behind the cursor reaches the joiner
+  through anti-entropy after it goes Active (pump delivers only to owners).
+  The joiner does not read the field today. (It used to be read after the
+  last chunk, which overstated the stream.)
 - **Crash resume**: unfinished pids are persisted under the meta key
   `join:pending` and re-requested at boot even though locally non-empty.
 - **Retries** use a capped per-pid backoff (5/10/20 s), deferred whenever

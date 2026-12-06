@@ -3185,6 +3185,13 @@ impl ReplEngine {
         // quadratic (O(n²/256) records visited) in partition size.
         let prefix = ikey::partition_prefix(pid);
         let mut cursor: Option<Vec<u8>> = None;
+        // `as_of_seq` is a lower bound: every write with a ring sequence at
+        // or below it was visible before the first chunk was read (the ring
+        // push runs in the commit hook, after visibility), so the stream holds
+        // it or something newer. It used to be read after the last chunk,
+        // which claimed writes that landed behind the cursor and were never
+        // streamed. No receiver reads it yet.
+        let as_of_seq = self.ring.last_seq();
         loop {
             let from = cursor.clone();
             let prefix_for_chunk = prefix.clone();
@@ -3258,13 +3265,7 @@ impl ReplEngine {
             }
         }
         self.mesh
-            .send_bulk(
-                peer,
-                PeerMsg::BootstrapDone {
-                    pid,
-                    as_of_seq: self.ring.last_seq(),
-                },
-            )
+            .send_bulk(peer, PeerMsg::BootstrapDone { pid, as_of_seq })
             .await;
         tracing::info!(pid, peer, records = sent, "partition streamed");
     }
