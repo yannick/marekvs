@@ -307,7 +307,13 @@ Reader memory is the one to watch: before ondaDB 0.7 it was unbounded and grew
 with *total stored bytes* rather than working set. `marekvs_db_reader_resident_bytes`
 against `marekvs_db_reader_budget_bytes` shows the headroom, and
 `marekvs_db_bloom_skips_total` / `marekvs_db_sst_probes_total` show whether bloom
-filters are actually filtering (the ratio should be high, not zero).
+filters are actually filtering. Since ondaDB 0.10 a point read stops at tables
+older than the version it already found, and those count as neither, so the
+skip ratio is low on a workload that mostly reads keys that exist; that is
+healthy. The broken-filter signal is zero skips while probes climb on a
+workload with many misses. `marekvs_db_block_cache_*` show whether the block
+cache holds the working set; [docs/metrics.md](docs/metrics.md) lists every
+series.
 
 **Compaction backlog** is the second. ondaDB 0.8.0 paces writers against
 `marekvs_db_compaction_debt_bytes` and, at its own hard ceiling (8 GiB), blocks

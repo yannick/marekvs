@@ -646,6 +646,10 @@ pub async fn debug(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     //
     // The scope must open on the shard thread: PerfContext is thread-affine and
     // counts into whatever scope is open on the thread doing the work.
+    //
+    // `multiget_parallel_reads` and `multiget_io_waits` (ondaDB 0.10) are not
+    // printed on purpose: they count only cold blocks on a storage tier that
+    // cannot mmap, and marekvs runs local storage only, so both are always 0.
     if args.len() >= 3 && eq_ignore_case(&args[1], "PERFCTX") {
         let keys: Vec<Vec<u8>> = args[2..].to_vec();
         for k in &keys {

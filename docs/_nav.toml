@@ -27,7 +27,7 @@ pages = ["replication", "consistency", "membership"]
 
 [[section]]
 title = "Operations"
-pages = ["kubernetes", "operator", "backup", "disk-reclaim", "build-deploy"]
+pages = ["kubernetes", "operator", "backup", "disk-reclaim", "metrics", "build-deploy"]
 
 [[section]]
 title = "Reference"

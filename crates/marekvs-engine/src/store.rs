@@ -9,6 +9,7 @@ pub mod cf_config;
 pub mod compression;
 pub mod engine_stats;
 pub mod expiry;
+pub mod format_upgrade;
 pub mod layout;
 pub mod read_view;
 pub mod reclaim;
@@ -449,6 +450,12 @@ pub struct Store {
     /// Bounded read snapshots ([`read_view`]). Revoked by [`Store::close`]
     /// before the database closes.
     pub views: Arc<read_view::ViewRegistry>,
+    /// Block cache capacity the database was opened with
+    /// (`MAREKVS_BLOCK_CACHE_BYTES`), exported next to the bytes it bounds.
+    pub block_cache_capacity: u64,
+    /// The 0.9 → epoch-1 conversion this data directory went through, if any,
+    /// as persisted by the open that did it ([`format_upgrade`]).
+    pub format_upgrade: Option<format_upgrade::FormatUpgradeInfo>,
     replication_observer: Arc<parking_lot::RwLock<Option<ondadb::CommitHookFn>>>,
     shards: Vec<Sender<Job>>,
     shard_handles: Vec<std::thread::JoinHandle<()>>,
@@ -726,8 +733,10 @@ impl Store {
             obsolete_delete_bps = opts.obsolete_delete_bytes_per_second,
             "ondaDB options"
         );
+        let block_cache_capacity = opts.block_cache_size as u64;
         let db = DB::open(opts)?;
-        if let Some(report) = db.last_format_upgrade() {
+        let converted = db.last_format_upgrade();
+        if let Some(report) = &converted {
             tracing::warn!(
                 report = ?report,
                 "ondaDB database upgraded from the 0.9 format to epoch 1; \
@@ -908,6 +917,10 @@ impl Store {
             // Backup state describes a database this one replaced.
             crate::backup::catalog::remove_state(data_path)?;
         }
+        // After the seed scrub, which would otherwise delete the report of a
+        // conversion this open just did to the seeded database.
+        let format_upgrade =
+            format_upgrade::record_and_load(&db, &meta, converted.as_ref(), now_ms());
 
         let mut shards = Vec::with_capacity(cfg.shard_threads);
         let mut shard_handles = Vec::with_capacity(cfg.shard_threads);
@@ -982,6 +995,8 @@ impl Store {
             maintenance,
             cf_config: cf_report,
             cf_create_only_drift,
+            block_cache_capacity,
+            format_upgrade,
             replication_observer,
             shards,
             shard_handles,

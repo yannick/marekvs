@@ -227,7 +227,7 @@ into the scratch image. The endpoints are implemented in the server:
 | `/ready` | readiness probe | 200 when phase ∈ {Active, Leaving}, else 503. A Leaving node stays ready to serve during drain; it flips to 503 at final exit. It is not the startup probe: a join (bootstrap stream or seed sync) can take longer than any startup budget, and a restart would only begin it again. |
 | `/alive` | startup + liveness probe | 200 while the process and shard threads are responsive and ondaDB is not erroring — a stuck shard fails liveness and the pod restarts. |
 | `/drain` | preStop hook | Sets the node to Leaving and gossips it: peers stop counting it as a placement target while it keeps serving. Returns once the phase is set; the pod then drains and exits within the grace period. |
-| `/metrics` | Prometheus scrape | Prometheus text format: per-command counters and latency histograms, RESP + mesh throughput, connection stats, replication-ring and cluster gauges. |
+| `/metrics` | Prometheus scrape | Prometheus text format: per-command counters and latency histograms, RESP + mesh throughput, connection stats, replication-ring and cluster gauges, storage-engine statistics. Every series is listed in the [metrics reference](../metrics/). |
 
 Readiness intentionally stays true through the Leaving phase, so a draining node
 keeps serving reads and writes until its final exit rather than being pulled from
@@ -323,8 +323,10 @@ rolling update naturally respects the health rule.
 - **Prometheus** on `:9121/metrics`: the `marekvs_cluster_*` gauges
   (`members`, `effective_rf_min`, `underreplicated_partitions`), a per-partition
   staleness gauge (worst-case age of the last anti-entropy round), per-peer
-  cursor lag, interest-table size, fetch/check rates, and per-command RESP
-  latencies.
+  cursor lag, interest-table size, fetch/check rates, per-command RESP
+  latencies, and the storage engine's cache, compaction and format-upgrade
+  statistics. The [metrics reference](../metrics/) lists every series and
+  suggests alert rules.
 - **`INFO replication`** mirrors the cluster gauges for `redis-cli` users
   (`cluster_members`, `underreplicated_partitions`, `effective_rf_min`).
 - **Structured logs** (tracing → JSON) to stdout; the level is

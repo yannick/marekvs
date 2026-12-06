@@ -1125,6 +1125,7 @@ impl ReplEngine {
             let mut fs_warned = false;
             let alive_every = store::gc_grace().div_f32(4.0).min(Duration::from_secs(30));
             let mut alive_at: Option<Instant> = None;
+            let mut pass: u64 = 0;
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let m = &self.engine.metrics;
@@ -1132,6 +1133,20 @@ impl ReplEngine {
                 // the gauges below are published.
                 self.store.views.sweep(Instant::now());
                 self.update_disk_guard(&mut fs_warned);
+                // The kept pre-conversion database: at start, then every 5
+                // minutes. A directory walk (two files per 0.9 table), so off
+                // the executor.
+                if pass.is_multiple_of(150) {
+                    let dir = self.store.data_dir.clone();
+                    if let Ok(bytes) = tokio::task::spawn_blocking(move || {
+                        store::format_upgrade::pre_upgrade_backup_bytes(&dir)
+                    })
+                    .await
+                    {
+                        m.db_format_upgrade_backup_bytes.set(bytes as i64);
+                    }
+                }
+                pass += 1;
                 self.update_counter_field_gate();
                 // alive:last heartbeat — only while Active/Leaving: a crash
                 // mid-rejoin must keep measuring downtime from the PRE-death

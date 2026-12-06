@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use marekvs_engine::store::format_upgrade::pre_upgrade_backup_bytes;
 use marekvs_engine::store::{layout::DB_SUBDIR, Store, StoreConfig};
 use ondadb::SyncMode;
 
@@ -87,8 +88,16 @@ fn a_0_3_6_data_directory_is_upgraded_with_every_record() {
     assert!(!store.epoch_fresh, "the store epoch was minted again");
     let epoch = store.epoch;
     assert_contents(&store);
+    // The report is kept for the metrics (plan 09).
+    let info = store.format_upgrade.expect("the conversion is recorded");
+    assert!(info.source_bytes > 0 && info.upgraded_bytes > 0, "{info:?}");
+    assert!(info.tables > 0 && info.entries > 0, "{info:?}");
+    assert_eq!(info.column_families, 2, "{info:?}");
+    assert!(info.verify_scan && !info.resumed, "{info:?}");
+    assert!(info.completed_unix_ms > 0);
     drop(store);
     assert_eq!(backups(dir.path()).len(), 1, "the 0.9 directory is kept");
+    assert!(pre_upgrade_backup_bytes(dir.path()) > 0);
     assert_ne!(
         std::fs::read(dir.path().join(DB_SUBDIR).join("MANIFEST")).unwrap(),
         before
@@ -97,6 +106,11 @@ fn a_0_3_6_data_directory_is_upgraded_with_every_record() {
     // A second open is an ordinary one.
     let store = open(dir.path()).unwrap();
     assert!(store.db.last_format_upgrade().is_none());
+    assert_eq!(
+        store.format_upgrade,
+        Some(info),
+        "the report outlives the open that converted"
+    );
     assert_eq!(store.epoch, epoch);
     assert_contents(&store);
     drop(store);
@@ -107,6 +121,11 @@ fn a_0_3_6_data_directory_is_upgraded_with_every_record() {
     let store = open(dir.path()).unwrap();
     std::env::remove_var("MAREKVS_FORMAT_UPGRADE_KEEP_BACKUP");
     assert_contents(&store);
+    assert!(
+        store.format_upgrade.is_some(),
+        "recorded without a backup too"
+    );
     drop(store);
     assert!(backups(dir.path()).is_empty());
+    assert_eq!(pre_upgrade_backup_bytes(dir.path()), 0);
 }
