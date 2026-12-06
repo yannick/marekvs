@@ -392,3 +392,82 @@ async fn read_path_bench() {
         }
     }
 }
+
+/// The store read helpers alone, timed in a loop inside one shard job: no
+/// shard round trip, no reply, so the difference between two builds is the
+/// read path itself. Ignored by default, like `read_path_bench`.
+#[tokio::test]
+#[ignore]
+async fn shard_read_bench() {
+    let iters: usize = std::env::var("MAREKVS_BENCH_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100_000)
+        * 10;
+    let (_d, e) = engine();
+    let sizes: [(&str, usize); 3] = [("100B", 100), ("1KiB", 1024), ("64KiB", 64 * 1024)];
+    for (name, len) in sizes {
+        let v = vec![b'v'; len];
+        let sk = format!("s:{name}").into_bytes();
+        let hk = format!("h:{name}").into_bytes();
+        string_cmd::set(&e, &a(&[b"SET", &sk, &v])).await;
+        hash::hset(&e, &a(&[b"HSET", &hk, b"f", &v]), false).await;
+    }
+    println!(
+        "{:<12} {:<6} {:<9} {:>8}",
+        "helper", "size", "tier", "ns/op"
+    );
+    for tier in ["memtable", "flushed"] {
+        if tier == "flushed" {
+            flush_memtable(&e.store).await;
+        }
+        for (name, len) in sizes {
+            let n = if len > 4096 { iters / 10 } else { iters };
+            let sk = format!("s:{name}").into_bytes();
+            let hk = format!("h:{name}").into_bytes();
+            type Helper = Box<dyn Fn(&ShardCtx) + Send>;
+            let arms: Vec<(&str, &[u8], Helper)> = vec![
+                ("read_lww", &sk, {
+                    let ik = ikey::string_key(&sk);
+                    Box::new(move |ctx| {
+                        std::hint::black_box(store::read_lww(ctx, &ik, 0));
+                    })
+                }),
+                ("read_element", &hk, {
+                    let ik = ikey::hash_field_key(&hk, b"f");
+                    Box::new(move |ctx| {
+                        std::hint::black_box(store::read_element(ctx, &ik, 0));
+                    })
+                }),
+                ("check_type", &hk, {
+                    let k = hk.clone();
+                    Box::new(move |ctx| {
+                        let _ = std::hint::black_box(store::check_type(ctx, &k, head::CTYPE_HASH));
+                    })
+                }),
+                ("key_type", &sk, {
+                    let k = sk.clone();
+                    Box::new(move |ctx| {
+                        std::hint::black_box(store::key_type(ctx, &k));
+                    })
+                }),
+            ];
+            for (helper, key, f) in arms {
+                let ns = e
+                    .store
+                    .run_key(key, move |ctx| {
+                        for _ in 0..n / 10 {
+                            f(ctx);
+                        }
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..n {
+                            f(ctx);
+                        }
+                        t0.elapsed().as_nanos() as f64 / n as f64
+                    })
+                    .await;
+                println!("{helper:<12} {name:<6} {tier:<9} {ns:>8.0}");
+            }
+        }
+    }
+}
