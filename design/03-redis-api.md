@@ -40,9 +40,13 @@
 | OBJECT ENCODING/REFCOUNT/IDLETIME/FREQ | v1 (static/stub answers) |
 | STICK, conditional DELEX/IFEQ variants | ✗ |
 
-SCAN cursors encode `(pid, ondadb-key-offset)`; guaranteed-terminating,
-at-least-once semantics like Redis. KEYS does a full prefix walk — documented
-as expensive.
+A SCAN cursor is the hex-encoded internal key of the last record the previous
+call examined; the next call seeks just past it, so a call reads only its own
+budget (`COUNT × 64` records) and the iteration always reaches `0`. It is
+stateless: no snapshot is held between calls, giving Redis's at-least-once
+semantics for keys present throughout. KEYS does a full walk — documented as
+expensive. Both, with `RANDOMKEY`, `DBSIZE` and `FLUSHALL`'s enumeration, read
+off shard 0 under bounded read views (design/05 §Read views).
 
 ### Hashes (`hset_family.cc`)
 

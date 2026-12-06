@@ -48,9 +48,37 @@ in both directions.
 ```
 
 Buckets are **dirty-marked** by the commit hook (a bit set, nothing else) and
-recomputed lazily by prefix scan at sync time on the shard thread. A bucket is
-~1/256 of a partition (≈1/1M of the keyspace), so scan cost is bounded and the
-hook never needs old values.
+recomputed lazily by prefix scan at sync time. A bucket is ~1/256 of a
+partition (≈1/1M of the keyspace), so scan cost is bounded and the hook never
+needs old values. The scan runs off the shard thread under a
+[read view](#read-views), and its root is cached together with the partition
+generation read in the same shard job, so a partition under steady writes still
+gets a root every round.
+
+### Read views
+
+<a name="read-views"></a>
+A **read view** is a pinned ondaDB snapshot with a hard hold bound, used for
+reads that should not occupy a shard thread:
+
+- **Anti-entropy** digests and roots, the `MerkleBuckets` responder (one pass
+  for the digests and every differing bucket's entries), `BucketKeys` and
+  serving `RequestKeys`. Reads that justify a deletion (the gc_grace rejoin
+  drop) and partitions with a cold marker stay on the shard.
+- **`KEYS`, `SCAN`, `RANDOMKEY`, `DBSIZE`, `INFO keyspace`, `FLUSHALL`** walk
+  the keyspace off shard 0, in chunks that re-pin every 15 s, so they no longer
+  stall every key on shard 0 and always complete. **`SCAN` holds no snapshot
+  between calls**: its guarantee is Redis's (a key present for the whole
+  iteration is returned at least once; keys added or removed during it may or
+  may not appear).
+
+A view is consistent against writes, not against time (TTL keeps running).
+Every user falls back to the on-shard read when a pin is refused (limit, disk
+or compaction-debt write stop, or `MAREKVS_READ_VIEWS=off`). A watchdog revokes
+any view past its deadline (ceiling `MAREKVS_READ_VIEW_MAX_HOLD_MS`, 30 s);
+while a view is held, compaction retains at most the bytes written during the
+hold. Alert on `marekvs_read_view_oldest_age_seconds > 60` for a minute, or on
+any increase of `marekvs_read_view_revoked_total`.
 
 ### Round protocol
 
@@ -244,6 +272,9 @@ config).
 | stranded-record AE | every 3rd round | const (marekvs-repl) | push-only roots for non-owned pids with local data (chaos finding, design/10) |
 | **published staleness bound** | **15 s worst / ms typical** | derived | derivation above |
 | merkle buckets / partition | 256 | const (marekvs-repl `BUCKETS`) | content-aware digests: (ikey, hlc, value_hash) |
+| read views | on | env `MAREKVS_READ_VIEWS` | `off` = AE and keyspace walks read on the shard as before |
+| read view limit | 4 | env `MAREKVS_READ_VIEW_MAX_LIVE` | over it a pin is refused and the caller reads on the shard |
+| read view hold ceiling | 30 s | env `MAREKVS_READ_VIEW_MAX_HOLD_MS` | watchdog revocation; per purpose `MAREKVS_READ_VIEW_{AE,BOOTSTRAP,KEYSPACE}_HOLD_MS` (10 s / 15 s / 30 s); metrics `marekvs_read_view_*` |
 | interest_lease | 60 s | const (marekvs-repl `INTEREST_LEASE`) | connection-scoped |
 | interest renew interval | — | design (15 s) | _Planned_ — `InterestRenew` msg exists and is handled but never sent; leases refresh by re-fetch on expiry |
 | read-through fetch timeout | 300 ms | const (marekvs-repl `FETCH_TIMEOUT`) | miss → serve local/empty, AE reconciles |
