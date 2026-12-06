@@ -375,61 +375,118 @@ pub fn dirty_chunks(levels: &[Vec<SstMeta>], chunks: &[Chunk]) -> Vec<Chunk> {
 /// writes all its outputs before retiring its inputs, and output never
 /// exceeds input).
 ///
-/// Mirrors `compact_range_locked`: a push out of L0 takes **all** of L0 (L0
-/// files span nearly every partition) plus every L1 table overlapping it; each
-/// deeper push takes the in-chunk tables of its level, everything pushed into
-/// them from above, and the next level's tables overlapping them; the bottom
-/// is then rewritten in place.
+/// Mirrors `compact_range_locked`. Each push `L -> L+1` takes the level's
+/// tables whose span (points **and fragments**) reaches into the chunk — for
+/// L0 the whole level, since flushed files overlap nearly every partition —
+/// plus every `L+1` table overlapping the sources' **whole** key span
+/// (`gather_target`). The fragment span is what matters after a scattered
+/// purge: one flushed table carries fragments from the lowest to the highest
+/// purged partition, so the first push of the first chunk pulls in nearly the
+/// entire next level, whatever the chunk bounds. The push's in-chunk output
+/// is the next level's source; the bottom is then rewritten in place for the
+/// in-chunk tables no push touched.
 pub fn estimate_peak_bytes(levels: &[Vec<SstMeta>], chunk: &Chunk) -> u64 {
     let Some(bottom) = bottom_level(levels) else {
         return 0;
-    };
-    let in_chunk = |level: usize| -> u64 {
-        levels
-            .get(level)
-            .map(|l| {
-                l.iter()
-                    .filter(|t| chunk.holds_table(t))
-                    .map(table_bytes)
-                    .sum()
-            })
-            .unwrap_or(0)
     };
     let l0: u64 = levels[0].iter().map(table_bytes).sum();
     if bottom == 0 {
         // A one-level family: the whole of L0 moves to a new L1.
         return l0;
     }
-    let mut peak = 0u64;
-    // In-chunk bytes sitting at the current source level once everything
-    // above has been pushed into it.
-    let mut carry = in_chunk(1);
-    if l0 > 0 {
-        // L0 files overlap nearly every partition, so the push takes the
-        // whole of L0 and every L1 table overlapping it.
-        let l1_all: u64 = levels[1].iter().map(table_bytes).sum();
-        peak = l0 + l1_all;
-        if bottom == 1 {
-            // The bottom rewrite skips tables a push just wrote.
-            return peak;
+    type Span = (Vec<u8>, Vec<u8>);
+    let widen = |acc: &mut Option<Span>, t: &SstMeta| {
+        let (lo, hi) = point_or_fragment_span(t);
+        match acc {
+            None => *acc = Some((lo.to_vec(), hi.to_vec())),
+            Some((a, b)) => {
+                if lo < a.as_slice() {
+                    *a = lo.to_vec();
+                }
+                if hi > b.as_slice() {
+                    *b = hi.to_vec();
+                }
+            }
         }
-        // Of that push's output, the part inside the chunk travels on. How
-        // L0 is distributed is unknown: assume the chunk's share of the
-        // bottom.
-        let bottom_total: u64 = levels[bottom].iter().map(table_bytes).sum();
-        let share = if bottom_total == 0 {
-            l0
-        } else {
-            ((l0 as u128 * chunk.bytes as u128) / bottom_total as u128).min(l0 as u128) as u64
+    };
+    let overlaps = |t: &SstMeta, span: &Span| {
+        let (lo, hi) = point_or_fragment_span(t);
+        lo <= span.1.as_slice() && hi >= span.0.as_slice()
+    };
+    let mut peak = 0u64;
+    // Source of the next push: bytes, and the key span gather_target sees.
+    let mut src_bytes = 0u64;
+    let mut src_span: Option<Span> = None;
+    // Ids of bottom tables some push rewrote (the bottom pass skips them).
+    let mut pushed_into_bottom: Vec<u64> = Vec::new();
+    if l0 > 0 {
+        src_bytes = l0;
+        for t in &levels[0] {
+            widen(&mut src_span, t);
+        }
+    }
+    for level in 0..bottom {
+        if level > 0 {
+            // In-chunk tables already at this level join what was pushed in.
+            for t in levels[level].iter().filter(|t| chunk.holds_table(t)) {
+                if src_span
+                    .as_ref()
+                    .is_none_or(|s| !overlaps(t, s) || src_bytes == 0)
+                {
+                    src_bytes += table_bytes(t);
+                }
+                widen(&mut src_span, t);
+            }
+        }
+        let Some(span) = src_span.clone() else {
+            continue;
         };
-        carry += share;
+        if src_bytes == 0 {
+            continue;
+        }
+        let next = &levels[level + 1];
+        let targets: Vec<&SstMeta> = next.iter().filter(|t| overlaps(t, &span)).collect();
+        let tgt: u64 = targets.iter().map(|t| table_bytes(t)).sum();
+        peak = peak.max(src_bytes + tgt);
+        if level + 1 == bottom {
+            pushed_into_bottom.extend(targets.iter().map(|t| t.id));
+            break;
+        }
+        if tgt == 0 {
+            // Nothing to merge with: the output is the source moved down a
+            // level, span and all (a fragment-only table stays as wide).
+            continue;
+        }
+        // What travels on is the push's output that lies in the chunk: the
+        // in-chunk targets, plus the chunk's share of the source. Outputs are
+        // cut along the targets, so their spans are the targets' intervals.
+        let tgt_in: u64 = targets
+            .iter()
+            .filter(|t| chunk.holds_table(t))
+            .map(|t| table_bytes(t))
+            .sum();
+        let share = ((src_bytes as u128 * tgt_in as u128) / tgt as u128) as u64;
+        src_bytes = share + tgt_in;
+        src_span = None;
+        for t in targets.iter().filter(|t| chunk.holds_table(t)) {
+            widen(&mut src_span, t);
+        }
+        if src_span.is_none() && src_bytes > 0 {
+            // Output with no in-chunk target table: it spans the chunk.
+            let lo = chunk.lo_key().map(|k| k.to_vec()).unwrap_or_default();
+            let hi = chunk
+                .hi_key()
+                .map(|k| k.to_vec())
+                .unwrap_or_else(|| vec![0xFF; 3]);
+            src_span = Some((lo, hi));
+        }
     }
-    for level in 1..bottom {
-        let job = carry + in_chunk(level + 1);
-        peak = peak.max(job);
-        carry = job;
-    }
-    peak.max(in_chunk(bottom))
+    let bottom_rewrite: u64 = levels[bottom]
+        .iter()
+        .filter(|t| chunk.holds_table(t) && !pushed_into_bottom.contains(&t.id))
+        .map(table_bytes)
+        .sum();
+    peak.max(bottom_rewrite)
 }
 
 /// Dead bytes a batch of purges left behind, assuming equal-sized partitions:
@@ -1495,29 +1552,53 @@ mod tests {
         let l1: Vec<SstMeta> = (0..4)
             .map(|i| t(1, &k(i * 1000, b""), &k(i * 1000 + 999, b""), 100))
             .collect();
-        let l2: Vec<SstMeta> = (0..8)
+        let mut l2: Vec<SstMeta> = (0..8)
             .map(|i| t(2, &k(i * 500, b""), &k(i * 500 + 499, b""), 1000))
             .collect();
+        for (i, t) in l2.iter_mut().enumerate() {
+            t.id = 100 + i as u64;
+        }
         let levels = vec![l0, l1, l2];
         let chunk = Chunk {
             lo: 0,
             hi: 500,
             bytes: 1000,
         };
-        let peak = estimate_peak_bytes(&levels, &chunk);
-        // The L0 push alone is all of L0 + all of L1.
-        assert!(peak >= 60 + 400, "{peak}");
-        // The L1 -> L2 push takes at least the in-chunk L2 table.
-        assert!(peak >= 1000, "{peak}");
-        // And it is not the whole store.
-        assert!(peak < 60 + 400 + 8000, "{peak}");
-        // No L0: the first push is L1 -> L2.
+        // L0 push: all of L0 + all of L1 (460). L1 -> L2: the in-chunk L1
+        // table (pids 0..999) and its share of L0, plus both L2 tables under
+        // pids 0..999 (2000).
+        assert_eq!(estimate_peak_bytes(&levels, &chunk), 115 + 2000);
+        // No L0: the first push is L1 -> L2 from the one in-chunk L1 table.
         let no_l0 = vec![vec![], levels[1].clone(), levels[2].clone()];
-        let p = estimate_peak_bytes(&no_l0, &chunk);
-        assert_eq!(p, 100 + 1000);
+        assert_eq!(estimate_peak_bytes(&no_l0, &chunk), 100 + 2000);
+        // Nothing above the bottom: an in-place rewrite of the chunk.
+        let flat = vec![vec![], vec![], levels[2].clone()];
+        assert_eq!(estimate_peak_bytes(&flat, &chunk), 1000);
         // Only L0.
         assert_eq!(estimate_peak_bytes(&[levels[0].clone()], &chunk), 60);
         assert_eq!(estimate_peak_bytes(&[], &chunk), 0);
+    }
+
+    #[test]
+    fn a_wide_fragment_table_pulls_the_whole_next_level_into_any_chunk() {
+        // After a scattered purge: one flushed table carrying fragments from
+        // pid 3 to pid 4000, no points, above a bottom of 8 tables.
+        let mut frag = t(0, b"", b"", 1);
+        frag.range_count = 50;
+        frag.range_min_key = Some(k(3, b""));
+        frag.range_max_key = Some(k(4001, b""));
+        let l2: Vec<SstMeta> = (0..8)
+            .map(|i| t(2, &k(i * 500, b""), &k(i * 500 + 499, b""), 1000))
+            .collect();
+        let levels = vec![vec![frag], vec![], l2];
+        let chunk = Chunk {
+            lo: 0,
+            hi: 500,
+            bytes: 1000,
+        };
+        // The L0 -> L1 push is tiny, but the L1 -> L2 push of its output
+        // spans pids 3..4000 and takes the whole bottom, not one chunk.
+        assert!(estimate_peak_bytes(&levels, &chunk) >= 8000);
     }
 
     #[test]
