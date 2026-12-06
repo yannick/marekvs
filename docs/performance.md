@@ -76,6 +76,34 @@ shard/tokio boundary and is explicitly deferred.
 | `write_buffer_size` | 128 MiB | fewer, larger L0 files under write bursts |
 | `unified_memtable` | off | only two CFs (`data`, `meta`) — not needed |
 
+### Tombstone-density compaction
+
+`MAREKVS_TOMBSTONE_DENSITY_TRIGGER` (default `0`, off) and
+`MAREKVS_TOMBSTONE_DENSITY_MIN_ENTRIES` (default `4096`) set ondaDB's
+tombstone-density trigger on the `data` family. The trigger compacts a table as
+soon as the share of its entries that are engine tombstones reaches the
+threshold.
+
+- **What it sees.** Only engine point deletes. DEL, expiry and CRDT deletes are
+  puts in marekvs and are not counted, so the trigger does nothing for them;
+  periodic compaction (`MAREKVS_PERIODIC_COMPACTION_SECS`) reclaims those.
+  The one source it does see is **sorted-set score churn** (ZINCRBY, ZADD on an
+  existing member), which deletes the old score-index entry.
+- **Which value.** A flushed table of pure score churn is about one third
+  tombstones, so `0.5` never fires on it. `0.3` does. On a local single-node
+  run, `0.3` cut mean disk use by 73% and read p50/p99 by 33%/20%, at 9% more
+  bytes written per op. Details and caveats are in
+  [the investigation](investigations/2026-12-06-tombstone-density.md).
+- **When it takes effect.** Only on a **new data directory**. ondaDB persists
+  the value when the `data` family is created and cannot change it afterwards.
+  Setting the variable on an existing node logs a warning at start, and
+  `INFO persistence` and `marekvs_db_cf_config{field="tombstone_density_trigger"}`
+  show the value actually in force. Rolling back means rebuilding the node's
+  data directory.
+- **Whether it would help.** Check `marekvs_db_tombstones / marekvs_db_entries`
+  first. Near zero means it has nothing to do. Once it is on,
+  `marekvs_db_tombstone_density_compactions` counts the jobs it picked.
+
 ### Memory
 
 - No user data lives in process heaps beyond transient buffers — the ondaDB block
