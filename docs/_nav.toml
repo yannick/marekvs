@@ -32,3 +32,7 @@ pages = ["kubernetes", "operator", "backup", "disk-reclaim", "metrics", "build-d
 [[section]]
 title = "Reference"
 pages = ["performance", "testing", "lua-scripting"]
+
+[[section]]
+title = "Releases"
+pages = ["releases/0.5.0"]

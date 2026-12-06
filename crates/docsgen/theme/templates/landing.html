@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{title}}</title>
-<meta name="description" content="MareKVS combines SSD-backed storage with JSON and Protobuf CRDTs, Redis-compatible clients, and partition-safe distributed budgets.">
+<meta name="description" content="MareKVS combines SSD-backed storage with JSON and Protobuf CRDTs, Redis-compatible clients, partition-safe distributed budgets, and online backups to object storage.">
 <link rel="icon" type="image/svg+xml" href="{{base}}/assets/brand/favicon.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -72,6 +72,7 @@
           <span class="chip">JSON CRDTs</span>
           <span class="chip">Protobuf CRDTs</span>
           <span class="chip">Escrow budgets</span>
+          <span class="chip">Object-store backups</span>
           <span class="chip">Redis protocol</span>
         </div>
       </div>
@@ -149,10 +150,71 @@
     </div>
   </section>
 
-  <!-- DOCUMENT REVIEW -->
-  <section class="band alt" id="document-review">
+  <!-- OPERATIONS -->
+  <section class="band alt" id="operations">
     <div class="section-head">
-      <span class="sec-num">02</span><h2>Review document changes before applying them</h2><div class="rule"></div>
+      <span class="sec-num">02</span><h2>Built to run in production</h2><div class="rule"></div>
+    </div>
+    <p class="band-lede">Back up while serving, start a replacement node from
+    a backup instead of a full copy, and get disk back after a scale-out.
+    Version 0.5.0 also lets you tune the storage engine on existing data and
+    see what it is doing.</p>
+    <div class="feature-grid">
+      <div class="feat card">
+        <div class="feat-ico" aria-hidden="true">⇧</div>
+        <h3>Backup to object storage</h3>
+        <p>Each node copies its database to S3, MinIO or a filesystem while it
+        keeps serving: full generations, incrementals, a schedule and
+        retention. Restore a whole cluster from its backups.</p>
+        <a href="{{base}}/docs/backup/">Explore backup &amp; restore →</a>
+      </div>
+      <div class="feat card">
+        <div class="feat-ico" aria-hidden="true">⇥</div>
+        <h3>Fast node bootstrap</h3>
+        <p>A new or replaced node starts from a backup, checks every partition
+        it will own against a live replica, and fetches only what differs.
+        Deleted keys stay deleted, however old the backup.</p>
+        <a href="{{base}}/docs/backup/#seeding-a-node-from-a-backup">Seed a node →</a>
+      </div>
+      <div class="feat card">
+        <div class="feat-ico" aria-hidden="true">⌫</div>
+        <h3>Disk reclaim after scale-out</h3>
+        <p>Nodes drop the partitions they gave up once the new owners prove
+        they hold them. A reclaim worker then returns the space, within
+        free-space and backup gates.</p>
+        <a href="{{base}}/docs/disk-reclaim/">Explore disk reclaim →</a>
+      </div>
+      <div class="feat card">
+        <div class="feat-ico" aria-hidden="true">≋</div>
+        <h3>Live engine tuning</h3>
+        <p>Change compression (LZ4, Zstd or a per-level layout), periodic
+        compaction and other storage settings with a restart. They apply to
+        existing data directories, and every change is logged.</p>
+        <a href="{{base}}/docs/performance/#compression">Tune storage →</a>
+      </div>
+      <div class="feat card">
+        <div class="feat-ico" aria-hidden="true">∿</div>
+        <h3>Metrics and read profiling</h3>
+        <p>Prometheus series for caches, compaction, backups and reclaim, each
+        documented with suggested alerts. Read profiling turns on for a
+        bounded sample window when you need it.</p>
+        <a href="{{base}}/docs/metrics/">Browse the metrics →</a>
+      </div>
+      <div class="feat card">
+        <div class="feat-ico" aria-hidden="true">◈</div>
+        <h3>Correctness hardening</h3>
+        <p>Concurrent <code>HINCRBY</code> from any node is never lost,
+        <code>SCAN</code> always completes, and keyspace walks no longer
+        stall a shard. An incomplete <code>FLUSHALL</code> deletes nothing.</p>
+        <a href="{{base}}/docs/releases/0.5.0/">Read the 0.5.0 notes →</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- DOCUMENT REVIEW -->
+  <section class="band" id="document-review">
+    <div class="section-head">
+      <span class="sec-num">03</span><h2>Review document changes before applying them</h2><div class="rule"></div>
     </div>
     <p class="band-lede">The experimental <code>DIFF.*</code> extension turns
     structured document versions into suggestions you can review individually,
@@ -184,7 +246,7 @@
   <!-- GUARANTEES -->
   <section class="band alt">
     <div class="section-head">
-      <span class="sec-num">03</span><h2>Consistency guarantees</h2><div class="rule"></div>
+      <span class="sec-num">04</span><h2>Consistency guarantees</h2><div class="rule"></div>
     </div>
     <p class="band-lede">MareKVS accepts reads and writes during network partitions.
     Replicas are eventually consistent; clients on different nodes may read different
@@ -213,7 +275,7 @@
   <!-- ARCHITECTURE -->
   <section class="band">
     <div class="section-head">
-      <span class="sec-num">04</span><h2>Cluster architecture</h2><div class="rule"></div>
+      <span class="sec-num">05</span><h2>Cluster architecture</h2><div class="rule"></div>
     </div>
     <div class="card diagram-card">
 <pre class="ascii"><code>          Redis clients (redis-cli, any RESP driver)
@@ -237,7 +299,7 @@
   <!-- PERFORMANCE -->
   <section class="band alt">
     <div class="section-head">
-      <span class="sec-num">05</span><h2>Performance targets and measurements</h2><div class="rule"></div>
+      <span class="sec-num">06</span><h2>Performance targets and measurements</h2><div class="rule"></div>
     </div>
     <div class="stat-row">
       <div class="stat card"><div class="stat-num">~100µs</div><div class="stat-lbl">GET p50 target</div></div>
@@ -257,7 +319,7 @@
   <!-- QUICKSTART -->
   <section class="band">
     <div class="section-head">
-      <span class="sec-num">06</span><h2>Run a local node</h2><div class="rule"></div>
+      <span class="sec-num">07</span><h2>Run a local node</h2><div class="rule"></div>
     </div>
     <div class="quick-grid">
       <div class="card quick-card">
