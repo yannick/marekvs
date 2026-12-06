@@ -225,8 +225,14 @@ async fn purge_partitions_except(store: &Arc<Store>, owned: &[Pid]) -> (u32, u32
 /// - `cluster` mode sets `alive:last` to now: every node was restored, so the
 ///   cohort must not run the gc_grace pull-only rejoin, in which the first
 ///   node to go Active becomes the sync source and the others drop whatever
-///   it lacks. `node` mode keeps the backup's value, so a backup older than
-///   gc_grace rejoins pull-only against live peers.
+///   it lacks.
+/// - `node` mode sets `alive:last` to the backup's cut (a lower bound read
+///   before the checkpoint), so a backup older than gc_grace rejoins
+///   pull-only against live peers. The restored heartbeat alone is not
+///   enough: a backup taken before the node's first heartbeat has none, and
+///   a node without one bootstraps as a fresh member, merging the backup's
+///   records whose tombstones the cluster has since purged back in. With no
+///   known cut, a missing heartbeat becomes 1, which forces the rejoin.
 ///
 /// Idempotent: the marker stays until the node has finished joining, and a
 /// restart before then applies the same repairs again.
@@ -235,38 +241,51 @@ async fn apply_restore_repairs(store: &Arc<Store>) {
         return;
     };
     let cluster_mode = marker.mode == marekvs_engine::backup::restore::RestoreMode::Cluster;
+    let source_cut = marker.source_cut_unix_ms;
     let result = store
-        .run(0, move |ctx| -> Result<(u64, u64), ondadb::OndaError> {
-            let restored_hw = match ctx.db.get(&ctx.meta, RING_HW_KEY) {
-                Ok(v) if v.len() == 8 => u64::from_be_bytes(v.as_slice().try_into().unwrap()),
-                _ => 0,
-            };
-            let now = store::now_ms();
-            let hw = restored_hw.max(now.saturating_mul(1000));
-            ctx.db
-                .put(&ctx.meta, RING_HW_KEY, &hw.to_be_bytes(), Duration::ZERO)?;
-            if cluster_mode {
+        .run(
+            0,
+            move |ctx| -> Result<(u64, u64, u64), ondadb::OndaError> {
+                let read_u64 = |key: &[u8]| match ctx.db.get(&ctx.meta, key) {
+                    Ok(v) if v.len() == 8 => {
+                        Some(u64::from_be_bytes(v.as_slice().try_into().unwrap()))
+                    }
+                    _ => None,
+                };
+                let restored_hw = read_u64(RING_HW_KEY).unwrap_or(0);
+                let now = store::now_ms();
+                let hw = restored_hw.max(now.saturating_mul(1000));
+                ctx.db
+                    .put(&ctx.meta, RING_HW_KEY, &hw.to_be_bytes(), Duration::ZERO)?;
+                let alive = if cluster_mode {
+                    now
+                } else {
+                    source_cut
+                        .filter(|&c| c > 0)
+                        .or_else(|| read_u64(ALIVE_LAST_KEY))
+                        .unwrap_or(1)
+                };
                 ctx.db.put(
                     &ctx.meta,
                     ALIVE_LAST_KEY,
-                    &now.to_be_bytes(),
+                    &alive.to_be_bytes(),
                     Duration::ZERO,
                 )?;
-            }
-            Ok((restored_hw, hw))
-        })
+                Ok((restored_hw, hw, alive))
+            },
+        )
         .await;
     // Durable before anything is replicated from the new sequence space.
     // Synced off the shard thread (see the alive:last heartbeat).
     let db = store.db.clone();
     let synced = tokio::task::spawn_blocking(move || db.sync_wal()).await;
     match (result, synced) {
-        (Ok((from, to)), Ok(Ok(()))) => tracing::warn!(
+        (Ok((from, to, alive)), Ok(Ok(()))) => tracing::warn!(
             generation = marker.generation,
             mode = marker.mode.as_str(),
             ring_hw_restored = from,
             ring_hw = to,
-            alive_reset = cluster_mode,
+            alive_last = alive,
             "applied restore repairs"
         ),
         (r, s) => panic!(
@@ -2073,7 +2092,19 @@ impl ReplEngine {
             }
             let (entries, gap) = self.ring.read_after(cursor, BATCH_MAX_OPS);
             if gap {
-                tracing::warn!(peer, "ring gap for peer; relying on anti-entropy");
+                tracing::warn!(peer, cursor, "ring gap for peer; relying on anti-entropy");
+                if entries.is_empty() {
+                    // The whole stretch after the cursor is gone (e.g. the
+                    // ring restarted far above it after a restore raised
+                    // ring:hw): skip it, so the gap is reported once rather
+                    // than on every pump until the next local write.
+                    let mut flows = self.flows.lock();
+                    if let Some(flow) = flows.get_mut(&peer) {
+                        if flow.sent == cursor {
+                            flow.sent = last;
+                        }
+                    }
+                }
             }
             if entries.is_empty() {
                 continue;
@@ -3853,24 +3884,31 @@ mod restore_repair_tests {
     /// A store whose meta carries pre-failure replication state, reopened as
     /// restored in `mode`.
     fn restored(dir: &std::path::Path, mode: RestoreMode) -> Arc<Store> {
+        restored_at(dir, mode, Some(456), Some(123))
+    }
+
+    /// The same, from a backup cut at `cut` that carried heartbeat `alive`.
+    fn restored_at(
+        dir: &std::path::Path,
+        mode: RestoreMode,
+        cut: Option<u64>,
+        alive: Option<u64>,
+    ) -> Arc<Store> {
         {
             let s = open(dir);
             s.db.put(&s.meta, RING_HW_KEY, &5u64.to_be_bytes(), Duration::ZERO)
                 .unwrap();
-            s.db.put(
-                &s.meta,
-                ALIVE_LAST_KEY,
-                &123u64.to_be_bytes(),
-                Duration::ZERO,
-            )
-            .unwrap();
+            if let Some(a) = alive {
+                s.db.put(&s.meta, ALIVE_LAST_KEY, &a.to_be_bytes(), Duration::ZERO)
+                    .unwrap();
+            }
         }
         let marker = RestoreMarker {
             format: 1,
             mode,
             generation: "gen-20261206T000000Z".into(),
             sequence: Some(0),
-            source_cut_unix_ms: Some(1),
+            source_cut_unix_ms: cut,
             started_unix_ms: 2,
             completed_unix_ms: Some(3),
         };
@@ -3885,7 +3923,7 @@ mod restore_repair_tests {
     }
 
     #[tokio::test]
-    async fn node_mode_raises_the_ring_and_keeps_the_heartbeat() {
+    async fn node_mode_raises_the_ring_and_dates_the_heartbeat_to_the_cut() {
         let dir = tempfile::tempdir().unwrap();
         let s = restored(dir.path(), RestoreMode::Node);
         let before = store::now_ms() * 1000;
@@ -3897,12 +3935,26 @@ mod restore_repair_tests {
         );
         assert_eq!(
             meta_u64(&s, ALIVE_LAST_KEY),
-            123,
-            "node mode keeps alive:last"
+            456,
+            "node mode: alive:last = the cut"
         );
         // Idempotent and monotonic across a second application.
         apply_restore_repairs(&s).await;
         assert!(meta_u64(&s, RING_HW_KEY) >= hw);
+    }
+
+    #[tokio::test]
+    async fn node_mode_without_a_cut_forces_the_rejoin_if_no_heartbeat_was_backed_up() {
+        // A generation without a catalog, backed up before the first heartbeat.
+        let dir = tempfile::tempdir().unwrap();
+        let s = restored_at(dir.path(), RestoreMode::Node, None, None);
+        apply_restore_repairs(&s).await;
+        assert_eq!(meta_u64(&s, ALIVE_LAST_KEY), 1);
+        // With a heartbeat but no cut, the heartbeat stands.
+        let dir = tempfile::tempdir().unwrap();
+        let s = restored_at(dir.path(), RestoreMode::Node, None, Some(77));
+        apply_restore_repairs(&s).await;
+        assert_eq!(meta_u64(&s, ALIVE_LAST_KEY), 77);
     }
 
     #[tokio::test]
