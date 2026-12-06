@@ -140,6 +140,7 @@ through the pub/sub mesh. One event per logical write cluster-wide.
 | PING, ECHO, HELLO, AUTH, SELECT*, TIME, DBSIZE, FLUSHDB, FLUSHALL | v1 |
 | INFO (server, clients, memory, persistence, stats, replication†, keyspace) | v1 |
 | CLIENT (ID/GETNAME/SETNAME/LIST/KILL/INFO), COMMAND (DOCS/COUNT/INFO), CONFIG GET/SET‡, SHUTDOWN, DEBUG SLEEP/OBJECT | v1 |
+| DEBUG RECLAIM STATUS/RUN/RANGE/ALL — node-local disk reclaim after a purge (flush + excise + chunked `compact_range`, plan 04); not a write command, so it works while writes are refused | ✓ |
 | SLOWLOG, LATENCY, MEMORY USAGE/STATS | v1.1 |
 | MULTI/EXEC/DISCARD | v1.1 ✓ — per-connection queue, sequential execution; **no atomicity across keys** (queued commands are ordinary commands). WATCH → error (no CAS in AP) |
 | EVAL/EVALSHA, SCRIPT (LOAD/EXISTS/FLUSH) | v1.1 ✓ — sandboxed Lua, effects replication ([design/11](11-lua-scripting.md)) |

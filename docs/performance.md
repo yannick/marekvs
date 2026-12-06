@@ -104,6 +104,21 @@ threshold.
   first. Near zero means it has nothing to do. Once it is on,
   `marekvs_db_tombstone_density_compactions` counts the jobs it picked.
 
+### Disk reclaim after a purge
+
+A cold-partition purge is one range tombstone; the
+[reclaim worker](../disk-reclaim/) turns the masked bytes back into free disk.
+`MAREKVS_RECLAIM_MODE=excise` (default) flushes once per purge sweep and
+unlinks tables wholly covered by the tombstones, at no rewrite cost.
+`compact` also runs chunked `compact_range`. On a 2 GiB local store with
+scattered purges, excise freed nothing (a 0.5 MiB partition never covers a
+16 MiB table), and `compact` freed 99% of the dead bytes in about 25 s at
+4.6x bytes written per byte freed for a 25% purge, 13.9x for 10% and 78x
+for 2%. That misses the 10x-at-10% bar for a default, so `compact` is
+opt-in. The first chunk after a scattered purge rewrites nearly the whole
+store, because the flushed tombstone table spans all purged partitions. Full
+table and caveats in [Disk reclaim](../disk-reclaim/#measured).
+
 ### Memory
 
 - No user data lives in process heaps beyond transient buffers — the ondaDB block
