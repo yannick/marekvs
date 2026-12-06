@@ -428,20 +428,13 @@ impl Cluster {
     /// Partitions this node WOULD home if it were Active (join planning).
     pub fn future_owned_pids(&self) -> Vec<Pid> {
         let view = self.view();
-        let mut candidates = view.owner_candidates();
-        if !candidates.iter().any(|c| c.node == self.self_id) {
-            candidates.push(Candidate {
-                node: self.self_id,
-                active: true,
-                zone: self_zone(),
-            });
-        }
-        (0..PARTITIONS)
-            .filter(|pid| {
-                owners_for_zoned(&candidates, *pid, self.replicas_n, zone_spread_enabled())
-                    .contains(&self.self_id)
-            })
-            .collect()
+        placement::future_owned_by(
+            &view.owner_candidates(),
+            self.self_id,
+            self_zone(),
+            self.replicas_n,
+            zone_spread_enabled(),
+        )
     }
 
     /// Owners of `pid` under the placement that INCLUDES this node as an
