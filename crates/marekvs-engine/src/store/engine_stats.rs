@@ -87,11 +87,32 @@ pub fn publish_engine_stats(store: &Store, m: &Metrics) -> EngineStatsSample {
     }
 
     publish_reclaim(store, m);
+    publish_read_views(store, m);
 
     EngineStatsSample {
         total_bytes: db.total_bytes,
         compaction_debt: cf.compaction_debt,
     }
+}
+
+/// Live read views: count by purpose, oldest age, and how many commits the
+/// oldest pin holds compaction back by. ondaDB has no snapshot introspection,
+/// so these cover only pins made through [`super::read_view`].
+fn publish_read_views(store: &Store, m: &Metrics) {
+    use super::read_view::ViewPurpose;
+    let stats = store.views.stats(std::time::Instant::now());
+    for (i, purpose) in ViewPurpose::ALL.iter().enumerate() {
+        m.read_views_live
+            .with_label_values(&[purpose.label()])
+            .set(stats.live[i] as i64);
+    }
+    m.read_view_oldest_age_seconds
+        .set(stats.oldest_age.as_secs_f64());
+    m.read_view_pinned_seq_lag.set(
+        stats
+            .oldest_seq
+            .map_or(0, |seq| store.db.visible_seq().saturating_sub(seq)) as i64,
+    );
 }
 
 /// Mirror the reclaim worker's atomics. Its counters are monotonic since

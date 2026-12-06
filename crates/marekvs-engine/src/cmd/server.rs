@@ -434,7 +434,10 @@ pub async fn info(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         out.push_str(&backup_info(engine));
     }
     if want("keyspace") {
-        let stats = keyspace_stats(engine).await;
+        let stats = match keyspace_stats(engine).await {
+            Ok(stats) => stats,
+            Err(e) => return crate::cmd::generic::scan_incomplete_reply(&e),
+        };
         out.push_str("# Keyspace\r\n");
         if stats.keys > 0 {
             out.push_str(&format!(
@@ -496,27 +499,31 @@ impl KeyspaceStats {
 /// Enumerate candidates once, then inspect visibility and key-level deadlines
 /// on each key's owning shard. Member deadlines and shadowed physical records
 /// are not logical key expirations. This scan is explicit command work only.
-async fn keyspace_stats(engine: &Arc<Engine>) -> KeyspaceStats {
+async fn keyspace_stats(
+    engine: &Arc<Engine>,
+) -> Result<KeyspaceStats, crate::store::ScanIncomplete> {
     let shard_count = engine.store.shard_count();
-    let groups = engine
-        .store
-        .run(0, move |ctx| {
-            let mut seen = std::collections::HashSet::new();
-            let mut groups = vec![Vec::new(); shard_count];
-            crate::store::scan_prefix_cmd(ctx, &[], |k, _| {
-                if let Some(p) = marekvs_core::ikey::parse(k) {
-                    if p.tag != b'Z'
-                        && p.userkey.first() != Some(&0)
-                        && seen.insert(p.userkey.to_vec())
-                    {
-                        groups[p.pid as usize % shard_count].push(p.userkey.to_vec());
-                    }
+    // Phase 1 enumerates off shard 0 under read views (see
+    // store::read_view::walk_keyspace); phase 2 checks each key on its shard.
+    let (_, groups) = crate::store::read_view::walk_keyspace(
+        &engine.store,
+        Vec::new(),
+        (
+            std::collections::HashSet::<Vec<u8>>::new(),
+            vec![Vec::<Vec<u8>>::new(); shard_count],
+        ),
+        move |(seen, groups), k, _| {
+            if let Some(p) = marekvs_core::ikey::parse(k) {
+                if p.tag != b'Z' && p.userkey.first() != Some(&0) && seen.insert(p.userkey.to_vec())
+                {
+                    let shard = p.pid as usize % groups.len();
+                    groups[shard].push(p.userkey.to_vec());
                 }
-                true
-            });
-            groups
-        })
-        .await;
+            }
+            true
+        },
+    )
+    .await?;
     let mut total = KeyspaceStats::default();
     for (shard, keys) in groups.into_iter().enumerate() {
         if keys.is_empty() {
@@ -543,7 +550,7 @@ async fn keyspace_stats(engine: &Arc<Engine>) -> KeyspaceStats {
         total.expires += stats.expires;
         total.remaining_ttl_ms += stats.remaining_ttl_ms;
     }
-    total
+    Ok(total)
 }
 
 /// REPLICAOF host port | REPLICAOF NO ONE (SLAVEOF alias). Reply is immediate;
@@ -569,32 +576,39 @@ pub fn replicaof(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
 }
 
 pub async fn dbsize(engine: &Arc<Engine>) -> Reply {
-    Reply::Int(keyspace_stats(engine).await.keys.min(i64::MAX as u64) as i64)
+    match keyspace_stats(engine).await {
+        Ok(stats) => Reply::Int(stats.keys.min(i64::MAX as u64) as i64),
+        Err(e) => crate::cmd::generic::scan_incomplete_reply(&e),
+    }
 }
 
 pub async fn flushall(engine: &Arc<Engine>) -> Reply {
     // Tombstone every visible key (replicates like any delete).
     // Deletions must run on each key's own shard.
-    let keys = engine
-        .store
-        .run(0, |ctx| {
-            let mut keys: Vec<Vec<u8>> = Vec::new();
-            let mut last: Option<Vec<u8>> = None;
-            crate::store::scan_prefix_cmd(ctx, &[], |k, _| {
-                if let Some(p) = marekvs_core::ikey::parse(k) {
-                    if p.tag != b'Z'
-                        && p.userkey.first() != Some(&0)
-                        && last.as_deref() != Some(p.userkey)
-                    {
-                        last = Some(p.userkey.to_vec());
-                        keys.push(p.userkey.to_vec());
-                    }
+    let walked = crate::store::read_view::walk_keyspace(
+        &engine.store,
+        Vec::new(),
+        (Vec::<Vec<u8>>::new(), None::<Vec<u8>>),
+        |(keys, last), k, _| {
+            if let Some(p) = marekvs_core::ikey::parse(k) {
+                if p.tag != b'Z'
+                    && p.userkey.first() != Some(&0)
+                    && last.as_deref() != Some(p.userkey)
+                {
+                    *last = Some(p.userkey.to_vec());
+                    keys.push(p.userkey.to_vec());
                 }
-                true
-            });
-            keys
-        })
-        .await;
+            }
+            true
+        },
+    )
+    .await;
+    let keys = match walked {
+        Ok((keys, _)) => keys,
+        // Deleting what a partial enumeration found and replying OK would
+        // claim a flush that did not happen.
+        Err(e) => return crate::cmd::generic::scan_incomplete_reply(&e),
+    };
     for key in keys {
         let k = key.clone();
         engine

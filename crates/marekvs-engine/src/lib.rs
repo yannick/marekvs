@@ -221,7 +221,7 @@ pub struct Engine {
     /// checked in cmd::dispatch for client write commands only — peer
     /// replication, AE and bootstrap apply via `apply_op_from` (bypasses
     /// dispatch) and REPLICAOF applies with `Session.internal`.
-    pub write_stopped: std::sync::atomic::AtomicBool,
+    pub write_stopped: Arc<std::sync::atomic::AtomicBool>,
     /// Set once by a shutdown (SIGTERM or `SHUTDOWN`) before storage closes;
     /// never cleared. Refuses client writes like
     /// [`write_stopped`](Self::write_stopped) but is a separate flag because
@@ -244,7 +244,7 @@ pub struct Engine {
     ///
     /// So marekvs stops client writes cleanly *below* ondaDB's hard ceiling and
     /// says why. Set/cleared with hysteresis by the repl stats task.
-    pub compaction_stopped: std::sync::atomic::AtomicBool,
+    pub compaction_stopped: Arc<std::sync::atomic::AtomicBool>,
     /// Every peer in the current view announces `features::COUNTER_FIELD`
     /// (T2-12), so HINCRBY may write counter-valued hash fields.
     ///
@@ -297,6 +297,7 @@ impl Engine {
         // Redis semantics only need it stable for the process lifetime).
         let metrics = metrics::Metrics::new(store.node_id);
         store.maintenance.metrics.register(&metrics.registry);
+        store.views.metrics.register(&metrics.registry);
         let backup = backup::BackupManager::new(&metrics.registry);
         let now = store::now_ms();
         let run_id = format!(
@@ -305,6 +306,10 @@ impl Engine {
             now.rotate_left(29) ^ 0x9e37_79b9_7f4a_7c15,
             store.node_id as u32
         );
+        // Shared with the read-view registry: no snapshot is pinned while
+        // either write stop is set (see store::read_view).
+        let write_stopped = store.views.disk_stop.clone();
+        let compaction_stopped = store.views.compaction_stop.clone();
         Arc::new(Engine {
             diff: cmd::diff::pool::DiffState::new(&metrics.registry),
             store,
@@ -326,9 +331,9 @@ impl Engine {
             replication_info: parking_lot::RwLock::new(None),
             cluster_topology: parking_lot::RwLock::new(None),
             replicaof: parking_lot::RwLock::new(None),
-            write_stopped: std::sync::atomic::AtomicBool::new(false),
+            write_stopped,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
-            compaction_stopped: std::sync::atomic::AtomicBool::new(false),
+            compaction_stopped,
             counter_fields: std::sync::atomic::AtomicBool::new(false),
             tcp_port: std::sync::atomic::AtomicU16::new(6379),
             clients: std::sync::atomic::AtomicI64::new(0),

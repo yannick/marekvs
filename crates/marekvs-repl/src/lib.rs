@@ -393,7 +393,7 @@ fn bootstrap_rate_bytes_per_sec() -> u64 {
 // ---------------------------------------------------------------------------
 
 /// `meta` key holding the ms timestamp at which this node stopped owning `pid`.
-fn cold_marker_key(pid: Pid) -> Vec<u8> {
+pub(crate) fn cold_marker_key(pid: Pid) -> Vec<u8> {
     format!("cold:{pid}").into_bytes()
 }
 
@@ -1128,6 +1128,9 @@ impl ReplEngine {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let m = &self.engine.metrics;
+                // Read-view watchdog: revoke any view past its deadline before
+                // the gauges below are published.
+                self.store.views.sweep(Instant::now());
                 self.update_disk_guard(&mut fs_warned);
                 self.update_counter_field_gate();
                 // alive:last heartbeat — only while Active/Leaving: a crash
@@ -2377,42 +2380,50 @@ impl ReplEngine {
     }
 
     async fn partition_root_snapshot(&self, pid: Pid) -> ae::AeResult<(u64, u64)> {
+        self.partition_root_full(pid)
+            .await
+            .map(|(root, generation, _)| (root, generation))
+    }
+
+    /// [`partition_root_snapshot`](Self::partition_root_snapshot), plus the
+    /// bucket digests when this call computed the root (a cache hit has
+    /// none), so a responder can reuse them instead of scanning again.
+    async fn partition_root_full(&self, pid: Pid) -> ae::AeResult<(u64, u64, Option<Vec<u64>>)> {
         if !self.ae_dirty.lock().contains(&pid) {
             if let Some((root, generation, at)) = self.ae_roots.lock().get(&pid) {
                 if *generation == self.store.partition_generation(pid)
                     && at.elapsed() < AE_ROOT_CACHE_TTL
                 {
-                    return Ok((*root, *generation));
+                    return Ok((*root, *generation, None));
                 }
             }
         }
         // Clear BEFORE scanning: writes landing mid-scan re-mark the pid,
         // so an invalidation can never be lost (worst case: one extra scan).
         self.ae_dirty.lock().remove(&pid);
-        let generation = self.store.partition_generation(pid);
-        let root = match ae::partition_root(&self.store, pid).await {
-            Ok(root) => root,
-            Err(e) => {
-                // A root computed from a partial scan must never be cached: it
-                // would be trusted for AE_ROOT_CACHE_TTL and, for a scan that
-                // failed early, it is exactly the "partition is empty"
-                // sentinel. Re-mark the pid so the next round rescans it.
-                self.ae_dirty.lock().insert(pid);
-                return Err(e);
-            }
-        };
-        if generation == self.store.partition_generation(pid) {
-            self.ae_roots
-                .lock()
-                .insert(pid, (root, generation, Instant::now()));
-        } else {
-            self.ae_dirty.lock().insert(pid);
-            return Err(store::ScanIncomplete(format!(
-                "partition {pid} changed during root computation"
-            )));
-        }
+        // The generation comes from the scan job itself, so the pair is exact
+        // however busy the partition is. (It used to be read off-shard before
+        // and after the job, and any commit in between failed the round: a
+        // partition under steady writes could go without a root for as long
+        // as the writes lasted.) A root for a generation that has since moved
+        // on is still cached; the lookup above simply will not use it.
+        let (root, generation, digests) =
+            match ae::bucket_digests_at_generation(&self.store, pid).await {
+                Ok((digests, generation)) => (ae::root_of(&digests), generation, digests),
+                Err(e) => {
+                    // A root computed from a partial scan must never be cached: it
+                    // would be trusted for AE_ROOT_CACHE_TTL and, for a scan that
+                    // failed early, it is exactly the "partition is empty"
+                    // sentinel. Re-mark the pid so the next round rescans it.
+                    self.ae_dirty.lock().insert(pid);
+                    return Err(e);
+                }
+            };
+        self.ae_roots
+            .lock()
+            .insert(pid, (root, generation, Instant::now()));
         self.engine.metrics.ae_digest_scans_total.inc();
-        Ok((root, generation))
+        Ok((root, generation, Some(digests)))
     }
 
     // ------------------------------------------------------------------
@@ -2664,14 +2675,22 @@ impl ReplEngine {
                 // partition synced against a digest we never computed, and
                 // replying with zeroed buckets would invite it to "repair" data
                 // we in fact hold. Either way the peer retries next round.
-                let Ok(ours) = self.partition_root_cached(pid).await else {
+                let Ok((ours, _, fresh)) = self.partition_root_full(pid).await else {
                     self.engine.metrics.ae_scan_failures_total.inc();
                     return;
                 };
                 if ours != root {
-                    let Ok(digests) = ae::bucket_digests(&self.store, pid).await else {
-                        self.engine.metrics.ae_scan_failures_total.inc();
-                        return;
+                    // Reuse the digests the root was just computed from; only
+                    // a cached root needs a second scan.
+                    let digests = match fresh {
+                        Some(d) => d,
+                        None => match ae::bucket_digests(&self.store, pid).await {
+                            Ok(d) => d,
+                            Err(_) => {
+                                self.engine.metrics.ae_scan_failures_total.inc();
+                                return;
+                            }
+                        },
                     };
                     self.mesh
                         .send_ctl(peer, PeerMsg::MerkleBuckets { pid, digests });
@@ -2689,7 +2708,14 @@ impl ReplEngine {
                 // Rootless acknowledgements never authorize destructive cleanup.
             }
             PeerMsg::MerkleBuckets { pid, digests } => {
-                let Ok(ours) = ae::bucket_digests(&self.store, pid).await else {
+                // One read for the digests and the entries of every bucket
+                // that differs, from one view: the entries always agree with
+                // the digests that selected them, and a divergent partition
+                // costs at most two scans instead of one per bucket.
+                let Ok((_, differing)) =
+                    ae::digests_and_entries(&self.store, pid, digests, ae::AE_ENTRY_BUFFER_MAX)
+                        .await
+                else {
                     self.engine.metrics.ae_scan_failures_total.inc();
                     return;
                 };
@@ -2700,23 +2726,16 @@ impl ReplEngine {
                     let r = self.rejoin.lock();
                     r.active && r.unsynced.contains(&pid)
                 };
-                for (bucket, (a, b)) in ours.iter().zip(digests.iter()).enumerate() {
-                    if a != b {
-                        let Ok(entries) = ae::bucket_entries(&self.store, pid, bucket as u8).await
-                        else {
-                            self.engine.metrics.ae_scan_failures_total.inc();
-                            continue;
-                        };
-                        self.mesh.send_ctl(
-                            peer,
-                            PeerMsg::BucketKeys {
-                                pid,
-                                bucket: bucket as u8,
-                                entries,
-                                no_backfill: !we_own && !rejoin_wants,
-                            },
-                        );
-                    }
+                for (bucket, entries) in differing {
+                    self.mesh.send_ctl(
+                        peer,
+                        PeerMsg::BucketKeys {
+                            pid,
+                            bucket,
+                            entries,
+                            no_backfill: !we_own && !rejoin_wants,
+                        },
+                    );
                 }
             }
             PeerMsg::BucketKeys {
@@ -2773,19 +2792,39 @@ impl ReplEngine {
                 // The rejoin branch below DELETES every record in `ops`, and the
                 // serve branch treats it as the complete answer to the peer's
                 // request. A partial scan must reach neither.
-                let Ok(ops) = ae::records_by_hash(&self.store, pid, bucket, &ikey_hashes).await
+                let rejoin_drop = || {
+                    let (rejoin_active, rejoin_home) = {
+                        let r = self.rejoin.lock();
+                        (r.active, r.unsynced.contains(&pid))
+                    };
+                    (
+                        rejoin_active,
+                        rejoin_active
+                            && rejoin_home
+                            && self.cluster.future_co_owners(pid).contains(&peer),
+                    )
+                };
+                // Evidence for the rejoin deletion is read on the shard, never
+                // through a view; serving may use one.
+                let mode = if rejoin_drop().1 {
+                    ae::ReadMode::OnShard
+                } else {
+                    ae::ReadMode::Auto
+                };
+                let Ok(ops) =
+                    ae::records_by_hash(&self.store, pid, bucket, &ikey_hashes, mode).await
                 else {
                     self.engine.metrics.ae_scan_failures_total.inc();
                     return;
                 };
-                let (rejoin_active, rejoin_home) = {
-                    let r = self.rejoin.lock();
-                    (r.active, r.unsynced.contains(&pid))
-                };
-                if rejoin_active
-                    && rejoin_home
-                    && self.cluster.future_co_owners(pid).contains(&peer)
-                {
+                let (rejoin_active, drop_extras) = rejoin_drop();
+                if drop_extras && mode != ae::ReadMode::OnShard {
+                    // The rejoin state changed under the read (it never
+                    // starts mid-run today). Answer nothing; the co-owner
+                    // asks again next round and the read is then on-shard.
+                    return;
+                }
+                if drop_extras {
                     // gc_grace rejoin: every record our CO-OWNER requests
                     // from an unsynced home partition is dropped
                     // UNCONDITIONALLY (Cassandra's down-past-gc_grace rule).
@@ -3146,6 +3185,13 @@ impl ReplEngine {
         // quadratic (O(n²/256) records visited) in partition size.
         let prefix = ikey::partition_prefix(pid);
         let mut cursor: Option<Vec<u8>> = None;
+        // `as_of_seq` is a lower bound: every write with a ring sequence at
+        // or below it was visible before the first chunk was read (the ring
+        // push runs in the commit hook, after visibility), so the stream holds
+        // it or something newer. It used to be read after the last chunk,
+        // which claimed writes that landed behind the cursor and were never
+        // streamed. No receiver reads it yet.
+        let as_of_seq = self.ring.last_seq();
         loop {
             let from = cursor.clone();
             let prefix_for_chunk = prefix.clone();
@@ -3219,13 +3265,7 @@ impl ReplEngine {
             }
         }
         self.mesh
-            .send_bulk(
-                peer,
-                PeerMsg::BootstrapDone {
-                    pid,
-                    as_of_seq: self.ring.last_seq(),
-                },
-            )
+            .send_bulk(peer, PeerMsg::BootstrapDone { pid, as_of_seq })
             .await;
         tracing::info!(pid, peer, records = sent, "partition streamed");
     }

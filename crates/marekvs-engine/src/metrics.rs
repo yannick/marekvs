@@ -222,6 +222,11 @@ pub struct Metrics {
     pub reclaim_deferred_backup_total: IntCounter,
     pub reclaim_failures_total: IntCounter,
 
+    // --- read views (plan 05; set by engine_stats from store::read_view) ---
+    pub read_views_live: IntGaugeVec, // {purpose}
+    pub read_view_oldest_age_seconds: prometheus::Gauge,
+    pub read_view_pinned_seq_lag: IntGauge,
+
     // --- process ---
     pub uptime_seconds: IntGauge,
     pub info: IntGaugeVec, // {version, node_id} = 1
@@ -801,6 +806,35 @@ impl Metrics {
                 registry,
                 "marekvs_reclaim_failures_total",
                 "Flush, excise or compaction calls by the reclaim worker that returned an error"
+            ),
+
+            read_views_live: {
+                let v = IntGaugeVec::new(
+                    Opts::new(
+                        "marekvs_read_views_live",
+                        "Read views (pinned ondaDB snapshots) alive, by purpose",
+                    ),
+                    &["purpose"],
+                )
+                .unwrap();
+                registry.register(Box::new(v.clone())).unwrap();
+                v
+            },
+            read_view_oldest_age_seconds: {
+                let g = prometheus::Gauge::new(
+                    "marekvs_read_view_oldest_age_seconds",
+                    "Age of the oldest live read view (0 when none); alert when it \
+                     stays above the hold ceiling",
+                )
+                .unwrap();
+                registry.register(Box::new(g.clone())).unwrap();
+                g
+            },
+            read_view_pinned_seq_lag: gauge!(
+                registry,
+                "marekvs_read_view_pinned_seq_lag",
+                "Commits since the oldest live read view's sequence: how far back \
+                 compaction must keep versions for it (0 when none)"
             ),
 
             uptime_seconds: gauge!(registry, "marekvs_uptime_seconds", "Process uptime"),

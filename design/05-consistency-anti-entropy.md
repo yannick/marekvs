@@ -31,18 +31,83 @@ Per owned partition: a 2-level digest.
 - **Root** = xxh3 over the 256 bucket digests.
 
 Buckets are **dirty-marked** by the commit hook (a bit set, nothing else) and
-recomputed lazily by prefix scan at sync time on the shard thread. Scan cost is
-bounded (a bucket is ~1/256 of a partition ≈ 1/1M of the keyspace) and avoids
-needing old values inside the hook.
+recomputed lazily by prefix scan at sync time. Scan cost is bounded (a bucket
+is ~1/256 of a partition ≈ 1/1M of the keyspace) and avoids needing old values
+inside the hook. The partition generation is read in the same shard job as
+the scan, so the `(generation, digests)` pair is exact. With
+`MAREKVS_READ_VIEW_AE=on` the scan instead runs **off the shard thread under a
+read view** (below): one short shard job reads the generation and pins the
+view, and the walk runs on the blocking pool; the pair stays exact because the
+commit hook bumps the generation on that shard thread. It is off by default: a
+local benchmark (3 nodes, RF 3, ~75 records per partition) showed no change in
+foreground p99.9, because partition scans that small do not stall a shard.
 
-Per-partition **roots are cached**: a root is rescanned only when the commit
-hook has dirtied the pid since the last scan, or after a 10-min TTL (ondaDB's
+Per-partition **roots are cached** with the generation they describe: a root is
+rescanned only when the commit hook has dirtied the pid since the last scan
+(and the cached generation is no longer current), or after a 10-min TTL (ondaDB's
 TTL backstop purges expired records *without* a commit hook, so a purely
 dirty-driven cache could hold a stale root forever on a quiescent pid).
 Quiescent partitions therefore cost no scan per round;
 `marekvs_ae_digest_scans_total` counts real scans. An empty partition's root
 is the documented `0` sentinel (it was previously a nonzero xxh3-of-zeros
 constant, so the stranded-AE "no local data" skip never fired).
+
+A root computed while writes continue is still cached (it describes its own
+generation, read in the scan job); the lookup simply will not use it once the
+generation moves on. Earlier releases read the generation off-shard before and
+after the scan and failed the round on any difference, so a partition under
+steady writes could go without a root for as long as the writes lasted
+(`marekvs_ae_scan_failures_total`).
+
+### Read views
+
+A **read view** (`store::read_view::ReadView`) is a registered ondaDB
+`SnapshotHandle` with a hard hold bound, for reads that must outlive one shard
+job or run off the shard thread. A view pinned inside a shard job is a command
+boundary for every partition that shard owns (and only those); a view pinned
+anywhere else is one engine sequence, not a command boundary. A view is stable
+against **writes**, not against time: ondaDB TTL is evaluated on the wall
+clock, so a record whose engine TTL passes during the hold disappears from
+later reads of the same view.
+
+Users:
+
+- **Anti-entropy** (only with `MAREKVS_READ_VIEW_AE=on`): digests/roots, the
+  `MerkleBuckets` responder, `BucketKeys` and the serving branch of
+  `RequestKeys`. Whatever the setting, `MerkleBuckets` is one read (one pass
+  for the digests and the entries of every differing bucket; a second pass
+  only past 1,000,000 records) instead of a whole-partition scan per differing
+  bucket, and `MerkleRoot` reuses the digests its root was just computed from. The
+  gc_grace rejoin branch of `RequestKeys` deletes what it reads and therefore
+  reads **on the shard**: evidence for a destructive action is never read
+  through a view. Partitions with a cold marker are read on the shard too, so a
+  purge's excise never waits on AE.
+- **Whole-keyspace walks** (`KEYS`, `SCAN`, `RANDOMKEY`, `DBSIZE`/`INFO
+  keyspace`, `FLUSHALL` enumeration): read off shard 0 in chunks; a chunk that
+  runs half the keyspace deadline re-pins and continues from the same key, so a
+  walk always completes and is never revoked. **`SCAN` holds no snapshot
+  between calls**: one view per call, dropped before the reply, so the
+  guarantee stays Redis's (a key present for the whole iteration is returned at
+  least once).
+
+Every user falls back to its on-shard read when a pin is refused: at
+`MAREKVS_READ_VIEW_MAX_LIVE` live views, while the disk or compaction-debt
+write stop is set (a node short of space needs compaction, and a pin works
+against it), or with `MAREKVS_READ_VIEWS=off`. A watchdog in the 2 s stats task
+revokes any view older than its purpose deadline; reads through a revoked view
+fail, and a scan in progress stops within 256 records. `Store::close` revokes
+every view before closing the database. The reclaim worker waits (≤ 5 s) for
+views pinned before an excise to drop, since ondaDB excises no table a live
+pin older than the range delete can see.
+
+**Space bound.** While a view is held, compaction keeps versions newer than its
+sequence, bottom-level tombstones and expired values newer than it, and tables
+under a newer range delete. The extra bytes are at most what is written during
+the hold: `write rate × MAREKVS_READ_VIEW_MAX_HOLD_MS` (50 MiB/s × 30 s ≈
+1.5 GiB), released by the next compaction after the view drops. AE views are
+held for one partition scan (microseconds to milliseconds in practice).
+Alert on `marekvs_read_view_oldest_age_seconds > 60` for 1 minute, or on any
+increase of `marekvs_read_view_revoked_total`.
 
 ### Round protocol
 
@@ -225,6 +290,11 @@ config).
 | backups | off | env `MAREKVS_BACKUP_URL` (+ `MAREKVS_BACKUP_*`, see docs/backup.md) | no | per-node online checkpoints to S3/`file://`; generations (full every `MAREKVS_BACKUP_FULL_INTERVAL_SECS`, 7 d, then incrementals), retain 2; schedule `MAREKVS_BACKUP_INTERVAL_SECS` (0 = manual `BACKUP`) aligned to wall-clock multiples so a round stays inside gc_grace; refused above disk low-water, cancelled at `MAREKVS_BACKUP_ABORT_DISK_PCT` (high − 3) because a backup pauses obsolete-file deletion (design/20) |
 | restore | off | env `MAREKVS_RESTORE_FROM` / `_MODE` / `_ID` / `_ONLY` | no | `cluster`: whole-cluster recovery; `seed`/`node`: seed mode (next row). Empty data directory only; cluster mode: once per node per restore id, refused for a cut older than gc_grace/2 (tombstone TTLs are absolute) unless `MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES`; first boot raises `ring:hw` to wall-clock µs, resets `alive:last`, budget grant-fence applies (design/20) |
 | seed mode | off | env `MAREKVS_RESTORE_MODE=seed\|node`, file `seed.adopt`; `MAREKVS_SEED_SOURCE` (`auto`), `_MAX_AGE_SECS` (86400), `_MIN_COVERAGE_PCT` (50), `_SYNC_PARALLEL` (4), `_SYNC_RETRIES` (3), `_PEER_WAIT_SECS` (0 = forever; operator 600), `_DEADLINE_SECS` (7200), `_SYNC_RATE_MB` (256, donor) | no | join a live cluster from a backup: scrub `meta`, new epoch, hold the gate until each future-owned partition is verified against an `Active` co-owner (32-record range digests, adjacent mismatches pulled as one span, records the co-owner lacks shed — so no tombstone age bound), quarantined meanwhile; a verification older than gc_grace/2 is redone (no replication is applied while seeding); unverifiable partitions demoted to the stream; non-owned partitions range-deleted at finish; `alive:last` set to the oldest verification (design/20) |
+| read views | on | env `MAREKVS_READ_VIEWS` | no | `off` = every AE and keyspace read runs on the shard as before (kill switch); `marekvs_read_view_refused_total{reason="disabled"}` |
+| AE read views | off | env `MAREKVS_READ_VIEW_AE` | no | `on` = anti-entropy partition scans run on the blocking pool under views instead of on the shard; off pending a benchmark on production-sized partitions |
+| read view limit | 4 | env `MAREKVS_READ_VIEW_MAX_LIVE` | no | live views process-wide; over it a pin is refused (`reason="limit"`), not queued, and the caller reads on the shard |
+| read view hold ceiling | 30 s | env `MAREKVS_READ_VIEW_MAX_HOLD_MS` | no | the watchdog (2 s) revokes any view older than its purpose deadline, clamped to this; `marekvs_read_view_revoked_total`, `marekvs_read_view_oldest_age_seconds`, `marekvs_read_view_pinned_seq_lag`, `marekvs_read_view_hold_seconds`, `marekvs_read_views_live` |
+| read view deadlines | AE 10 s / bootstrap 15 s / keyspace 30 s | env `MAREKVS_READ_VIEW_{AE,BOOTSTRAP,KEYSPACE}_HOLD_MS` | no | keyspace walks re-pin at half their deadline (`marekvs_read_view_repins_total`); bootstrap does not use views yet |
 | mesh peer GC | 5 m | env `MAREKVS_MESH_PEER_GC_SECS` | no | dial loops for a node absent from the view this long are torn down (previously redialed until process exit, accumulating one pair per node ever seen). Reversible: a node that returns — including on a new address — is dialed again; `marekvs_mesh_peers_forgotten_total` |
 | terminationGracePeriodSeconds | 60 | manifest (k8s/statefulset.yaml) | k8s edit | drain typically completes in ~3 s |
 | listen addresses | :6379 / :7373 / :7946 / :9121 | env `MAREKVS_{RESP,MESH,GOSSIP,METRICS}_ADDR` | no | RESP / mesh / gossip(UDP) / metrics+probes |
