@@ -660,28 +660,41 @@ impl ReplEngine {
             self.seed_attempt_failed(pid, "local scan incomplete").await;
             return;
         };
+        // Adjacent mismatched ranges are requested as one span: under heavy
+        // churn most ranges differ, and one request per 32 records would be
+        // all round trips.
         let mut wanted: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut mismatched = 0usize;
         let mut prev = after;
+        let mut extend = false;
         for (r, (count, digest)) in ranges.iter().zip(local) {
             if r.count != count || r.digest != digest {
-                wanted.push((prev.clone(), r.end.clone()));
+                mismatched += 1;
+                match wanted.last_mut() {
+                    Some(last) if extend => last.1 = r.end.clone(),
+                    _ => wanted.push((prev.clone(), r.end.clone())),
+                }
+                extend = true;
+            } else {
+                extend = false;
             }
             prev = r.end.clone();
         }
         tracing::trace!(
             pid,
             ranges = ranges.len(),
-            mismatched = wanted.len(),
+            mismatched,
+            requests = wanted.len(),
             done,
             "seed digests compared"
         );
         let m = &self.engine.metrics;
         m.seed_sync_ranges_total
             .with_label_values(&["match"])
-            .inc_by((ranges.len() - wanted.len()) as u64);
+            .inc_by((ranges.len() - mismatched) as u64);
         m.seed_sync_ranges_total
             .with_label_values(&["mismatch"])
-            .inc_by(wanted.len() as u64);
+            .inc_by(mismatched as u64);
         {
             let mut s = self.seed.lock();
             let Some(a) = s.inflight.get_mut(&pid).filter(|a| a.id == id) else {

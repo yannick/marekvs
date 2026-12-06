@@ -286,7 +286,7 @@ What happens, in order:
    to wall-clock µs. The data is now just records.
 4. **Verify.** The node holds the join gate. For each partition it will own, a
    live co-owner that advertises `SEED_SYNC` sends digests of consecutive
-   512-record ranges; the joiner digests the same ranges of its copy, and for
+   32-record ranges; the joiner digests the same ranges of its copy, and for
    every range that differs pulls the co-owner's records and drops its own
    records in that range that the co-owner lacks. Matching ranges cost a
    digest, not a copy. Progress is persisted every 5 s, so a restart does not

@@ -185,9 +185,10 @@ own, with up to `MAREKVS_SEED_SYNC_PARALLEL` in flight and two per donor:
 
 ```
 joiner ── SeedSyncReq{pid,id} ──────────────► donor (Active co-owner, SEED_SYNC)
-       ◄── SeedDigests{after, ranges[≤256], done} ×n   ranges of 512 records:
+       ◄── SeedDigests{after, ranges[≤1024], done} ×n  ranges of 32 records:
                                                    (end key, count, xxh3 digest)
-joiner digests the same ranges of its copy; for each mismatch:
+joiner digests the same ranges of its copy; for each run of adjacent
+mismatched ranges:
        ── SeedRangeReq{after, upto} ──────────►
        ◄── SeedRangeData{ops, last} ×n            ≤256 records / 1 MiB per chunk
 joiner merges the ops, then sheds its own records in (after, upto] the donor
@@ -195,7 +196,11 @@ did not send
 ```
 
 The digest is order-independent over `ae::entry_hash(ikey, hlc, xxh3(value))`
-of every record except node-local zset index keys (`Z`). A range's end is its
+of every record except node-local zset index keys (`Z`). Ranges are small
+because churn is uniform: a range survives a fraction `c` of rewritten keys
+with probability `(1 - c)^32` (72% at 1%); the first value, 512 records, left
+0.6% of ranges matching at 1% churn and the benchmark pulled most of the data
+set. A range's end is its
 last key (empty for the partition's end), so both sides cut the keyspace at
 the donor's boundaries; `after` echoes the previous end and lets the joiner
 detect a lost batch. Donors refuse while their own rejoin quarantine is

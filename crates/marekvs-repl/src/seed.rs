@@ -42,14 +42,20 @@ use marekvs_engine::store::{self, ScanIncomplete, ShardCtx};
 use marekvs_proto::{ReplOp, SeedRange};
 use xxhash_rust::xxh3::xxh3_64;
 
-/// Records per digest range.
-pub const RANGE_RECORDS: usize = 512;
-/// Ranges per `SeedDigests` message.
-pub const DIGEST_BATCH_RANGES: usize = 256;
+/// Records per digest range. Small, because churn is spread uniformly: a
+/// range survives a fraction `c` of rewritten keys with probability
+/// `(1 - c)^RANGE_RECORDS`, which at 1% churn is 72% for 32 records and 0.6%
+/// for 512 (the plan's first value: the benchmark pulled 90% of the data set
+/// at 1% churn with it). A digest entry costs about 35 bytes, 0.1% of 32
+/// one-KiB records. Range ends are the donor's, so this is not part of the
+/// wire contract.
+pub const RANGE_RECORDS: usize = 32;
+/// Ranges per `SeedDigests` message (about 40 KiB).
+pub const DIGEST_BATCH_RANGES: usize = 1024;
 /// Ranges computed per donor shard-thread job: keeps one job short (about
 /// 8 k records) so client operations on the donor's shard are not held up
 /// behind a whole-partition scan.
-pub const DIGEST_JOB_RANGES: usize = 16;
+pub const DIGEST_JOB_RANGES: usize = 256;
 /// Records per `SeedRangeData` chunk.
 pub const RANGE_CHUNK_RECORDS: usize = 256;
 /// Payload bytes per `SeedRangeData` chunk, under the 8 MiB frame limit with
@@ -492,7 +498,11 @@ mod tests {
 
         // One changed record differs in exactly one range.
         b.run(PID, |ctx| {
-            store::put_raw(ctx, &key(700), &value(99_999, b"w"))
+            store::put_raw(
+                ctx,
+                &key(RANGE_RECORDS as u32 * 3 / 2),
+                &value(99_999, b"w"),
+            )
         })
         .await;
         let l = local(&b, &ra).await;
