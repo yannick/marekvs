@@ -9,6 +9,7 @@ pub mod cf_config;
 pub mod engine_stats;
 pub mod expiry;
 pub mod layout;
+pub mod read_view;
 pub mod reclaim;
 
 use std::sync::Arc;
@@ -219,6 +220,9 @@ pub struct ShardCtx {
     /// wraparound rescan from the prefix start. Single-threaded per shard,
     /// hence RefCell.
     pub pop_hints: std::cell::RefCell<std::collections::HashMap<Vec<u8>, Vec<u8>>>,
+    /// Registry of bounded read snapshots ([`read_view`]), shared by all
+    /// shards and the [`Store`].
+    pub views: Arc<read_view::ViewRegistry>,
 }
 
 /// Pop-front cursor state for one collection prefix.
@@ -433,6 +437,9 @@ pub struct Store {
     /// calls after a purge, on disk pressure, or for `DEBUG RECLAIM`
     /// (see [`reclaim`]). Stopped by [`Store::close`] before `db.close()`.
     pub reclaim: reclaim::Reclaimer,
+    /// Bounded read snapshots ([`read_view`]). Revoked by [`Store::close`]
+    /// before the database closes.
+    pub views: Arc<read_view::ViewRegistry>,
     replication_observer: Arc<parking_lot::RwLock<Option<ondadb::CommitHookFn>>>,
     shards: Vec<Sender<Job>>,
     shard_handles: Vec<std::thread::JoinHandle<()>>,
@@ -480,6 +487,9 @@ impl Drop for Store {
         let _ = self.close(DROP_RECLAIM_WAIT);
     }
 }
+
+/// How long [`Store::close`] waits for read-view scans to notice revocation.
+const VIEW_CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// How long `Store::drop` waits for an in-flight reclaim call.
 const DROP_RECLAIM_WAIT: Duration = Duration::from_secs(5);
@@ -879,6 +889,7 @@ impl Store {
         let mut shards = Vec::with_capacity(cfg.shard_threads);
         let mut shard_handles = Vec::with_capacity(cfg.shard_threads);
         let maintenance = Arc::new(expiry::MaintenanceState::new());
+        let views = read_view::ViewRegistry::new(read_view::ViewConfig::from_env());
         let replication_observer = Arc::new(parking_lot::RwLock::new(None::<ondadb::CommitHookFn>));
         let observed = maintenance.clone();
         let replication = replication_observer.clone();
@@ -914,6 +925,7 @@ impl Store {
                 shard_count: cfg.shard_threads,
                 maintenance: maintenance.clone(),
                 pop_hints: std::cell::RefCell::new(std::collections::HashMap::new()),
+                views: views.clone(),
             };
             let handle = std::thread::Builder::new()
                 .name(format!("mkv-shard-{shard}"))
@@ -932,6 +944,7 @@ impl Store {
 
         Ok(Arc::new(Store {
             reclaim,
+            views,
             db,
             data,
             meta,
@@ -960,13 +973,21 @@ impl Store {
         }
     }
 
-    /// Close the database cleanly: stop the reclaim worker, wait up to
-    /// `timeout` for its in-flight engine call, then `db.close()`. Every exit
-    /// path goes through here (SIGTERM, `SHUTDOWN`, `Drop`). Idempotent.
+    /// Close the database cleanly: revoke every read view, stop the reclaim
+    /// worker, wait up to `timeout` for its in-flight engine call, then
+    /// `db.close()`. Every exit path goes through here (SIGTERM, `SHUTDOWN`,
+    /// `Drop`). Idempotent.
     ///
     /// Shard threads are not stopped (the `Arc<Store>` may still be shared);
     /// a shard job after this sees ondaDB's closed-database errors.
     pub fn close(&self, timeout: Duration) -> Result<(), CloseError> {
+        // A held view never delays a shutdown: revocation takes every pin, a
+        // scan in progress stops within a few hundred records, and the wait
+        // for it is short and bounded. A read still running past it fails
+        // against the closed database like a late shard job would.
+        if !self.views.close(timeout.min(VIEW_CLOSE_WAIT)) {
+            tracing::warn!("a read-view scan was still running at close");
+        }
         if !self.reclaim.stop_and_wait(timeout) {
             return Err(CloseError::ReclaimBusy(timeout));
         }

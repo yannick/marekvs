@@ -1128,6 +1128,9 @@ impl ReplEngine {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let m = &self.engine.metrics;
+                // Read-view watchdog: revoke any view past its deadline before
+                // the gauges below are published.
+                self.store.views.sweep(Instant::now());
                 self.update_disk_guard(&mut fs_warned);
                 self.update_counter_field_gate();
                 // alive:last heartbeat — only while Active/Leaving: a crash
