@@ -268,6 +268,17 @@ impl Mesh {
                                     .run_connection(peer, kind, stream, Vec::new(), false)
                                     .await;
                             }
+                            // What this side knows of the peer's features
+                            // came from the Hello the peer answered on this
+                            // connection. The process behind the next one
+                            // may be a different build, and one that never
+                            // answers Hello (a downgrade) must not inherit
+                            // the old bits, or it would be sent messages it
+                            // cannot decode. Ctl only: bulk reconnects alone
+                            // while ctl stays up to the same process.
+                            if kind == ConnKind::Ctl {
+                                mesh.caps.lock().remove(&peer);
+                            }
                         }
                         Err(e) => {
                             tracing::debug!(peer, ?e, "dial failed");
@@ -580,6 +591,63 @@ mod tests {
         }
         assert_eq!(low.peer_features(2), Some(marekvs_proto::features::ALL));
         assert_eq!(high.peer_features(1), Some(marekvs_proto::features::ALL));
+    }
+
+    /// A peer that answered Hello, then comes back as a build that does not
+    /// (a downgrade), must lose the feature bits it announced before.
+    #[tokio::test]
+    async fn dialer_forgets_features_of_a_peer_that_no_longer_answers_hello() {
+        let (incoming_tx, _rx1) = mpsc::channel(64);
+        let (ae_tx, _rx2) = mpsc::channel(64);
+        let (events_tx, _rx3) = mpsc::unbounded_channel();
+        let low = Mesh::new(1, incoming_tx, ae_tx, events_tx, None, None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Fake peer 2: the first two connections (ctl + bulk) answer Hello
+        // and close after a moment; every later one stays silent, like a
+        // pre-fix build.
+        tokio::spawn(async move {
+            let mut n = 0u32;
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                n += 1;
+                let answer = n <= 2;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    let _ = stream.read(&mut buf).await;
+                    if answer {
+                        let hello = encode(&PeerMsg::Hello {
+                            node: 2,
+                            kind: ConnKind::Ctl,
+                            proto: marekvs_proto::PROTO_VERSION,
+                            features: marekvs_proto::features::ALL,
+                        })
+                        .unwrap();
+                        let _ = stream.write_all(&hello).await;
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                });
+            }
+        });
+        low.clone().maintain_peer(2, addr).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while low.peer_features(2).is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "never learned");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while low.peer_features(2).is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "stale features kept for a peer that no longer answers Hello"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Reconnected (silently) and still not trusted.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(low.peer_features(2), None);
+        low.forget_peer(2);
     }
 
     /// Forgetting is per-peer: it must not disturb other peers' dial state.
