@@ -460,9 +460,12 @@ async fn concurrent_writes_during_a_sweep_are_not_lost() {
 async fn range_sweep_compacts_only_its_partitions() {
     let dir = tempfile::tempdir().unwrap();
     let store = store(dir.path());
+    // Not flushed: a sweep must flush first, or compact_range would never
+    // see these records.
     fill(&store, &[60, 61, 62, 63], 32).await;
-    flush(&store);
     let r = run_sweep(&store, Sweep::Range { lo: 61, hi: 62 });
+    assert!(r.flushed, "{r:?}");
+    assert!(store.data.stats().levels.iter().map(|l| l.1).sum::<u64>() > 0);
     assert_eq!(r.chunks_planned, 1, "{r:?}");
     assert_eq!(r.chunks_done, 1, "{r:?}");
     assert!(r.kind.starts_with("range:61-62"), "{r:?}");

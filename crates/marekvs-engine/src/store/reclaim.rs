@@ -788,9 +788,11 @@ impl Shared {
     }
 
     /// Step 1: make range tombstones durable. Skipped when no memtable holds
-    /// a range span — a flush then would only cut the memtable short.
-    fn flush(&self, report: &mut CycleReport) -> bool {
-        if self.db.stats().range_memtable_spans == 0 {
+    /// a range span — a flush then would only cut the memtable short — unless
+    /// `always` (an operator sweep: `compact_range` never sees the memtable,
+    /// so records still in it would be left out of the sweep).
+    fn flush(&self, report: &mut CycleReport, always: bool) -> bool {
+        if !always && self.db.stats().range_memtable_spans == 0 {
             return true;
         }
         self.set_state(State::Flushing);
@@ -969,7 +971,7 @@ impl Shared {
             report.compaction_skipped = Some("mode");
             return self.finish(report, before, started);
         }
-        if !self.flush(&mut report) || !self.excise(&mut report) {
+        if !self.flush(&mut report, false) || !self.excise(&mut report) {
             report.compaction_skipped = Some("shutdown");
             return self.finish(report, before, started);
         }
@@ -1022,7 +1024,7 @@ impl Shared {
             ..CycleReport::default()
         };
         let before = self.data_bytes();
-        if !self.flush(&mut report) || !self.excise(&mut report) {
+        if !self.flush(&mut report, true) || !self.excise(&mut report) {
             report.compaction_skipped = Some("shutdown");
             return self.finish(report, before, started);
         }
