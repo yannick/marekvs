@@ -195,12 +195,12 @@ fn commit_ops(ctx: &ShardCtx, ops: &[(Vec<u8>, Vec<u8>)]) -> bool {
     let mut txn = ctx.db.begin();
     for (k, v) in ops {
         if let Err(e) = txn.put(&ctx.data, k, v, store::onda_ttl_for(v)) {
-            store::fault::record("budget txn put failed", &e);
+            store::fault::record_write_error("budget txn put", &e);
             return false;
         }
     }
     if let Err(e) = txn.commit() {
-        store::fault::record("budget txn commit failed", &e);
+        store::fault::record_write_error("budget txn commit", &e);
         return false;
     }
     true

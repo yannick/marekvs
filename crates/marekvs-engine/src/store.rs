@@ -353,7 +353,7 @@ pub fn scan_prefix_cmd(ctx: &ShardCtx, prefix: &[u8], f: impl FnMut(&[u8], &[u8]
     if let Err(e) = scan_prefix(ctx, prefix, f) {
         // Also fence the command's writes: a read-modify-write over a short
         // collection must not write back what it computed from it.
-        fault::record("scan failed", &e);
+        fault::record("scan", &e);
     }
 }
 
@@ -365,7 +365,7 @@ pub fn scan_from_cmd(
     f: impl FnMut(&[u8], &[u8]) -> bool,
 ) {
     if let Err(e) = scan_from(ctx, start, prefix, f) {
-        fault::record("scan failed", &e);
+        fault::record("scan", &e);
     }
 }
 
@@ -1103,6 +1103,11 @@ impl Store {
         let prior = fault::command_fault();
         let mut f = Some(f);
         if let Some((out, job_fault)) = with_inline_ctx(shard, |ctx| {
+            // Inline means nested in a job on this shard thread (a Lua
+            // script's redis.call inside its EVAL job): the nested job also
+            // starts fenced when the ENCLOSING job already failed, though the
+            // nested call runs in a command scope of its own.
+            let prior = prior.clone().or_else(fault::job_fault);
             let _g = in_command.then(|| fault::enter_job_with(prior.as_deref()));
             let out = (f.take().unwrap())(ctx);
             (out, if in_command { fault::job_fault() } else { None })
@@ -1360,7 +1365,7 @@ pub fn put_raw(ctx: &ShardCtx, ikey: &[u8], value: &[u8]) {
     }
     let onda_ttl = onda_ttl_for_keyed(ikey, value);
     if let Err(e) = ctx.db.put(&ctx.data, ikey, value, onda_ttl) {
-        fault::record_write_error("put failed", &e);
+        fault::record_write_error("put", &e);
     }
 }
 
@@ -1373,7 +1378,7 @@ pub fn del_raw(ctx: &ShardCtx, ikey: &[u8]) {
     }
     if let Err(e) = ctx.db.delete(&ctx.data, ikey) {
         if !matches!(e, ondadb::OndaError::NotFound) {
-            fault::record_write_error("delete failed", &e);
+            fault::record_write_error("delete", &e);
         }
     }
 }
@@ -1486,12 +1491,12 @@ pub fn put_many_lww(ctx: &ShardCtx, items: &[(Vec<u8>, Vec<u8>)]) {
         let ttl = onda_ttl_for_keyed(ikey, value);
         if let Err(e) = txn.put(&ctx.data, ikey, value, ttl) {
             // Do not commit half a batch the client is told failed.
-            fault::record_write_error("batched put failed", &e);
+            fault::record_write_error("batched put", &e);
             return;
         }
     }
     if let Err(e) = txn.commit() {
-        fault::record_write_error("batched commit failed", &e);
+        fault::record_write_error("batched commit", &e);
     }
 }
 
@@ -1506,9 +1511,26 @@ pub fn write_merged(ctx: &ShardCtx, ikey: &[u8], incoming: &[u8]) -> bool {
     match try_write_merged(ctx, ikey, incoming) {
         Ok(changed) => changed,
         Err(e) => {
-            fault::record("merged write failed", &e);
+            // The put already counted itself in the write-error counter.
+            let kind = if e.downcast_ref::<MergePutFailed>().is_some() {
+                "write"
+            } else {
+                "read"
+            };
+            fault::record_kind(kind, "merged write", &e);
             false
         }
+    }
+}
+
+/// Context marking a [`try_write_merged`] error as the put failing (rather
+/// than the read before it).
+#[derive(Debug)]
+struct MergePutFailed;
+
+impl std::fmt::Display for MergePutFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("merged put failed")
     }
 }
 
@@ -1554,7 +1576,7 @@ fn merge_put(
             .put(&ctx.data, ikey, value, onda_ttl_for_keyed(ikey, value))
             .map_err(|e| {
                 fault::count_write_error();
-                anyhow::Error::from(e)
+                anyhow::Error::from(e).context(MergePutFailed)
             })
     };
     Ok(match local {
@@ -1693,7 +1715,7 @@ pub fn read_lww_batch(
                 Err(ondadb::OndaError::NotFound) => return None,
                 Err(e) => {
                     fault::count_read_error();
-                    fault::record("batched point read failed", &e);
+                    fault::record("batched point read", &e);
                     return None;
                 }
             };

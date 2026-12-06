@@ -987,6 +987,39 @@ async fn do_move(
             .await;
     }
 
+    // Validate the destination BEFORE popping, as Redis does: a WRONGTYPE
+    // or a storage fault on dst must fail the command while nothing has been
+    // written, not after the element has left src (it would be lost).
+    let d = dst.clone();
+    let dst_ok = engine
+        .store
+        .run_key(&dst, move |ctx| {
+            check_type(ctx, &d, head::CTYPE_LIST).is_ok()
+        })
+        .await;
+    if !dst_ok {
+        // Redis answers nil for an empty or missing source before it looks
+        // at the destination's type.
+        let s = src.clone();
+        let src_empty = engine
+            .store
+            .run_key(&src, move |ctx| {
+                match check_type(ctx, &s, head::CTYPE_LIST) {
+                    Err(()) => false,
+                    Ok(del) => list_range(ctx, &s, del).is_none(),
+                }
+            })
+            .await;
+        return if src_empty {
+            Reply::Null
+        } else {
+            Reply::wrongtype()
+        };
+    }
+    if crate::store::fault::command_failed() {
+        return Reply::Null; // replaced by the IOERR reply in cmd::dispatch
+    }
+
     let s = src.clone();
     let popped: Option<Option<Vec<u8>>> = engine
         .store

@@ -60,7 +60,7 @@ fn put_index(ctx: &ShardCtx, idx_key: &[u8]) {
         return;
     }
     if let Err(e) = ctx.db.put(&ctx.data, idx_key, &[], Duration::ZERO) {
-        crate::store::fault::record("zset score-index put failed", &e);
+        crate::store::fault::record_write_error("zset score-index put", &e);
     }
     // ZPOPMIN pop-front cursor maintenance: an entry inserted BELOW the
     // cursor would be missed until wraparound, and ZPOPMIN must return the
@@ -75,9 +75,29 @@ fn put_index(ctx: &ShardCtx, idx_key: &[u8]) {
 /// score index consistent. Returns true if the stored record changed.
 pub fn apply_member_record(ctx: &ShardCtx, userkey: &[u8], member: &[u8], incoming: &[u8]) -> bool {
     let mk = ikey::zset_member_key(userkey, member);
-    let old_score = get_raw(ctx, &mk).as_deref().and_then(score_from_record);
+    let old = get_raw(ctx, &mk);
+    let old_score = old.as_deref().and_then(score_from_record);
     let changed = write_merged(ctx, &mk, incoming);
-    let new_score = get_raw(ctx, &mk).as_deref().and_then(score_from_record);
+    // A storage fault on the read or the merge left the record as it was
+    // (the fault scope fenced the write), so the index is still right.
+    if crate::store::fault::job_failed() {
+        return changed;
+    }
+    // The stored record is now the merge winner. Derive its score here
+    // instead of re-reading it: a re-read that faulted after the merge had
+    // landed would fence the index put and leave the member unindexed.
+    let new_score = if !changed {
+        old_score
+    } else {
+        match old.as_deref() {
+            None => score_from_record(incoming),
+            Some(local) => {
+                let outcome = marekvs_core::merge::merge_values(local, incoming);
+                let winner = marekvs_core::merge::resolve(local, incoming, &outcome);
+                score_from_record(winner)
+            }
+        }
+    };
     if old_score != new_score {
         if let Some(s) = old_score {
             del_raw(ctx, &ikey::zset_score_key(userkey, encode_score(s), member));

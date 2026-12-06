@@ -11,6 +11,7 @@
 //! MULTI/EXEC and from Lua; a read-before-write that failed writes nothing;
 //! a blocking pop stops waiting; internal callers see the error.
 
+use std::future::Future as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -116,7 +117,9 @@ async fn reads_of_every_type_fail_instead_of_missing() {
     e.store.faults.fail_reads_matching(b"fk:");
     for r in reads {
         let what = String::from_utf8_lossy(&r.concat()).into_owned();
-        assert_ioerr(&run(&e, &mut s, r).await, &what);
+        let reply = run(&e, &mut s, r).await;
+        assert_ioerr(&reply, &what);
+        assert!(reply.contains("read failed"), "{what}: {reply:?}");
     }
     assert!(fault::read_errors_total() > errors_before);
     e.store.faults.clear();
@@ -503,6 +506,173 @@ async fn corrupt_table_fails_commands() {
     // Other keys are unaffected.
     assert_eq!(run(&e, &mut s, &[b"SET", b"other", b"1"]).await, "+OK\r\n");
     assert_eq!(run(&e, &mut s, &[b"GET", b"other"]).await, "$1\r\n1\r\n");
+}
+
+/// LMOVE, RPOPLPUSH, BLMOVE and SMOVE validate the destination before they
+/// pop: a fault (or WRONGTYPE) on dst fails the command while the element is
+/// still in src, instead of losing it between the pop and the push.
+#[tokio::test]
+async fn moves_check_the_destination_before_popping() {
+    let (_d, e) = engine();
+    let mut s = session();
+    type Case<'a> = (
+        &'a [&'a [u8]],
+        &'a [&'a [u8]],
+        &'a [u8],
+        &'a [&'a [u8]],
+        &'a str,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            &[b"RPUSH", b"mv:l1", b"a"],
+            &[b"LMOVE", b"mv:l1", b"mv:d1", b"LEFT", b"RIGHT"],
+            b"mv:d1",
+            &[b"LLEN", b"mv:l1"],
+            ":1\r\n",
+        ),
+        (
+            &[b"RPUSH", b"mv:l2", b"a"],
+            &[b"RPOPLPUSH", b"mv:l2", b"mv:d2"],
+            b"mv:d2",
+            &[b"LLEN", b"mv:l2"],
+            ":1\r\n",
+        ),
+        (
+            &[b"RPUSH", b"mv:l3", b"a"],
+            &[b"BLMOVE", b"mv:l3", b"mv:d3", b"LEFT", b"RIGHT", b"1"],
+            b"mv:d3",
+            &[b"LLEN", b"mv:l3"],
+            ":1\r\n",
+        ),
+        (
+            &[b"SADD", b"mv:s1", b"m"],
+            &[b"SMOVE", b"mv:s1", b"mv:d4", b"m"],
+            b"mv:d4",
+            &[b"SISMEMBER", b"mv:s1", b"m"],
+            ":1\r\n",
+        ),
+    ];
+    for (setup, cmd, dst, check, want) in cases {
+        let what = String::from_utf8_lossy(&cmd.join(&b' ')).into_owned();
+        assert_not_err(&run(&e, &mut s, setup).await, "setup");
+        // A storage fault on the destination.
+        e.store.faults.fail_reads_matching(dst);
+        assert_ioerr(&run(&e, &mut s, cmd).await, &what);
+        e.store.faults.clear();
+        assert_eq!(
+            run(&e, &mut s, check).await,
+            want,
+            "{what} lost the element"
+        );
+        assert_eq!(run(&e, &mut s, &[b"EXISTS", dst]).await, ":0\r\n", "{what}");
+        // A destination of the wrong type: WRONGTYPE, nothing moved.
+        run(&e, &mut s, &[b"SET", dst, b"str"]).await;
+        let reply = run(&e, &mut s, cmd).await;
+        assert!(reply.starts_with("-WRONGTYPE"), "{what}: {reply:?}");
+        assert_eq!(
+            run(&e, &mut s, check).await,
+            want,
+            "{what} lost the element"
+        );
+        run(&e, &mut s, &[b"DEL", dst]).await;
+    }
+    // Redis order: an empty source answers nil / 0 before dst's type counts.
+    run(&e, &mut s, &[b"SET", b"mv:str", b"x"]).await;
+    assert_eq!(
+        run(
+            &e,
+            &mut s,
+            &[b"LMOVE", b"mv:none", b"mv:str", b"LEFT", b"LEFT"]
+        )
+        .await,
+        "$-1\r\n"
+    );
+    assert_eq!(
+        run(&e, &mut s, &[b"SMOVE", b"mv:none", b"mv:str", b"m"]).await,
+        ":0\r\n"
+    );
+}
+
+/// A read-through prefetch that faults fails EVAL before the script runs,
+/// so none of its writes land.
+#[tokio::test]
+async fn eval_fails_when_its_prefetch_faulted() {
+    struct FaultingFetch(Arc<Store>);
+    impl marekvs_engine::ReadThrough for FaultingFetch {
+        fn fetch<'a>(
+            &'a self,
+            userkey: &'a [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+            // What a fetch's apply does: a shard job in the command's task
+            // that reads the local record (here: a faulted read).
+            Box::pin(async move {
+                let k = ikey::string_key(userkey);
+                self.0
+                    .run_key(userkey, move |ctx| store::get_raw(ctx, &k).is_some())
+                    .await
+            })
+        }
+    }
+    let (_d, e) = engine();
+    let mut s = session();
+    e.set_read_through(Arc::new(FaultingFetch(e.store.clone())));
+    e.store.faults.fail_reads_matching(b"{p}a");
+    let script = b"redis.call('SET', KEYS[2], 'x'); return 1";
+    let reply = run(&e, &mut s, &[b"EVAL", script, b"2", b"{p}a", b"{p}b"]).await;
+    assert_ioerr(&reply, "EVAL after a faulted prefetch");
+    e.store.faults.clear();
+    assert_eq!(run(&e, &mut s, &[b"EXISTS", b"{p}b"]).await, ":0\r\n");
+}
+
+/// A job nested inline inside a failed job (a redis.call inside a faulted
+/// EVAL job) starts fenced, even though it runs in a command scope of its
+/// own.
+#[tokio::test]
+async fn inline_jobs_inherit_the_enclosing_jobs_fault() {
+    let (_d, e) = engine();
+    let st = e.store.clone();
+    let pid = marekvs_core::pid_of(b"n:key");
+    let k = ikey::string_key(b"n:key");
+    let rec = Envelope::new(RecordType::String, 1, 1).encode_with(b"v");
+    let (st2, k2, r2) = (st.clone(), k.clone(), rec.clone());
+    let fault = st
+        .run(pid, move |_ctx| {
+            fault::record("test", &"injected");
+            let fut = fault::scoped(st2.run(pid, move |ctx| {
+                put_raw(ctx, &k2, &r2);
+            }));
+            let mut fut = std::pin::pin!(fut);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(((), fault)) => fault,
+                std::task::Poll::Pending => panic!("inline run suspended"),
+            }
+        })
+        .await;
+    assert!(
+        fault.is_some(),
+        "the nested job must report the inherited fault"
+    );
+    let k3 = k.clone();
+    assert_eq!(st.run(pid, move |ctx| store::get_raw(ctx, &k3)).await, None);
+}
+
+/// A future spawned by a command that has already faulted starts fenced.
+#[tokio::test]
+async fn inherited_scopes_start_failed() {
+    let ((), outer) = fault::scoped(async {
+        assert!(!fault::command_failed());
+        let (inner_failed, _) = fault::inherit(async { fault::command_failed() }).await;
+        assert!(!inner_failed);
+        fault::report(Some("earlier".into()));
+        let (inner_failed, fault) = tokio::spawn(fault::inherit(async { fault::command_failed() }))
+            .await
+            .unwrap();
+        assert!(inner_failed);
+        assert!(fault.is_some());
+    })
+    .await;
+    assert!(outer.is_some());
 }
 
 /// 200 incompressible bytes.

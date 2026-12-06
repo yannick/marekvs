@@ -2516,7 +2516,8 @@ impl ReplEngine {
                     );
                 }
                 for op in batch.ops.iter().filter(|_| !skip) {
-                    self.apply_op_from(op.clone(), Some(batch.origin)).await;
+                    // A fault is logged by the apply; AE repairs it.
+                    let _ = self.apply_op_from(op.clone(), Some(batch.origin)).await;
                 }
                 if batch.implicit_sub && !skip {
                     self.register_interest_ops(peer, &batch.ops);
@@ -3026,19 +3027,24 @@ impl ReplEngine {
     /// Merge a remote record into local storage on its shard thread.
     /// Zset member records also rebuild the local score index.
     pub async fn apply_op(&self, op: ReplOp) {
-        self.apply_op_from(op, None).await
+        self.apply_op_from(op, None).await;
     }
 
     /// Apply a replicated record, attributing the resulting commit to
     /// `origin` (the node whose seq space delivered it) for ring
     /// echo-suppression. None = unknown source (counts as remote: u16::MAX
     /// suppresses the origin==self home push without claiming a peer).
-    pub async fn apply_op_from(&self, op: ReplOp, origin: Option<NodeId>) {
+    ///
+    /// Returns false when a storage fault left the record unapplied. The
+    /// apply runs in a fault scope of its own, so a fault of the command a
+    /// read-through fetch serves does not fence it; its own fault is
+    /// reported to that command, which then fails.
+    pub async fn apply_op_from(&self, op: ReplOp, origin: Option<NodeId>) -> bool {
         let Some(p) = ikey::parse(&op.ikey) else {
-            return;
+            return true;
         };
         if p.pid as usize >= marekvs_core::PARTITIONS as usize {
-            return;
+            return true;
         }
         // HLC receive rule (Kulkarni): observe every ingested record's
         // timestamp so our next local write sorts after everything we have
@@ -3055,30 +3061,31 @@ impl ReplEngine {
         let pid = p.pid;
         let (userkey, suffix, tag) = (p.userkey.to_vec(), p.suffix.to_vec(), p.tag);
         let attr = origin.unwrap_or(u16::MAX);
-        self.store
-            .run(pid, move |ctx| {
-                let _guard = store::set_apply_origin(attr);
-                if tag == b'z' {
-                    marekvs_engine::cmd::zset::apply_member_record(
-                        ctx, &userkey, &suffix, &op.value,
-                    );
-                } else {
-                    store::write_merged(ctx, &op.ikey, &op.value);
-                    // List elements carry a node-local head/tail position hint
-                    // that write_merged does not maintain; drop it so the next
-                    // local list op re-derives the range including this record.
-                    if tag == b'q' {
-                        marekvs_engine::cmd::list::invalidate_hint(ctx, &userkey);
-                    }
+        let (applied, fault) = store::fault::scoped(self.store.run(pid, move |ctx| {
+            let _guard = store::set_apply_origin(attr);
+            if tag == b'z' {
+                marekvs_engine::cmd::zset::apply_member_record(ctx, &userkey, &suffix, &op.value);
+            } else {
+                store::write_merged(ctx, &op.ikey, &op.value);
+                // List elements carry a node-local head/tail position hint
+                // that write_merged does not maintain; drop it so the next
+                // local list op re-derives the range including this record.
+                if tag == b'q' {
+                    marekvs_engine::cmd::list::invalidate_hint(ctx, &userkey);
                 }
-                // A storage fault left the record unapplied (never applied
-                // against a false "absent": the fault scope fenced the
-                // write). Anti-entropy repairs it once storage recovers.
-                if store::fault::job_failed() {
-                    tracing::warn!(pid, "replicated record not applied: storage fault");
-                }
-            })
-            .await;
+            }
+            // A storage fault left the record unapplied (never applied
+            // against a false "absent": the fault scope fenced the
+            // write). Anti-entropy repairs it once storage recovers.
+            if store::fault::job_failed() {
+                tracing::warn!(pid, "replicated record not applied: storage fault");
+                return false;
+            }
+            true
+        }))
+        .await;
+        store::fault::report(fault);
+        applied
     }
 
     /// Apply a same-partition batch of records in ONE shard-thread closure.
@@ -3462,10 +3469,13 @@ impl BudgetPeer for ReplEngine {
                 if let Some(PeerMsg::FetchCollectionResp { ops, .. }) =
                     self.request(target, id, msg).await
                 {
+                    // A record left unapplied by a storage fault means the
+                    // local state is not what the owner holds.
+                    let mut all = true;
                     for op in &ops {
-                        self.apply_op_from(op.clone(), Some(target)).await;
+                        all &= self.apply_op_from(op.clone(), Some(target)).await;
                     }
-                    return true;
+                    return all;
                 }
             }
             false
@@ -3512,13 +3522,20 @@ impl ReadThrough for ReplEngine {
                 if let Some(PeerMsg::FetchCollectionResp { ops, lease_ms, .. }) =
                     self.request(target, id, msg).await
                 {
+                    let mut all = true;
                     for op in &ops {
-                        self.apply_op_from(op.clone(), Some(target)).await;
+                        all &= self.apply_op_from(op.clone(), Some(target)).await;
                     }
-                    self.leases.lock().insert(
-                        userkey.to_vec(),
-                        Instant::now() + Duration::from_millis(lease_ms),
-                    );
+                    // A lease promises the local copy is the owner's: never
+                    // grant one over a record a storage fault left unapplied,
+                    // or the stale local value is served (and overwritten by
+                    // read-modify-writes) for the whole lease.
+                    if all {
+                        self.leases.lock().insert(
+                            userkey.to_vec(),
+                            Instant::now() + Duration::from_millis(lease_ms),
+                        );
+                    }
                     return !ops.is_empty();
                 }
             }

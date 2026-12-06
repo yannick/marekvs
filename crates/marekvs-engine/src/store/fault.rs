@@ -125,8 +125,17 @@ tokio::task_local! {
 /// point that turns storage reads into an answer for someone else (the
 /// budget peer handlers, the proto binding warmer).
 pub async fn scoped<F: Future>(fut: F) -> (F::Output, Option<String>) {
+    scoped_with(None, fut).await
+}
+
+/// [`scoped`], starting failed with `prior` when it is `Some`.
+async fn scoped_with<F: Future>(prior: Option<String>, fut: F) -> (F::Output, Option<String>) {
+    let scope = CommandScope {
+        failed: AtomicBool::new(prior.is_some()),
+        first: RefCell::new(prior),
+    };
     COMMAND
-        .scope(CommandScope::default(), async {
+        .scope(scope, async {
             let out = fut.await;
             let fault = COMMAND.with(|s| {
                 s.failed
@@ -140,9 +149,11 @@ pub async fn scoped<F: Future>(fut: F) -> (F::Output, Option<String>) {
 
 /// Run `fut`, a future the current command hands to `tokio::spawn` or a
 /// `JoinSet`, in a scope of its own, and return its fault with its output so
-/// the command can [`report`] it: a task-local does not cross a spawn.
+/// the command can [`report`] it: a task-local does not cross a spawn. The
+/// child scope starts failed when the command already is, so a spawned
+/// read-then-write stays fenced.
 pub fn inherit<F: Future>(fut: F) -> impl Future<Output = (F::Output, Option<String>)> {
-    scoped(fut)
+    scoped_with(command_fault(), fut)
 }
 
 /// Record a fault that a spawned part of the current command reported (see
@@ -237,8 +248,15 @@ pub(crate) fn command_fault() -> Option<String> {
 
 /// Record a storage fault in the running job's scope. Its writes are fenced
 /// from now on, and the command it belongs to fails.
+///
+/// The fault is a failed read; [`record_write_error`] records a failed
+/// write. The kind leads the description the client sees.
 pub fn record(what: &str, e: &dyn std::fmt::Debug) {
-    let detail = format!("{what}: {e:?}");
+    record_kind("read", what, e);
+}
+
+pub(crate) fn record_kind(kind: &str, what: &str, e: &dyn std::fmt::Debug) {
+    let detail = format!("{kind} failed: {what}: {e:?}");
     if JOB_FAILED.with(|c| c.replace(true)) {
         // Already failed: the first fault is the one reported.
         tracing::debug!(%detail, "further storage fault in a failed job");
@@ -252,9 +270,9 @@ pub fn record(what: &str, e: &dyn std::fmt::Debug) {
 
 /// Count a write that ondaDB refused and record it as a fault: a write the
 /// client is told succeeded must have landed.
-pub(crate) fn record_write_error(what: &str, e: &dyn std::fmt::Debug) {
+pub fn record_write_error(what: &str, e: &dyn std::fmt::Debug) {
     count_write_error();
-    record(what, e);
+    record_kind("write", what, e);
 }
 
 /// True when the running job has seen a storage fault, counting the refused
@@ -280,7 +298,7 @@ pub fn job_failed() -> bool {
 /// answer: see the module docs.
 pub fn fault_on_error<T: Default>(r: Result<T, ondadb::OndaError>) -> T {
     r.unwrap_or_else(|e| {
-        record("point read failed", &e);
+        record("point read", &e);
         T::default()
     })
 }
@@ -290,9 +308,9 @@ pub fn fault_on_error<T: Default>(r: Result<T, ondadb::OndaError>) -> T {
 pub fn ioerr_reply_text(detail: &str) -> String {
     FAULT_REPLIES.fetch_add(1, Ordering::Relaxed);
     format!(
-        "IOERR storage read failed ({detail}); the command was not applied from that \
-         point on, and earlier writes of a multi-key command may have landed; \
-         retry (see marekvs_storage_read_errors_total)"
+        "IOERR storage {detail}; the command was not applied from that point on, \
+         and earlier writes of a multi-key command may have landed; retry (see \
+         marekvs_storage_read_errors_total and marekvs_storage_write_errors_total)"
     )
 }
 

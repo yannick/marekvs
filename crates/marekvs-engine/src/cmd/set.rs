@@ -390,6 +390,33 @@ pub async fn smove(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     let (src, dst, member) = (args[1].clone(), args[2].clone(), args[3].clone());
     // Remove from src on its shard, then add to dst on its shard.
     engine.ensure_local(&src).await;
+    // Validate dst first (Redis order): a WRONGTYPE or storage fault on dst
+    // must fail the command before the member leaves src.
+    let d = dst.clone();
+    let dst_ok = engine
+        .store
+        .run_key(&dst, move |ctx| set_del_hlc(ctx, &d).is_ok())
+        .await;
+    if !dst_ok {
+        // Redis answers 0 for a missing source before it looks at the
+        // destination's type.
+        let s = src.clone();
+        let src_missing = engine
+            .store
+            .run_key(&src, move |ctx| match set_del_hlc(ctx, &s) {
+                Err(()) => false,
+                Ok(del) => set_members_limited(ctx, &s, del, 1).is_empty(),
+            })
+            .await;
+        return if src_missing {
+            Reply::Int(0)
+        } else {
+            Reply::wrongtype()
+        };
+    }
+    if crate::store::fault::command_failed() {
+        return Reply::Null; // replaced by the IOERR reply in cmd::dispatch
+    }
     let (s, m) = (src.clone(), member.clone());
     let removed = engine
         .store
