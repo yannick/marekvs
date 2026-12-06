@@ -3823,6 +3823,7 @@ mod restore_repair_tests {
             source_cut_unix_ms: Some(456),
             started_unix_ms: 2,
             completed_unix_ms: Some(3),
+            restore_id: Some("r1".into()),
         };
         std::fs::write(
             marekvs_engine::backup::restore::marker_path(dir),

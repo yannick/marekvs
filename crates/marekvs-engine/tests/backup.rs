@@ -50,6 +50,7 @@ fn config(dest: &Path) -> BackupConfig {
         disk_poll: Duration::from_millis(100),
         prune_grace: Duration::ZERO,
         max_object_bytes: 5 << 30,
+        memory_bytes: 512 << 20,
         restore: None,
     }
 }
@@ -147,13 +148,14 @@ async fn wait_idle(engine: &Arc<Engine>) {
     }
 }
 
+/// Run a backup to completion; returns the id it ran as (`gen/sequence`).
 async fn backup_ok(engine: &Arc<Engine>, full: bool) -> String {
     let id = bk::start(engine, full).expect("backup starts");
     wait_idle(engine).await;
     let st = engine.backup.status(&engine.store.db, engine.store.epoch);
     assert_eq!(st.state, "idle", "backup {id} failed: {}", st.last_error);
     assert!(st.last_error.is_empty(), "warnings: {}", st.last_error);
-    id
+    st.id
 }
 
 fn node_prefix(dest: &Path) -> PathBuf {
@@ -185,6 +187,8 @@ fn restore_cfg(dest: &Path, from: RestoreFrom, mode: RestoreMode) -> BackupConfi
         restore: Some(RestoreRequest {
             from,
             mode,
+            id: "t1".into(),
+            allow_expired_tombstones: false,
             only: false,
         }),
         ..config(dest)
@@ -256,6 +260,7 @@ async fn backup_wipe_restore_round_trip() {
         RestoreOutcome::Restored {
             generation,
             sidecar,
+            ..
         } => {
             assert_eq!(generation, gen);
             assert_eq!(sidecar.unwrap().sequence, 1);
@@ -644,15 +649,22 @@ async fn restore_refusals_and_retry() {
     // A generation with no MANIFEST.
     let half = "gen-20200101T000000Z";
     std::fs::create_dir_all(node_prefix(dest.path()).join(half).join("cf-data")).unwrap();
-    let err = restore::restore_if_requested(
-        &restore_cfg(
-            dest.path(),
-            RestoreFrom::Generation(half.into()),
-            RestoreMode::Cluster,
-        ),
-        tempfile::tempdir().unwrap().path(),
-    )
-    .unwrap_err();
+    let mut half_cfg = restore_cfg(
+        dest.path(),
+        RestoreFrom::Generation(half.into()),
+        RestoreMode::Cluster,
+    );
+    // It has no catalog either, which alone is refused...
+    let err =
+        restore::restore_if_requested(&half_cfg, tempfile::tempdir().unwrap().path()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no marekvs-backup.json"),
+        "{err:#}"
+    );
+    // ...and with the override, the missing MANIFEST is.
+    half_cfg.restore.as_mut().unwrap().allow_expired_tombstones = true;
+    let err =
+        restore::restore_if_requested(&half_cfg, tempfile::tempdir().unwrap().path()).unwrap_err();
     assert!(format!("{err:#}").contains("no MANIFEST"), "{err:#}");
     // ...and `latest` skips it.
     // Non-empty db/ without our marker is refused.
@@ -665,35 +677,233 @@ async fn restore_refusals_and_retry() {
     // An interrupted restore: marker written, partial download, no MANIFEST.
     let data2 = tempfile::tempdir().unwrap();
     restore::restore_if_requested(&latest, data2.path()).unwrap();
-    std::fs::remove_file(data2.path().join("db").join("MANIFEST")).unwrap();
-    std::fs::write(
-        data2.path().join("db").join("cf-data").join("999.klog"),
-        b"partial",
-    )
-    .unwrap();
-    let mut marker = restore::read_marker(data2.path()).unwrap().unwrap();
-    marker.completed_unix_ms = None;
-    std::fs::write(
-        restore::marker_path(data2.path()),
-        serde_json::to_vec(&marker).unwrap(),
-    )
-    .unwrap();
+    let interrupt = |dir: &Path| {
+        std::fs::remove_file(dir.join("db").join("MANIFEST")).unwrap();
+        let mut marker = restore::read_marker(dir).unwrap().unwrap();
+        marker.completed_unix_ms = None;
+        std::fs::write(
+            restore::marker_path(dir),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+    };
+    interrupt(data2.path());
+    let tables = std::fs::read_dir(data2.path().join("db").join("cf-data"))
+        .unwrap()
+        .count() as u64;
+    // Lose one table file: it is fetched again, the rest are reused.
+    let lost = std::fs::read_dir(data2.path().join("db").join("cf-data"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::remove_file(&lost).unwrap();
     // Opening it without retrying the restore is refused...
     let err = open_store(data2.path()).err().unwrap();
     assert!(format!("{err:#}").contains("interrupted"), "{err:#}");
-    // ...and a retry starts over cleanly.
+    // ...and a retry of the same generation resumes.
     match restore::restore_if_requested(&latest, data2.path()).unwrap() {
-        RestoreOutcome::Restored { generation, .. } => assert_eq!(generation, gen),
+        RestoreOutcome::Restored {
+            generation,
+            reused_files,
+            ..
+        } => {
+            assert_eq!(generation, gen);
+            assert!(reused_files >= 1, "nothing reused");
+            assert!(reused_files < tables + 10, "{reused_files}");
+        }
         o => panic!("{o:?}"),
     }
-    assert!(!data2
-        .path()
-        .join("db")
-        .join("cf-data")
-        .join("999.klog")
-        .exists());
+    assert!(lost.exists());
     let store = open_store(data2.path()).unwrap();
     assert_eq!(dump_data(&store), want);
+    drop(store);
+
+    // One-shot per restore id: another empty volume of this node with the
+    // same configuration starts empty instead of restoring again...
+    let again = tempfile::tempdir().unwrap();
+    assert_eq!(
+        restore::restore_if_requested(&latest, again.path()).unwrap(),
+        RestoreOutcome::AlreadyDone
+    );
+    assert!(!again.path().join("db").exists());
+    // ...and a new restore id restores.
+    let mut fresh_id = latest.clone();
+    fresh_id.restore.as_mut().unwrap().id = "t2".into();
+    assert!(matches!(
+        restore::restore_if_requested(&fresh_id, again.path()).unwrap(),
+        RestoreOutcome::Restored { .. }
+    ));
+
+    // A node with no backups (added by a scale-up) starts empty, once.
+    let mut newcomer = latest.clone();
+    newcomer.node_id = NODE + 7;
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(
+        restore::restore_if_requested(&newcomer, empty.path()).unwrap(),
+        RestoreOutcome::NoBackup
+    );
+    assert_eq!(
+        restore::restore_if_requested(&newcomer, empty.path()).unwrap(),
+        RestoreOutcome::AlreadyDone
+    );
+
+    // An interrupted flat-layout migration is not restored over.
+    let migrating = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(migrating.path().join("db.migrating")).unwrap();
+    let err = restore::restore_if_requested(&fresh_id, migrating.path()).unwrap_err();
+    assert!(format!("{err:#}").contains("db.migrating"), "{err:#}");
+}
+
+/// A crash (or a failed marker write) after the download completed leaves an
+/// incomplete marker beside a whole database: the next start completes it
+/// instead of refusing forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_completed_but_unmarked_is_finished_on_the_next_start() {
+    let data = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let engine = engine_with_backup(data.path(), config(dest.path()));
+    write_all_types(&engine, "a").await;
+    backup_ok(&engine, false).await;
+    let want = dump_data(&engine.store);
+    close(engine);
+    let latest = restore_cfg(dest.path(), RestoreFrom::Latest, RestoreMode::Cluster);
+
+    let unmark = |dir: &Path| {
+        let mut m = restore::read_marker(dir).unwrap().unwrap();
+        m.completed_unix_ms = None;
+        std::fs::write(restore::marker_path(dir), serde_json::to_vec(&m).unwrap()).unwrap();
+    };
+    // Restarted with the restore still configured.
+    let a = tempfile::tempdir().unwrap();
+    restore::restore_if_requested(&latest, a.path()).unwrap();
+    unmark(a.path());
+    assert_eq!(
+        restore::restore_if_requested(&latest, a.path()).unwrap(),
+        RestoreOutcome::Skipped
+    );
+    assert!(restore::read_marker(a.path())
+        .unwrap()
+        .unwrap()
+        .completed_unix_ms
+        .is_some());
+    // Restarted without it: Store::open completes the marker itself.
+    let b = tempfile::tempdir().unwrap();
+    let mut other_id = latest.clone();
+    other_id.restore.as_mut().unwrap().id = "t-b".into();
+    restore::restore_if_requested(&other_id, b.path()).unwrap();
+    unmark(b.path());
+    let store = open_store(b.path()).unwrap();
+    assert!(store.restored.as_ref().unwrap().completed_unix_ms.is_some());
+    assert_eq!(dump_data(&store), want);
+}
+
+/// A marker left by a node-mode restore (never released, but possible on a
+/// development build) fails with a clear message.
+#[test]
+fn node_mode_marker_is_refused_clearly() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        restore::marker_path(dir.path()),
+        br#"{"format":1,"mode":"node","generation":"gen-20261206T000000Z","started_unix_ms":1}"#,
+    )
+    .unwrap();
+    let err = restore::read_marker(dir.path()).unwrap_err().to_string();
+    assert!(err.contains("node-mode restore"), "{err}");
+}
+
+/// A cut older than half its gc_grace is refused unless overridden: its
+/// tombstones expire before the restored cluster can converge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_refuses_a_cut_whose_tombstones_may_expire() {
+    let data = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let engine = engine_with_backup(data.path(), config(dest.path()));
+    write_all_types(&engine, "a").await;
+    let gen = backup_ok(&engine, false)
+        .await
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+    close(engine);
+    // Age the cut past half of gc_grace.
+    let path = node_prefix(dest.path())
+        .join(&gen)
+        .join("marekvs-backup.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let grace = v["gc_grace_secs"].as_u64().unwrap();
+    let cut = v["cut_unix_ms"].as_u64().unwrap();
+    v["cut_unix_ms"] = (cut - (grace / 2 + 60) * 1000).into();
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+
+    let latest = restore_cfg(dest.path(), RestoreFrom::Latest, RestoreMode::Cluster);
+    let refused = tempfile::tempdir().unwrap();
+    let err = restore::restore_if_requested(&latest, refused.path()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES"),
+        "{err:#}"
+    );
+    assert!(!refused.path().join("db").exists(), "nothing downloaded");
+    let mut allowed = latest.clone();
+    allowed.restore.as_mut().unwrap().allow_expired_tombstones = true;
+    assert!(matches!(
+        restore::restore_if_requested(&allowed, refused.path()).unwrap(),
+        RestoreOutcome::Restored { .. }
+    ));
+}
+
+/// An incremental checks that its generation still holds the MANIFEST and
+/// the parent's objects; when something else removed them it starts a new
+/// full generation instead of committing a MANIFEST that names lost objects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incremental_into_a_damaged_generation_starts_a_new_one() {
+    let data = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let engine = engine_with_backup(data.path(), config(dest.path()));
+    write_all_types(&engine, "a").await;
+    let first = backup_ok(&engine, false).await;
+    let gen = first.split('/').next().unwrap().to_string();
+    // A lifecycle rule (say) removed one of the generation's tables.
+    let table = gen_objects(dest.path(), &gen)
+        .into_iter()
+        .find(|o| o.ends_with(".klog"))
+        .unwrap();
+    std::fs::remove_file(node_prefix(dest.path()).join(&gen).join(&table)).unwrap();
+    write_all_types(&engine, "b").await;
+    let second = backup_ok(&engine, false).await;
+    let gen2 = second.split('/').next().unwrap().to_string();
+    assert!(gen2 > gen, "{second} after {first}");
+    let side = read_sidecar(dest.path(), &gen2);
+    assert_eq!(side.sequence, 0);
+    assert_eq!(side.kind, "full");
+    // Same for a lost MANIFEST.
+    std::fs::remove_file(node_prefix(dest.path()).join(&gen2).join("MANIFEST")).unwrap();
+    let third = backup_ok(&engine, false).await;
+    assert!(third.split('/').next().unwrap() > gen2.as_str(), "{third}");
+    // An intact generation still continues.
+    let fourth = backup_ok(&engine, false).await;
+    assert_eq!(
+        fourth.split('/').next().unwrap(),
+        third.split('/').next().unwrap()
+    );
+    close(engine);
+}
+
+/// Once shutdown has begun, no new backup starts against the closing
+/// database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_backup_starts_after_shutdown_began() {
+    let data = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let engine = engine_with_backup(data.path(), config(dest.path()));
+    engine.backup.shutdown(Duration::from_secs(1)).await;
+    let err = bk::start(&engine, false).unwrap_err().to_string();
+    assert!(err.contains("shutting down"), "{err}");
+    let reply = cmd(&engine, &["BACKUP"]).await;
+    assert!(reply.contains("shutting down"), "{reply}");
+    close(engine);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -791,6 +1001,8 @@ async fn s3_backup_round_trip() {
         restore: Some(RestoreRequest {
             from: RestoreFrom::Latest,
             mode: RestoreMode::Cluster,
+            id: "t1".into(),
+            allow_expired_tombstones: false,
             only: false,
         }),
         ..cfg

@@ -450,7 +450,7 @@ impl Store {
         // A restore marker without a database means a restore was interrupted
         // and has not been retried: opening would create an empty database
         // over the partial download.
-        let restored = crate::backup::restore::read_marker(std::path::Path::new(&cfg.data_dir))?;
+        let restored = crate::backup::restore::settle_marker(std::path::Path::new(&cfg.data_dir))?;
         if let Some(m) = &restored {
             anyhow::ensure!(
                 db_dir.join("MANIFEST").exists() && m.completed_unix_ms.is_some(),
