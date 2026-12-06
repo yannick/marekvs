@@ -1172,62 +1172,11 @@ impl ReplEngine {
     /// with one log line — the gauges going absent is the alert.
     fn update_disk_guard(&self, fs_warned: &mut bool) {
         let m = &self.engine.metrics;
-        m.db_total_bytes
-            .set(self.store.db.stats().total_bytes as i64);
-        // store:: keeps the authoritative count on a plain atomic (it is
-        // incremented from shard threads, which hold no Metrics handle); mirror
-        // the delta into the registry.
-        let scans = store::scan_errors_total();
-        let mirrored = m.scan_errors_total.get();
-        if scans > mirrored {
-            m.scan_errors_total.inc_by(scans - mirrored);
-        }
-
-        // ondaDB internals. Resident reader memory is the number that grew to
-        // dominate while being invisible before 0.7, and bloom_skips/sst_probes
-        // is how an operator can see that filters are actually filtering.
-        let (resident, budget) = self.store.db.table_cache_bytes();
-        m.db_reader_resident_bytes.set(resident as i64);
-        m.db_reader_budget_bytes.set(budget as i64);
-        let (open_readers, ..) = self.store.db.table_cache_stats();
-        m.db_open_readers.set(open_readers as i64);
-        m.db_wal_syncs_total
-            .set(self.store.db.wal_sync_count() as i64);
-        m.db_l0_files.set(self.store.data.l0_file_count() as i64);
-        let cf = self.store.data.stats();
-        m.db_bloom_skips_total.set(cf.bloom_skips as i64);
-        m.db_sst_probes_total.set(cf.sst_probes as i64);
-        // Cold-purge reclamation: one purge is one range delete, and excise is
-        // what turns the masked interval back into free disk.
-        m.db_range_deletes.set(cf.range_deletes as i64);
-        m.db_range_fragments.set(cf.range_fragments as i64);
-        let ranges = self.store.db.stats();
-        m.db_range_memtable_spans
-            .set(ranges.range_memtable_spans as i64);
-        m.db_range_memtable_bytes
-            .set(ranges.range_memtable_bytes as i64);
-        m.db_range_fragment_cache_bytes
-            .set(ranges.range_fragment_cache_bytes as i64);
-        m.db_range_fragment_retained_bytes
-            .set(ranges.range_fragment_retained_bytes as i64);
-        m.db_range_fragment_cache_builds
-            .set(ranges.range_fragment_cache_builds as i64);
-        m.db_range_fragment_cache_hits
-            .set(ranges.range_fragment_cache_hits as i64);
-        // Backups hold ondaDB's deletion pause for their whole upload.
-        m.db_deletions_paused.set(ranges.deletions_paused as i64);
-        m.db_deletions_queued.set(ranges.deletions_queued as i64);
+        let sample = store::engine_stats::publish_engine_stats(&self.store, m);
         self.engine
             .backup
             .refresh_gauges(&self.store.db, self.store.epoch);
-        m.db_excised_tables.set(cf.excised_tables as i64);
-        m.db_excised_bytes.set(cf.excised_bytes as i64);
-        m.db_periodic_compactions
-            .set(cf.periodic_compactions as i64);
-        // `data` only, like the gauges above it: `meta` holds the store epoch
-        // and budget slots, so its levels never approach a capacity worth
-        // pacing against, and mixing the two would hide which one is behind.
-        self.update_compaction_guard(cf.compaction_debt);
+        self.update_compaction_guard(sample.compaction_debt);
         let Some((total, avail)) = store::fs_usage(&self.store.data_dir) else {
             if !*fs_warned {
                 *fs_warned = true;

@@ -123,6 +123,35 @@ from wall time. The scope opens on the shard thread because PerfContext is
 thread-affine and counts into whatever scope is open on the thread doing the
 work.
 
+**Tombstone-density compaction: a knob for sorted-set score churn, default
+off.** `MAREKVS_TOMBSTONE_DENSITY_TRIGGER` / `_MIN_ENTRIES` set ondaDB's
+`tombstone_density_trigger` on the `data` family. The trigger counts only
+**engine point deletes** (`KIND_DELETE` / `KIND_SINGLE_DELETE` in the SST
+writer). marekvs expresses DEL, TTL expiry and CRDT tombstones as engine *puts*
+carrying a gc_grace TTL, and masks collection elements with a head `del_hlc`, so
+none of that is counted; periodic compaction remains the mechanism that
+reclaims it. The one steady source of engine deletes is the sorted-set score
+index: every score change deletes the old `(score, member)` index key. One
+update writes three entries (member put, index delete, index put) and a flush
+keeps every version, so a flushed table of pure churn is about **one third**
+tombstones: `0.5` never fired on a flushed table in the benchmark, `0.3` does.
+`tests/tombstone_density.rs` pins both halves (SET+DEL leaves zero engine
+tombstones; score churn fires the trigger). On a local single-node
+churn run `0.3` cut mean disk use by 73% and read p50 by 33%, at 9% more bytes
+written per op. The default still stays off, because the run was small and
+the setting cannot be undone on an existing directory; see
+`docs/investigations/2026-12-06-tombstone-density.md`.
+
+Like every field marekvs puts in a column-family config, it applies only when
+the family is **created**: ondaDB persists the config and has no API to change
+it on an existing family. `store/cf_config.rs` compares the requested config
+with the persisted one at every open, warns once per field that differs, and
+exports the values in force (`INFO persistence` `cf_<family>_<field>`,
+`marekvs_db_cf_config`, `marekvs_db_cf_config_mismatch`). That also surfaced a
+pre-existing silent no-op: changing `MAREKVS_PERIODIC_COMPACTION_SECS`,
+`MAREKVS_PREFIX_DELTA_KEYS` or `MAREKVS_VLOG_VALUE_CACHE_BYTES` on an existing
+data directory never did anything, while the open log printed the new value.
+
 **Background IO limits and the vlog value cache: knobs only, all default off.**
 `MAREKVS_BACKGROUND_IO_BPS` / `_BURST_BYTES` / `MAREKVS_OBSOLETE_DELETE_BPS`
 bound background bandwidth so flush and compaction cannot monopolise a shared

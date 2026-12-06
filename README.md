@@ -208,6 +208,8 @@ and they move with ondaDB releases. Defaults below are ondaDB 0.8.0's.
 | `MAREKVS_CLOSE_TIMEOUT_SECS` | `30` | budget for `db.close()` during shutdown; overrunning it exits and leaves the WAL to replay |
 | `MAREKVS_PERIODIC_COMPACTION_SECS` | `86400` (24 h) | revisit a table this long after its last compaction so an idle family still reclaims; `0` disables |
 | `MAREKVS_PREFIX_DELTA_KEYS` | `0` | store data-block keys as deltas against their predecessor; measured at only ~4.7% on a hash-heavy store, and the capability it claims is one-way |
+| `MAREKVS_TOMBSTONE_DENSITY_TRIGGER` | `0` (off) | compact a `data` table once this fraction of its entries are engine tombstones. Only sorted-set score changes produce those (DEL, expiry and CRDT deletes are puts), and a flushed table of pure score churn is about one third tombstones, so `0.5` rarely fires; see [performance](docs/performance.md#tombstone-density-compaction). **New data directories only** |
+| `MAREKVS_TOMBSTONE_DENSITY_MIN_ENTRIES` | `4096` | ignore tables with fewer entries; read only when the trigger is on. **New data directories only** |
 | `MAREKVS_BACKGROUND_IO_BPS` | `0` (off) | ceiling on background (flush + compaction) IO, so it cannot monopolise a shared device |
 | `MAREKVS_BACKGROUND_IO_BURST_BYTES` | `0` (off) | burst allowance for the above |
 | `MAREKVS_OBSOLETE_DELETE_BPS` | `0` (off) | ceiling on the paced obsolete-file deletion worker |
@@ -215,6 +217,16 @@ and they move with ondaDB releases. Defaults below are ondaDB 0.8.0's.
 | `MAREKVS_FORMAT_UPGRADE` | `auto` | what to do with a database written by marekvs ≤ 0.3.6 (ondaDB 0.9 format): `auto` converts it on start, `forbid` refuses to start |
 | `MAREKVS_FORMAT_UPGRADE_VERIFY` | `scan` | how the conversion is checked before it is swapped in: `scan` compares every entry, `counts` only entry counts and the highest sequence |
 | `MAREKVS_FORMAT_UPGRADE_KEEP_BACKUP` | `1` | keep the old database as `<data_dir>/.db.pre-yolo-<nonce>` after the conversion; `0` deletes it once the new one has opened |
+
+`MAREKVS_PERIODIC_COMPACTION_SECS`, `MAREKVS_PREFIX_DELTA_KEYS`,
+`MAREKVS_VLOG_VALUE_CACHE_BYTES` and the two tombstone-density variables are
+column-family settings that ondaDB persists when the family is **created** and
+cannot change afterwards. On an existing data directory, changing them and
+restarting does nothing: the open logs a warning per such field naming the
+persisted value as the one in effect, `INFO persistence` lists every value in
+force as `cf_<family>_<field>` (plus `_requested` for each that differs), and
+`marekvs_db_cf_config{family,field}` / `marekvs_db_cf_config_mismatch` export
+the same. To apply a new value, rebuild the node's data directory.
 
 ### Backup and restore
 

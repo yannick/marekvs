@@ -365,7 +365,8 @@ pub fn config(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
 
 /// INFO [section ...] — Redis-shaped sections with real values (the first
 /// cut hardcoded tcp_port/clients and buried cluster stats in the
-/// replication section). Sections: server, clients, persistence,
+/// replication section). Sections: server, clients, persistence (with the
+/// column-family settings in effect),
 /// replication, cluster, keyspace; no args / "all" / "default" /
 /// "everything" = all of them.
 pub async fn info(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
@@ -401,10 +402,7 @@ pub async fn info(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         ));
     }
     if want("persistence") {
-        out.push_str(
-            "# Persistence\r\nloading:0\r\npersistence_engine:ondadb\r\n\
-             sync_mode:interval\r\n\r\n",
-        );
+        out.push_str(&persistence_info(&engine.store));
     }
     if want("replication") {
         // When following an upstream Redis master (REPLICAOF) we report
@@ -449,6 +447,34 @@ pub async fn info(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         out.push_str("\r\n");
     }
     Reply::Bulk(out.into_bytes())
+}
+
+/// `# Persistence`. Column-family settings are the PERSISTED values, the ones
+/// in force: ondaDB fixes them when a family is created, so the environment
+/// of this boot may ask for something else. Each such field also gets a
+/// `_requested` line, and `cf_config_mismatches` counts them.
+fn persistence_info(store: &crate::store::Store) -> String {
+    let sync_mode = store
+        .cf_config
+        .iter()
+        .find(|r| r.family == "data" && r.field == "sync_mode")
+        .map_or("unknown", |r| r.effective.as_str());
+    let mut out = format!(
+        "# Persistence\r\nloading:0\r\npersistence_engine:ondadb\r\nsync_mode:{sync_mode}\r\n"
+    );
+    let mut mismatches = 0;
+    for r in &store.cf_config {
+        out.push_str(&format!("cf_{}_{}:{}\r\n", r.family, r.field, r.effective));
+        if r.mismatch() {
+            mismatches += 1;
+            out.push_str(&format!(
+                "cf_{}_{}_requested:{}\r\n",
+                r.family, r.field, r.requested
+            ));
+        }
+    }
+    out.push_str(&format!("cf_config_mismatches:{mismatches}\r\n\r\n"));
+    out
 }
 
 /// An observed aggregate across shards, not a global read snapshot.
