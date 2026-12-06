@@ -15,7 +15,7 @@ use marekvs_engine::backup::BackupConfig;
 use marekvs_engine::store::{Store, StoreConfig};
 use marekvs_engine::{Engine, Session};
 use marekvs_repl::ReplEngine;
-use marekvs_resp::{ReplyBuf, RespParser};
+use marekvs_resp::{ReplyBuf, RespParser, REPLY_RETAIN_BYTES};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -667,6 +667,23 @@ fn is_batchable(args: &[Vec<u8>]) -> bool {
     Engine::parallel_safe(name)
 }
 
+/// Write everything in `out` to the client and empty it, keeping its
+/// allocation for the next write unless it grew past `max_retain`.
+async fn write_reply(
+    engine: &Engine,
+    socket: &mut TcpStream,
+    out: &mut ReplyBuf,
+    max_retain: usize,
+) -> std::io::Result<()> {
+    engine
+        .metrics
+        .net_output_bytes_total
+        .inc_by(out.len() as u64);
+    socket.write_all(out.as_slice()).await?;
+    out.reset(max_retain);
+    Ok(())
+}
+
 async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> anyhow::Result<()> {
     socket.set_nodelay(true)?;
     let (push_tx, mut push_rx) = mpsc::unbounded_channel();
@@ -696,7 +713,7 @@ async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> an
                         Ok(None) => break,
                         Err(e) => {
                             out.error(&format!("ERR Protocol error: {e:?}"));
-                            { let b = out.take(); engine.metrics.net_output_bytes_total.inc_by(b.len() as u64); socket.write_all(&b).await?; }
+                            write_reply(&engine, &mut socket, &mut out, REPLY_RETAIN_BYTES).await?;
                             return Ok(());
                         }
                     }
@@ -711,7 +728,7 @@ async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> an
                     if !batchable {
                         engine.dispatch(&mut sess, args, &mut out).await;
                         if sess.should_close {
-                            { let b = out.take(); engine.metrics.net_output_bytes_total.inc_by(b.len() as u64); socket.write_all(&b).await?; }
+                            write_reply(&engine, &mut socket, &mut out, REPLY_RETAIN_BYTES).await?;
                             return Ok(());
                         }
                         continue;
@@ -754,10 +771,12 @@ async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> an
                     }
                 }
                 if !out.is_empty() {
-                    { let b = out.take(); engine.metrics.net_output_bytes_total.inc_by(b.len() as u64); socket.write_all(&b).await?; }
+                    write_reply(&engine, &mut socket, &mut out, REPLY_RETAIN_BYTES).await?;
                 }
             }
             Some(msg) = push_rx.recv() => {
+                // Built per message and not retained: most connections never
+                // subscribe, and an idle one should not pin a second buffer.
                 let mut push = ReplyBuf::new(sess.resp3);
                 match &msg.pattern {
                     None => {
@@ -774,7 +793,7 @@ async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> an
                         push.bulk(&msg.payload);
                     }
                 }
-                { let b = push.take(); engine.metrics.net_output_bytes_total.inc_by(b.len() as u64); socket.write_all(&b).await?; }
+                write_reply(&engine, &mut socket, &mut push, 0).await?;
             }
         }
     }

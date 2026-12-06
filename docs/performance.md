@@ -37,21 +37,27 @@ regressions over 10 % fail CI.
 
 ### RESP → storage → RESP
 
-- The parser yields argument **slices** into the connection read buffer; no
-  argument copies until the storage job needs owned bytes (a single memcpy into
-  the ondaDB txn arena, which ondaDB requires anyway).
+- The parser copies each argument into an owned `Vec<u8>`, and the handler
+  clones the key it moves into the storage job.
 - Shard routing by `pid % S` means **no locks on the data path** — per-key
   operations are serialized by the shard thread, giving free atomic RMW.
 - Shard queues are bounded MPSC (crossbeam); a full queue applies backpressure
   to the connection task (stop reading — TCP does the rest).
-- Replies: the shard job returns owned `Bytes`; the reply builder writes into a
-  per-connection 64 KiB output buffer and does one vectored flush per burst.
-  Pipelines amortize syscalls in both directions.
+- Point reads go into a scratch buffer owned by the shard thread (ondaDB's
+  `get_into`), and the record envelope is decoded in place. EXISTS, TYPE,
+  TTL, PTTL, EXPIRETIME, STRLEN, SETNX and the type check in front of every
+  collection command allocate nothing for the value; GET, HGET and the other
+  value-returning commands allocate once, at the value's exact size. A shard
+  keeps at most 256 KiB of scratch buffer between reads.
+- Replies: the shard job returns the reply; the connection serializes it into
+  a per-connection reply buffer and writes it once per burst, so pipelines
+  amortize syscalls in both directions. The buffer keeps up to 16 KiB of
+  capacity between writes; a larger reply's buffer is freed after it is sent.
 
-```planned Zero-copy value pass-through (v1.1)
-ondaDB pinned-block borrows carried end-to-end into `writev`, skipping the
-owned-`Bytes` copy for large GETs. It needs careful lifetime plumbing across the
-shard/tokio boundary and is explicitly deferred.
+```note Zero-copy value pass-through
+Carrying ondaDB pinned blocks into `writev`, skipping the value copy for large
+GETs, is blocked: ondaDB 0.23.0 has no pinned-slice read, only the
+caller-buffer read used above.
 ```
 
 ### Replication
