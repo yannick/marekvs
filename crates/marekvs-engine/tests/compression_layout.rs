@@ -11,7 +11,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use marekvs_engine::store::compression::ENV;
+use marekvs_engine::cmd::server;
+use marekvs_engine::reply::Reply;
+use marekvs_engine::store::compression::{CompressionLayout, ENV};
 use marekvs_engine::store::{Store, StoreConfig};
 use marekvs_engine::Engine;
 use ondadb::{Compression, SyncMode};
@@ -172,4 +174,81 @@ async fn unknown_value_fails_the_open() {
         .expect("lz5 must be refused");
     let msg = format!("{err:#}");
     assert!(msg.contains(ENV) && msg.contains("graduated"), "{msg}");
+}
+
+/// Stage 1: ondaDB cannot change an existing family's codec layout, so the
+/// persisted one stays in force and the drift is reported in the report and
+/// INFO. Flips once ondaDB's alter API lands and `cf_config::reconcile`
+/// applies it.
+#[tokio::test]
+async fn existing_directory_keeps_its_layout_and_reports_the_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open_with(&dir, None).unwrap());
+
+    let store = open_with(&dir, Some("graduated")).unwrap();
+    let data = store.db.column_family_config("data").unwrap();
+    assert_eq!(
+        CompressionLayout::of(&data),
+        CompressionLayout::default(),
+        "the persisted LZ4 layout must win"
+    );
+    let drift: Vec<_> = store.cf_config.iter().filter(|r| r.mismatch()).collect();
+    assert_eq!(
+        drift
+            .iter()
+            .map(|r| (r.family, r.field))
+            .collect::<Vec<_>>(),
+        [("data", "compression")],
+        "{:?}",
+        store.cf_config
+    );
+    assert_eq!(drift[0].requested, "graduated");
+    assert_eq!(drift[0].effective, "lz4");
+    assert_eq!(drift[0].env, Some(ENV));
+
+    let engine = Engine::new(store.clone());
+    let Reply::Bulk(info) = server::info(&engine, &args(&[b"INFO", b"persistence"])).await else {
+        panic!("expected INFO bulk");
+    };
+    let info = String::from_utf8(info).unwrap();
+    assert!(info.contains("cf_data_compression:lz4\r\n"), "{info}");
+    assert!(
+        info.contains("cf_data_compression_requested:graduated\r\n"),
+        "{info}"
+    );
+    assert!(info.contains("cf_meta_compression:lz4\r\n"), "{info}");
+    assert!(info.contains("cf_config_mismatches:1\r\n"), "{info}");
+
+    // And in the metrics: the persisted codec as an info gauge, plus the
+    // mismatch flag.
+    let m = marekvs_engine::metrics::Metrics::new(1);
+    marekvs_engine::store::engine_stats::publish_engine_stats(&store, &m);
+    assert_eq!(
+        m.db_cf_config_info
+            .with_label_values(&["data", "compression", "lz4"])
+            .get(),
+        1
+    );
+    assert_eq!(
+        m.db_cf_config_mismatch
+            .with_label_values(&["data", "compression"])
+            .get(),
+        1
+    );
+    assert_eq!(
+        m.db_cf_config_mismatch
+            .with_label_values(&["meta", "compression"])
+            .get(),
+        0
+    );
+    drop(engine);
+    drop(store);
+
+    // An equivalent spelling of the persisted layout is not drift.
+    let store = open_with(&dir, Some("lz4,lz4")).unwrap();
+    assert!(
+        store.cf_config.iter().all(|r| !r.mismatch()),
+        "{:?}",
+        store.cf_config
+    );
 }

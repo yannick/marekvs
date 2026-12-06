@@ -154,6 +154,9 @@ pub struct Metrics {
     /// else, which ondaDB cannot apply to an existing family.
     pub db_cf_config: GaugeVec,
     pub db_cf_config_mismatch: IntGaugeVec,
+    /// Info-style companion for fields without a natural number (`sync_mode`,
+    /// `compression`): 1 at `{family, field, value}` with the persisted value.
+    pub db_cf_config_info: IntGaugeVec,
     /// SSTable probes skipped by a bloom-filter negative, and probes actually
     /// issued. The ratio is the direct check that ondaDB 0.7.1's bloom-sizing
     /// fix is live — before it, compacted tables measured **zero** skips.
@@ -314,11 +317,24 @@ impl Metrics {
         registry
             .register(Box::new(db_cf_config_mismatch.clone()))
             .unwrap();
+        let db_cf_config_info = IntGaugeVec::new(
+            Opts::new(
+                "marekvs_db_cf_config_info",
+                "1 for each non-numeric create-only column-family setting at its persisted \
+                 value (the value in effect), e.g. field=\"compression\",value=\"lz4\"",
+            ),
+            &["family", "field", "value"],
+        )
+        .unwrap();
+        registry
+            .register(Box::new(db_cf_config_info.clone()))
+            .unwrap();
 
         Metrics {
             commands_total,
             db_cf_config,
             db_cf_config_mismatch,
+            db_cf_config_info,
             command_errors_total,
             command_duration_seconds,
 
