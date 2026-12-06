@@ -176,56 +176,87 @@ async fn unknown_value_fails_the_open() {
     assert!(msg.contains(ENV) && msg.contains("graduated"), "{msg}");
 }
 
-/// Stage 1: ondaDB cannot change an existing family's codec layout, so the
-/// persisted one stays in force and the drift is reported in the report and
-/// INFO. Flips once ondaDB's alter API lands and `cf_config::reconcile`
-/// applies it.
-#[tokio::test]
-async fn existing_directory_keeps_its_layout_and_reports_the_drift() {
-    let dir = tempfile::tempdir().unwrap();
-    drop(open_with(&dir, None).unwrap());
+/// Bytes of every `MANIFEST*` file under `dir`: the catalog ondaDB edits.
+fn catalog_files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if e.file_name().to_string_lossy().starts_with("MANIFEST") {
+                out.push((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
 
-    let store = open_with(&dir, Some("graduated")).unwrap();
+/// ondaDB 0.23.1 can alter a live family's codec layout, so an existing
+/// directory adopts a new `MAREKVS_COMPRESSION` at the next open: tables
+/// flushed afterwards use the new codec, older ones still read, the change
+/// persists, and an unchanged environment writes no catalog edit.
+#[tokio::test]
+async fn existing_directory_adopts_a_new_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let lz4_l0 = {
+        let store = open_with(&dir, None).unwrap();
+        load_flush_verify(&store).await
+    };
+
+    let store = open_with(&dir, Some("zstd")).unwrap();
     let data = store.db.column_family_config("data").unwrap();
-    assert_eq!(
-        CompressionLayout::of(&data),
-        CompressionLayout::default(),
-        "the persisted LZ4 layout must win"
-    );
-    let drift: Vec<_> = store.cf_config.iter().filter(|r| r.mismatch()).collect();
-    assert_eq!(
-        drift
-            .iter()
-            .map(|r| (r.family, r.field))
-            .collect::<Vec<_>>(),
-        [("data", "compression")],
+    assert_eq!(CompressionLayout::of(&data).to_string(), "zstd");
+    assert!(
+        store.cf_config.iter().all(|r| !r.mismatch()),
         "{:?}",
         store.cf_config
     );
-    assert_eq!(drift[0].requested, "graduated");
-    assert_eq!(drift[0].effective, "lz4");
-    assert_eq!(drift[0].env, Some(ENV));
+    let altered: Vec<_> = store
+        .cf_config
+        .iter()
+        .filter(|r| r.altered_from.is_some())
+        .map(|r| (r.family, r.field, r.altered_from.as_deref().unwrap()))
+        .collect();
+    assert_eq!(altered, [("data", "compression", "lz4")]);
+    // `meta` ignores the variable, so its row is never attributed to it.
+    let meta = store
+        .cf_config
+        .iter()
+        .find(|r| r.family == "meta" && r.field == "compression")
+        .unwrap();
+    assert_eq!((meta.env, meta.effective.as_str()), (None, "lz4"));
+    let data_row = store
+        .cf_config
+        .iter()
+        .find(|r| r.family == "data" && r.field == "compression")
+        .unwrap();
+    assert_eq!(data_row.env, Some(ENV));
+
+    // Old (lz4) tables still read, and the next flush writes zstd: the same
+    // corpus again adds a visibly smaller L0 table.
+    let both = load_flush_verify(&store).await;
+    let zstd_l0 = both - lz4_l0;
+    assert!(
+        zstd_l0 * 10 < lz4_l0 * 9,
+        "post-alter flush {zstd_l0} B is not zstd-sized against lz4 {lz4_l0} B"
+    );
 
     let engine = Engine::new(store.clone());
     let Reply::Bulk(info) = server::info(&engine, &args(&[b"INFO", b"persistence"])).await else {
         panic!("expected INFO bulk");
     };
     let info = String::from_utf8(info).unwrap();
-    assert!(info.contains("cf_data_compression:lz4\r\n"), "{info}");
-    assert!(
-        info.contains("cf_data_compression_requested:graduated\r\n"),
-        "{info}"
-    );
+    assert!(info.contains("cf_data_compression:zstd\r\n"), "{info}");
     assert!(info.contains("cf_meta_compression:lz4\r\n"), "{info}");
-    assert!(info.contains("cf_config_mismatches:1\r\n"), "{info}");
-
-    // And in the metrics: the persisted codec as an info gauge, plus the
-    // mismatch flag.
+    assert!(info.contains("cf_config_mismatches:0\r\n"), "{info}");
     let m = marekvs_engine::metrics::Metrics::new(1);
     marekvs_engine::store::engine_stats::publish_engine_stats(&store, &m);
     assert_eq!(
         m.db_cf_config_info
-            .with_label_values(&["data", "compression", "lz4"])
+            .with_label_values(&["data", "compression", "zstd"])
             .get(),
         1
     );
@@ -233,22 +264,65 @@ async fn existing_directory_keeps_its_layout_and_reports_the_drift() {
         m.db_cf_config_mismatch
             .with_label_values(&["data", "compression"])
             .get(),
-        1
-    );
-    assert_eq!(
-        m.db_cf_config_mismatch
-            .with_label_values(&["meta", "compression"])
-            .get(),
         0
     );
     drop(engine);
     drop(store);
 
-    // An equivalent spelling of the persisted layout is not drift.
-    let store = open_with(&dir, Some("lz4,lz4")).unwrap();
-    assert!(
-        store.cf_config.iter().all(|r| !r.mismatch()),
-        "{:?}",
-        store.cf_config
+    // Persisted; the same environment, or an equivalent spelling, changes
+    // nothing.
+    for same in ["zstd", "zstd,zstd"] {
+        let store = open_with(&dir, Some(same)).unwrap();
+        assert_eq!(
+            CompressionLayout::of(&store.db.column_family_config("data").unwrap()).to_string(),
+            "zstd"
+        );
+        assert!(
+            store
+                .cf_config
+                .iter()
+                .all(|r| r.altered_from.is_none() && !r.mismatch()),
+            "{same}: {:?}",
+            store.cf_config
+        );
+        // And a reconcile against what is already in force writes no
+        // catalog edit at all.
+        let before = catalog_files(dir.path());
+        assert!(!before.is_empty(), "no MANIFEST files found");
+        let effective = store.db.column_family_config("data").unwrap();
+        let report =
+            marekvs_engine::store::cf_config::reconcile(&store.db, &store.data, "data", &effective)
+                .unwrap();
+        assert!(report.iter().all(|r| r.altered_from.is_none()));
+        assert_eq!(
+            catalog_files(dir.path()),
+            before,
+            "a no-op reconcile edited the catalog"
+        );
+        drop(store);
+    }
+
+    // Positive control for the catalog check: a real change does edit it.
+    {
+        let store = open_with(&dir, Some("zstd")).unwrap();
+        let before = catalog_files(dir.path());
+        let mut lz4 = store.db.column_family_config("data").unwrap();
+        CompressionLayout::default().apply(&mut lz4);
+        let report =
+            marekvs_engine::store::cf_config::reconcile(&store.db, &store.data, "data", &lz4)
+                .unwrap();
+        assert!(report.iter().any(|r| r.altered_from.is_some()));
+        assert_ne!(
+            catalog_files(dir.path()),
+            before,
+            "an alter left the catalog unchanged"
+        );
+    }
+
+    // Back to the default: the knob is reversible.
+    let store = open_with(&dir, None).unwrap();
+    assert_eq!(
+        CompressionLayout::of(&store.db.column_family_config("data").unwrap()),
+        CompressionLayout::default()
     );
 }

@@ -434,8 +434,9 @@ pub struct Store {
     /// restored store like a fresh one for the whole boot.
     pub restored: Option<crate::backup::restore::RestoreMarker>,
     pub maintenance: Arc<expiry::MaintenanceState>,
-    /// Create-only column-family fields, requested versus persisted, for both
-    /// families (see [`cf_config`]). Fixed for the life of the open.
+    /// Column-family fields marekvs sets, requested versus in force after the
+    /// open's reconcile, for both families (see [`cf_config`]). Fixed for the
+    /// life of the open.
     pub cf_config: Vec<cf_config::FieldReport>,
     /// The one thread that runs manual flush, excise and `compact_range`
     /// calls after a purge, on disk pressure, or for `DEBUG RECLAIM`
@@ -810,10 +811,11 @@ impl Store {
         };
         data_compression.apply(&mut data_config);
         let meta_config = base_config;
-        // Both configs are applied ONLY when the family is created: ondaDB
+        // Both configs are applied in full when the family is created; ondaDB
         // persists them and restores the persisted copy on every later open.
-        // `cf_config::reconcile` logs what is actually in force and warns per
-        // field where the environment asks for something else.
+        // `cf_config::reconcile` then alters the fields ondaDB can change on
+        // a live family (ondaDB 0.23.1) to what the environment asks for, and
+        // warns per create-only field that differs.
         let data = match db.get_column_family("data") {
             Some(cf) => cf,
             None => db.create_column_family("data", data_config.clone())?,
@@ -822,8 +824,8 @@ impl Store {
             Some(cf) => cf,
             None => db.create_column_family("meta", meta_config.clone())?,
         };
-        let mut cf_report = cf_config::reconcile(&db, "data", &data_config)?;
-        cf_report.extend(cf_config::reconcile(&db, "meta", &meta_config)?);
+        let mut cf_report = cf_config::reconcile(&db, &data, "data", &data_config)?;
+        cf_report.extend(cf_config::reconcile(&db, &meta, "meta", &meta_config)?);
         let hlc = Arc::new(Hlc::new());
 
         // Seed scrub: every `meta` key describes the node that wrote it (the

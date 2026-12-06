@@ -106,8 +106,20 @@ async fn vlog_value_cache_defaults_off_and_is_configurable() {
             1_048_576
         );
     }
-    // Reopen with the variable cleared: the value is durable in the manifest,
-    // so it must come back from there rather than from the environment.
+    // Reopen with the same value: it is durable in the manifest, and an
+    // unchanged environment alters nothing.
+    {
+        let store = store(&dir2);
+        let r = store
+            .cf_config
+            .iter()
+            .find(|r| r.family == "data" && r.field == "vlog_value_cache_bytes")
+            .unwrap();
+        assert_eq!(r.effective, "1048576");
+        assert_eq!(r.altered_from, None);
+    }
+    // Reopen with the variable cleared: ondaDB 0.23.1 can alter the limit on
+    // a live family, so the environment wins and the cache goes back off.
     std::env::remove_var("MAREKVS_VLOG_VALUE_CACHE_BYTES");
     let store = store(&dir2);
     assert_eq!(
@@ -116,7 +128,14 @@ async fn vlog_value_cache_defaults_off_and_is_configurable() {
             .column_family_config("data")
             .unwrap()
             .max_cached_vlog_value_bytes,
-        1_048_576,
-        "a configured vlog cache size must survive a reopen"
+        0,
+        "clearing the variable must switch the vlog cache off on an existing directory"
     );
+    let r = store
+        .cf_config
+        .iter()
+        .find(|r| r.family == "data" && r.field == "vlog_value_cache_bytes")
+        .unwrap();
+    assert_eq!(r.altered_from.as_deref(), Some("1048576"));
+    assert!(!r.mismatch());
 }

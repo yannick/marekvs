@@ -87,20 +87,19 @@ async fn trigger_is_set_on_data_only_and_survives_reopen() {
         assert_eq!(meta.tombstone_density_trigger, 0.0);
         assert_eq!(meta.tombstone_density_min_entries, 0);
     }
-    // Reopen with the variables cleared: the persisted value stays in force,
-    // and the report says so (requested 0, effective 0.5).
+    // Reopen with the variables cleared: ondaDB 0.23.1 alters the live
+    // family, so the trigger goes back off and the report records the change.
     let store = open_with(&dir, &[]).unwrap();
     let data = store.db.column_family_config("data").unwrap();
-    assert_eq!(data.tombstone_density_trigger, 0.5);
-    assert_eq!(data.tombstone_density_min_entries, 100);
+    assert_eq!(data.tombstone_density_trigger, 0.0);
     let r = store
         .cf_config
         .iter()
         .find(|r| r.family == "data" && r.field == "tombstone_density_trigger")
         .unwrap();
-    assert!(r.mismatch());
-    assert_eq!(r.effective, "0.5");
-    assert_eq!(r.effective_numeric, Some(0.5));
+    assert!(!r.mismatch(), "{r:?}");
+    assert_eq!(r.effective, "0");
+    assert_eq!(r.altered_from.as_deref(), Some("0.5"));
 }
 
 #[tokio::test]
@@ -166,14 +165,12 @@ fn captured_logs() -> &'static Captured {
     })
 }
 
-/// The plan's "existing family is untouched" case. ondaDB cannot change a
-/// family's config after creation, so setting the variable on an existing
-/// data directory does nothing; the open must say so, name the persisted
-/// value as the one in effect, and report it in INFO and the report.
-///
-/// Flips once ondaDB gains an alter API and `cf_config::reconcile` applies it.
+/// An existing directory adopts a changed trigger at the next open (ondaDB
+/// 0.23.1 `alter_column_family`): the open logs the change at `info`, the
+/// report and INFO show the new value with no drift, the value persists, and
+/// a further open with the same environment changes nothing.
 #[tokio::test]
-async fn existing_family_keeps_its_config_and_the_drift_is_reported() {
+async fn existing_family_adopts_a_changed_trigger() {
     let dir = tempfile::tempdir().unwrap();
     drop(open_with(&dir, &[]).unwrap());
 
@@ -181,42 +178,33 @@ async fn existing_family_keeps_its_config_and_the_drift_is_reported() {
     let logs = String::from_utf8(captured_logs().0.lock().unwrap().clone()).unwrap();
 
     let cfg = store.db.column_family_config("data").unwrap();
-    assert_eq!(
-        cfg.tombstone_density_trigger, 0.0,
-        "persisted value must win"
-    );
-
-    let drift: Vec<_> = store.cf_config.iter().filter(|r| r.mismatch()).collect();
-    assert_eq!(
-        drift
-            .iter()
-            .map(|r| (r.family, r.field))
-            .collect::<Vec<_>>(),
-        [
-            ("data", "tombstone_density_trigger"),
-            ("data", "tombstone_density_min_entries")
-        ],
+    assert_eq!(cfg.tombstone_density_trigger, 0.5);
+    assert_eq!(cfg.tombstone_density_min_entries, 100);
+    assert!(
+        store.cf_config.iter().all(|r| !r.mismatch()),
         "{:?}",
         store.cf_config
     );
-    assert_eq!(drift[0].requested, "0.5");
-    assert_eq!(drift[0].effective, "0");
-
-    // Only this test asks for 0.5/100 over a directory persisted at 0/0.
-    let warns: Vec<_> = logs
-        .lines()
-        .filter(|l| l.contains("WARN") && l.contains("in_effect=0"))
-        .filter(|l| l.contains("requested=0.5") || l.contains("requested=100"))
+    let changed: Vec<_> = store
+        .cf_config
+        .iter()
+        .filter(|r| r.altered_from.is_some())
+        .map(|r| (r.family, r.field, r.altered_from.clone().unwrap()))
         .collect();
-    assert_eq!(warns.len(), 2, "one warning per drifting field:\n{logs}");
-    assert!(
-        warns[0].contains(TRIGGER) && warns[0].contains("tombstone_density_trigger"),
-        "{logs}"
+    assert_eq!(
+        changed,
+        [
+            ("data", "tombstone_density_trigger", "0".to_string()),
+            ("data", "tombstone_density_min_entries", "0".to_string())
+        ]
     );
-    assert!(
-        warns[1].contains(MIN_ENTRIES) && warns[1].contains("tombstone_density_min_entries"),
-        "{logs}"
-    );
+    // Only this test moves 0 -> 0.5.
+    let infos: Vec<_> = logs
+        .lines()
+        .filter(|l| l.contains("INFO") && l.contains("from=0 to=0.5"))
+        .collect();
+    assert_eq!(infos.len(), 1, "one info line per changed field:\n{logs}");
+    assert!(infos[0].contains(TRIGGER), "{logs}");
 
     let engine = Engine::new(store.clone());
     let Reply::Bulk(info) = server::info(&engine, &args(&["INFO", "persistence"])).await else {
@@ -224,15 +212,24 @@ async fn existing_family_keeps_its_config_and_the_drift_is_reported() {
     };
     let info = String::from_utf8(info).unwrap();
     assert!(
-        info.contains("cf_data_tombstone_density_trigger:0\r\n"),
+        info.contains("cf_data_tombstone_density_trigger:0.5\r\n"),
         "{info}"
     );
-    assert!(
-        info.contains("cf_data_tombstone_density_trigger_requested:0.5\r\n"),
-        "{info}"
-    );
-    assert!(info.contains("cf_config_mismatches:2\r\n"), "{info}");
+    assert!(info.contains("cf_config_mismatches:0\r\n"), "{info}");
     assert!(info.contains("sync_mode:interval\r\n"), "{info}");
+    drop(engine);
+    drop(store);
+
+    let store = open_with(&dir, &[(TRIGGER, "0.5"), (MIN_ENTRIES, "100")]).unwrap();
+    assert_eq!(
+        store
+            .db
+            .column_family_config("data")
+            .unwrap()
+            .tombstone_density_trigger,
+        0.5
+    );
+    assert!(store.cf_config.iter().all(|r| r.altered_from.is_none()));
 }
 
 async fn wait_for(store: &Arc<Store>, what: &str, f: impl Fn(&ondadb::CfStats) -> bool) {
