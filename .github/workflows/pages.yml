@@ -11,6 +11,7 @@ on:
     branches: [main]
     paths:
       - "docs/**"
+      - "CHANGELOG.md"
       - "crates/docsgen/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:

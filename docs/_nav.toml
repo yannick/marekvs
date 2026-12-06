@@ -35,4 +35,4 @@ pages = ["performance", "testing", "lua-scripting"]
 
 [[section]]
 title = "Releases"
-pages = ["releases/0.5.0"]
+pages = ["changelog", "releases/0.5.0"]

@@ -103,8 +103,12 @@ fn main() {
             if pages.contains_key(slug) {
                 continue;
             }
-            let md = fs::read_to_string(docs_dir.join(format!("{slug}.md")))
-                .unwrap_or_else(|e| panic!("read docs/{slug}.md: {e}"));
+            let md = if slug == CHANGELOG_SLUG {
+                changelog_page(&repo)
+            } else {
+                fs::read_to_string(docs_dir.join(format!("{slug}.md")))
+                    .unwrap_or_else(|e| panic!("read docs/{slug}.md: {e}"))
+            };
             pages.insert(slug.clone(), render_page(slug, &md, &ctx));
             order.push(slug.clone());
         }
@@ -219,6 +223,27 @@ fn main() {
         order.len(),
         out.display()
     );
+}
+
+// ── changelog ──────────────────────────────────────────────────────────────
+
+/// The nav slug served from the repository's `CHANGELOG.md` instead of
+/// `docs/<slug>.md`, so the changelog has a single source.
+const CHANGELOG_SLUG: &str = "changelog";
+
+/// `CHANGELOG.md` as a docs page: its leading `# ` heading is dropped (the
+/// page template prints the title) and frontmatter is supplied here.
+fn changelog_page(repo: &Path) -> String {
+    let md = fs::read_to_string(repo.join("CHANGELOG.md"))
+        .unwrap_or_else(|e| panic!("read CHANGELOG.md: {e}"));
+    let body = match md.split_once('\n') {
+        Some((first, rest)) if first.starts_with("# ") => rest,
+        _ => md.as_str(),
+    };
+    format!(
+        "---\ntitle: Changelog\ndescription: Every marekvs release, newest first: what changed, \
+         what to check before upgrading, and what was fixed.\n---\n{body}"
+    )
 }
 
 // ── page rendering ─────────────────────────────────────────────────────────
