@@ -237,8 +237,15 @@ Online per-node backups to S3 or a filesystem path; see
 | `MAREKVS_BACKUP_PRUNE_GRACE_SECS` | `86400` | keep objects an incremental dropped this long (at least one interval) |
 | `MAREKVS_BACKUP_MAX_OBJECT_BYTES` | `1073741824` | refuse when a table file is larger (whole-object uploads) |
 | `MAREKVS_RESTORE_FROM` | unset | `latest` or a generation name; restores only into an empty data directory |
-| `MAREKVS_RESTORE_MODE` | unset | `cluster` (every node restored together; required with `MAREKVS_RESTORE_FROM`). `node` is not supported yet |
-| `MAREKVS_RESTORE_ID` | unset | Names the recovery (required with `MAREKVS_RESTORE_FROM`); each node restores once per id, so later pods on empty volumes start empty |
+| `MAREKVS_RESTORE_MODE` | unset | required with `MAREKVS_RESTORE_FROM`: `cluster` (every node restored together), `seed` (join a live cluster from the best-covering backup, verified against live co-owners) or `node` (`seed` from this node's own backup) |
+| `MAREKVS_RESTORE_ID` | unset | Names the recovery (required with `cluster`); each node restores once per id, so later pods on empty volumes start empty |
+| `MAREKVS_SEED_SOURCE` | `auto` | seed mode: `auto`, `self` or a node id |
+| `MAREKVS_SEED_MAX_AGE_SECS` | `86400` | seed mode: older backups are not used |
+| `MAREKVS_SEED_MIN_COVERAGE_PCT` | `50` | seed mode: below this share of the node's future partitions, join by streaming |
+| `MAREKVS_SEED_SYNC_PARALLEL` | `4` | seed mode: partitions verified at once |
+| `MAREKVS_SEED_SYNC_RETRIES` | `3` | seed mode: failed verifications before a partition is streamed instead |
+| `MAREKVS_SEED_PEER_WAIT_SECS` | `0` (forever) | seed mode: wait for an `Active` co-owner this long, then stream |
+| `MAREKVS_SEED_SYNC_RATE_MB` | `256` | donor scan pacing for seed verification, MiB/s (`0` = unlimited) |
 | `MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES` | `false` | Restore a backup cut more than half its `gc_grace` ago, accepting that deletes between the nodes' cuts may come back |
 | `MAREKVS_RESTORE_ONLY` | `false` | exit after restoring, without serving |
 

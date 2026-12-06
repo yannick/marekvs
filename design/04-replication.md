@@ -133,6 +133,14 @@ struct ReplOp {
 }
 ```
 
+Seed sync (design/20, plan 02) adds five peer messages, appended after
+`ColdProofResponse` so older discriminants keep their positions, and sent
+only to peers whose `Hello` advertises `features::SEED_SYNC`:
+`SeedSyncReq{pid,id}`, `SeedDigests{pid,id,after,ranges,done}` (ranges of
+`SeedRange{end,count,digest}`), `SeedRangeReq{pid,id,after,upto}`,
+`SeedRangeData{pid,id,after,upto,ops,last}` and `SeedSyncAbort{pid,id,reason}`.
+All ride the heavy (anti-entropy) lane.
+
 No separate delta encoding exists or is needed: per-element keys make every
 hash/set/zset mutation a single-element op by construction; strings ship the
 full value (a string *is* the delta); a collection DEL is one head-key

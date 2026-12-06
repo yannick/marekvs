@@ -112,6 +112,18 @@ rate cap and stream parallelism are not yet implemented (see the
 [defaults table](../consistency/#defaults-table)).
 ```
 
+### Joining from a backup (seed mode)
+
+A replaced node or a scale-up node can start from a backup instead of an
+empty disk ([Backup & restore](../backup/#seeding-a-node-from-a-backup)). It
+still holds the join gate, but instead of streaming each partition it checks
+its copy against a live co-owner, range by range, and fetches only the
+ranges that differ; records no live owner holds are dropped, so keys deleted
+since the backup stay deleted. Partitions it cannot verify fall back to the
+stream above, and partitions it will not own are deleted before it goes
+`Active`. It needs at least one `Active` co-owner per partition, so it is for
+joining a **live** cluster; a whole-cluster recovery uses cluster-mode restore.
+
 ## Planned leave (Kubernetes drain)
 
 A preStop hook (a `/drain` call) sets the node to `Leaving`:

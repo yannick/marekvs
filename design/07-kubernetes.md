@@ -60,8 +60,8 @@ spec:
           initialDelaySeconds: 10
           periodSeconds: 5
         startupProbe:
-          httpGet: {port: 9121, path: /ready}     # allows long bootstraps
-          failureThreshold: 180                   # up to 6 min joining
+          httpGet: {port: 9121, path: /alive}     # process up; joins may run long
+          failureThreshold: 180                   # up to 6 min to open the DB
           periodSeconds: 2
   volumeClaimTemplates:
   - metadata: { name: data }
@@ -123,7 +123,7 @@ spec:
 
 | Probe | Path | True when |
 |---|---|---|
-| startup | /ready | node reached Active (bounds bootstrap time, not liveness) |
+| startup | /alive | process up (database opened). Not /ready: a long join, streamed or seeded, held the pod past the startup budget and the restart began it again (plan 02) |
 | readiness | /ready | state ∈ {Active, Leaving} — Leaving stays ready to serve during drain; flips false at final exit |
 | liveness | /alive | event loops + shard threads responsive; ondaDB not erroring |
 | preStop | /drain | triggers Leaving → handoff → blocks until Left or grace expiry |

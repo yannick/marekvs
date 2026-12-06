@@ -91,8 +91,8 @@ spec:
             preStop:
               httpGet: { port: metrics, path: /drain }   # → Leaving before SIGTERM
           startupProbe:
-            httpGet: { port: metrics, path: /ready }
-            failureThreshold: 180   # up to 6 min for long bootstraps
+            httpGet: { port: metrics, path: /alive }
+            failureThreshold: 180   # up to 6 min to open the database
             periodSeconds: 2
           readinessProbe:
             httpGet: { port: metrics, path: /ready }
@@ -224,8 +224,8 @@ into the scratch image. The endpoints are implemented in the server:
 
 | Endpoint | Used as | Behavior |
 |---|---|---|
-| `/ready` | startup + readiness probe | 200 when phase ∈ {Active, Leaving}, else 503. A Leaving node stays ready to serve during drain; it flips to 503 at final exit. As a startup probe it bounds bootstrap time (`failureThreshold: 180` × 2 s = up to 6 min). |
-| `/alive` | liveness probe | 200 while the process and shard threads are responsive and ondaDB is not erroring — a stuck shard fails liveness and the pod restarts. |
+| `/ready` | readiness probe | 200 when phase ∈ {Active, Leaving}, else 503. A Leaving node stays ready to serve during drain; it flips to 503 at final exit. It is not the startup probe: a join (bootstrap stream or seed sync) can take longer than any startup budget, and a restart would only begin it again. |
+| `/alive` | startup + liveness probe | 200 while the process and shard threads are responsive and ondaDB is not erroring — a stuck shard fails liveness and the pod restarts. |
 | `/drain` | preStop hook | Sets the node to Leaving and gossips it: peers stop counting it as a placement target while it keeps serving. Returns once the phase is set; the pod then drains and exits within the grace period. |
 | `/metrics` | Prometheus scrape | Prometheus text format: per-command counters and latency histograms, RESP + mesh throughput, connection stats, replication-ring and cluster gauges. |
 
