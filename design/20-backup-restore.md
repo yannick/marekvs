@@ -75,14 +75,20 @@ the replication layer repairs, before it reads them:
 |---|---|---|
 | `ring:hw` | The ring restarts just above the backup's value, below the cursors peers hold for this node: the pump ships nothing until the sequence passes them. | Raise to `max(restored, now_ms × 1000)`. |
 | `cur:<origin>` | Stale. | None: `ResumeFrom` below a peer's ring tail takes the existing gap-to-anti-entropy path. |
-| `alive:last` | Decides the gc_grace rejoin. | Node mode: keep (a backup older than gc_grace rejoins pull-only). Cluster mode: set to now. |
+| `alive:last` | Decides the gc_grace rejoin; absent from a backup taken before the node's first heartbeat, which would make the node bootstrap as a fresh member and merge purged deletes back in. | Node mode: set to the backup's cut (a backup older than gc_grace rejoins pull-only; 1 if neither the cut nor a heartbeat is known). Cluster mode: set to now. |
 | Budget escrow | The data directory is not empty, so the boot grant-fence would be skipped, yet grants acked after the cut are missing. | Fence whenever `Store::restored` is set. The epoch is kept. |
 | Non-owned partitions | The backup may hold partitions that moved away; the rejoin keeps non-home data, and the stranded-record exchange would offer it to the owners, purged deletes included. | Node mode with a backup older than gc_grace: range-delete every partition outside the current view's future ownership when the rejoin scope is resolved, before the node goes Active. |
 
 Cluster mode resets `alive:last` because, with every node past gc_grace, the
 cohort would cold-start, the first node to go Active would become the sync
-source, and the others would drop whatever it lacks. This reading of the join
-gate comes from the code and has not yet been confirmed by a cluster run.
+source, and the others would drop whatever it lacks.
+
+`tests/backup_cluster.sh` (`just backup-cluster-test`) checks these on a local
+3-node cluster: writes on a node-mode-restored node replicate through the ring
+within seconds (fails without the `ring:hw` repair), a cluster-mode restore
+of backups cut at different times converges to their union without the
+pull-only rejoin, and a node-mode restore older than gc_grace takes the
+pull-only rejoin and resurrects no deleted key.
 
 The marker is removed when the node finishes joining, so a crash during the
 rejoin re-applies the (idempotent) repairs and keeps the budget fence.

@@ -142,8 +142,9 @@ rollback would otherwise break:
   so the node's replication sequence space starts above every cursor its peers
   still hold. Without this, writes accepted right after the restore would not
   reach the other replicas until the sequence caught up.
-- **`alive:last`** is reset to now in `cluster` mode (see below) and kept in
-  `node` mode.
+- **`alive:last`** is reset to now in `cluster` mode (see below) and set to
+  the backup's cut in `node` mode, so the node's absence counts from the
+  backup, not from its last heartbeat before the failure.
 - **Budgets** (`BG.*`): the boot grant-fence applies as on a fresh volume,
   because grants acked after the backup's cut are missing locally.
 - **Node mode, backup older than `gc_grace`**: before the node may go
