@@ -6,9 +6,10 @@ use std::sync::Arc;
 use crate::cmd::{eq_ignore_case, parse_i64, parse_u64};
 use crate::pubsub::glob_match;
 use crate::reply::Reply;
+use crate::store::read_view::walk_keyspace;
 use crate::store::{
-    self, get_head, get_raw, key_type, now_ms, read_lww, scan_from_cmd, scan_prefix_cmd,
-    write_merged, ShardCtx,
+    self, get_head, get_raw, key_type, now_ms, read_lww, scan_prefix_cmd, write_merged,
+    ScanIncomplete, ShardCtx,
 };
 use crate::Engine;
 use marekvs_core::envelope::{head, Envelope, RecordType};
@@ -417,41 +418,79 @@ pub async fn persist(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         .await
 }
 
-/// Collect distinct user keys with a visible record, walking the data CF.
-/// `start_after`: resume point (internal key); returns (keys, next_cursor).
+/// Collects distinct user keys with a visible record while the data family is
+/// walked in key order; the walk state of `KEYS`, `SCAN` and `RANDOMKEY`.
 ///
-/// The walk starts just past `start_after` and the next cursor is always a
-/// record this call has fully examined, so successive calls neither re-read
-/// the keyspace before the cursor nor skip the record the budget stopped at.
-fn scan_userkeys(
-    ctx: &ShardCtx,
-    start_after: &[u8],
+/// `next` is the cursor to resume after: always a record this walk has fully
+/// examined, so successive SCAN calls neither re-read the keyspace before the
+/// cursor nor skip the record a budget stopped at.
+struct UserkeyWalk {
+    seen: HashSet<Vec<u8>>,
+    out: Vec<Vec<u8>>,
+    next: Vec<u8>,
+    now: u64,
+    count: usize,
+    budget: usize,
     limit: usize,
-    pattern: Option<&[u8]>,
-) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let mut seen: HashSet<Vec<u8>> = HashSet::new();
-    let mut out = Vec::new();
-    let mut next = Vec::new();
-    let now = now_ms();
-    let mut count = 0usize;
-    let budget = limit.saturating_mul(64); // hard record budget per SCAN call
-    scan_from_cmd(ctx, &cursor_successor(start_after), &[], |k, v| {
-        count += 1;
-        let unseen = ikey::parse(k).is_some_and(|p| !seen.contains(p.userkey));
+    pattern: Option<Vec<u8>>,
+}
+
+impl UserkeyWalk {
+    fn new(limit: usize, pattern: Option<Vec<u8>>) -> Self {
+        UserkeyWalk {
+            seen: HashSet::new(),
+            out: Vec::new(),
+            next: Vec::new(),
+            now: now_ms(),
+            count: 0,
+            budget: limit.saturating_mul(64), // hard record budget per SCAN call
+            limit,
+            pattern,
+        }
+    }
+
+    fn visit(&mut self, k: &[u8], v: &[u8]) -> bool {
+        self.count += 1;
+        let unseen = ikey::parse(k).is_some_and(|p| !self.seen.contains(p.userkey));
         if let Some(userkey) = unseen
-            .then(|| visible_userkey(k, v, now, pattern))
+            .then(|| visible_userkey(k, v, self.now, self.pattern.as_deref()))
             .flatten()
         {
-            seen.insert(userkey.to_vec());
-            out.push(userkey.to_vec());
+            self.seen.insert(userkey.to_vec());
+            self.out.push(userkey.to_vec());
         }
-        if out.len() >= limit || count >= budget {
-            next = k.to_vec();
+        if self.out.len() >= self.limit || self.count >= self.budget {
+            self.next = k.to_vec();
             return false;
         }
         true
-    });
-    (out, next)
+    }
+}
+
+/// [`UserkeyWalk`] over the data family off shard 0 (see
+/// `store::read_view::walk_keyspace`). Returns (keys, next_cursor).
+async fn scan_userkeys(
+    engine: &Arc<Engine>,
+    start_after: &[u8],
+    limit: usize,
+    pattern: Option<Vec<u8>>,
+) -> Result<(Vec<Vec<u8>>, Vec<u8>), ScanIncomplete> {
+    let walk = walk_keyspace(
+        &engine.store,
+        cursor_successor(start_after),
+        UserkeyWalk::new(limit, pattern),
+        UserkeyWalk::visit,
+    )
+    .await?;
+    Ok((walk.out, walk.next))
+}
+
+/// The client error for a keyspace walk that did not complete.
+pub(crate) fn scan_incomplete_reply(e: &ScanIncomplete) -> Reply {
+    Reply::err(format!(
+        "MISCONF a storage scan did not complete ({e}), so this reply would be based on a \
+         partial view of the data; retry (see marekvs_scan_errors_total)"
+    ))
 }
 
 /// First internal key strictly after `cursor` (the empty cursor is the start).
@@ -492,14 +531,10 @@ pub async fn keys(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if args.len() != 2 {
         return Reply::wrong_args("keys");
     }
-    let pattern = args[1].clone();
-    engine
-        .store
-        .run(0, move |ctx| {
-            let (keys, _) = scan_userkeys(ctx, &[], usize::MAX / 128, Some(&pattern));
-            Reply::Array(keys.into_iter().map(Reply::Bulk).collect())
-        })
-        .await
+    match scan_userkeys(engine, &[], usize::MAX / 128, Some(args[1].clone())).await {
+        Ok((keys, _)) => Reply::Array(keys.into_iter().map(Reply::Bulk).collect()),
+        Err(e) => scan_incomplete_reply(&e),
+    }
 }
 
 pub async fn scan(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
@@ -532,31 +567,29 @@ pub async fn scan(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             None => return Reply::err("ERR invalid cursor"),
         }
     };
-    engine
-        .store
-        .run(0, move |ctx| {
-            let (keys, next) = scan_userkeys(ctx, &start_after, count.max(1), pattern.as_deref());
-            let cursor = if next.is_empty() {
-                "0".to_string()
-            } else {
-                hex_encode(&next)
-            };
-            Reply::Array(vec![
-                Reply::Bulk(cursor.into_bytes()),
-                Reply::Array(keys.into_iter().map(Reply::Bulk).collect()),
-            ])
-        })
-        .await
+    // One view per call, dropped before the reply: no snapshot is held
+    // between SCAN calls, so the guarantee stays Redis's (a key present for
+    // the whole iteration is returned at least once).
+    let (keys, next) = match scan_userkeys(engine, &start_after, count.max(1), pattern).await {
+        Ok(r) => r,
+        Err(e) => return scan_incomplete_reply(&e),
+    };
+    let cursor = if next.is_empty() {
+        "0".to_string()
+    } else {
+        hex_encode(&next)
+    };
+    Reply::Array(vec![
+        Reply::Bulk(cursor.into_bytes()),
+        Reply::Array(keys.into_iter().map(Reply::Bulk).collect()),
+    ])
 }
 
 pub async fn randomkey(engine: &Arc<Engine>) -> Reply {
-    engine
-        .store
-        .run(0, move |ctx| {
-            let (keys, _) = scan_userkeys(ctx, &[], 1, None);
-            keys.into_iter().next().map_or(Reply::Null, Reply::Bulk)
-        })
-        .await
+    match scan_userkeys(engine, &[], 1, None).await {
+        Ok((keys, _)) => keys.into_iter().next().map_or(Reply::Null, Reply::Bulk),
+        Err(e) => scan_incomplete_reply(&e),
+    }
 }
 
 /// Budget keys cannot be moved or cloned: escrow slots and token ids embed

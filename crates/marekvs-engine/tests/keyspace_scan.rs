@@ -116,3 +116,103 @@ async fn keys_dbsize_and_flushall_cover_every_shard() {
     server::flushall(&e).await;
     assert!(matches!(server::dbsize(&e).await, Reply::Int(0)));
 }
+
+fn keyspace_metric(
+    e: &Engine,
+    f: impl Fn(&marekvs_engine::store::read_view::ViewMetrics) -> u64,
+) -> u64 {
+    f(&e.store.views.metrics)
+}
+
+async fn keys_set(e: &Arc<Engine>) -> HashSet<Vec<u8>> {
+    let Reply::Array(keys) = generic::keys(e, &a(&[b"KEYS", b"*"])).await else {
+        panic!()
+    };
+    keys.into_iter()
+        .map(|k| match k {
+            Reply::Bulk(b) => b,
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+/// Plan 05 step 4: KEYS, SCAN and DBSIZE enumerate under read views on the
+/// blocking pool, so they complete while shard 0 is busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyspace_walks_do_not_need_shard_zero() {
+    let (_d, e) = engine();
+    let want = populate(&e, 300).await;
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    e.store.spawn_on(0, move |_ctx| {
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(60));
+    });
+    let holds = || {
+        keyspace_metric(&e, |m| {
+            m.hold_seconds
+                .with_label_values(&["keyspace"])
+                .get_sample_count()
+        })
+    };
+    let before = holds();
+    let timeout = std::time::Duration::from_secs(20);
+    let got = tokio::time::timeout(timeout, keys_set(&e))
+        .await
+        .expect("KEYS waited for shard 0");
+    assert_eq!(got, want);
+    let (got, _) = tokio::time::timeout(timeout, scan_all(&e, 50))
+        .await
+        .expect("SCAN waited for shard 0");
+    assert_eq!(got, want);
+    assert!(holds() > before + 1);
+    // No view outlives a call.
+    assert_eq!(
+        e.store.views.stats(std::time::Instant::now()).live,
+        [0, 0, 0]
+    );
+    release.send(()).unwrap();
+    assert!(matches!(server::dbsize(&e).await, Reply::Int(300)));
+}
+
+/// A walk longer than half the keyspace deadline re-pins and continues from
+/// the same key rather than being revoked; with views off it runs on shard 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_walks_repin_and_disabled_views_fall_back() {
+    use marekvs_engine::store::read_view::ViewConfig;
+    let (_d, e) = engine();
+    let want = populate(&e, 5000).await;
+    e.store.views.set_config(ViewConfig {
+        keyspace_hold: std::time::Duration::from_millis(1),
+        ..ViewConfig::default()
+    });
+    assert_eq!(keys_set(&e).await, want);
+    let repins = keyspace_metric(&e, |m| {
+        m.repins_total.with_label_values(&["keyspace"]).get()
+    });
+    assert!(
+        repins > 0,
+        "a 5000-record walk at a 1 ms deadline never re-pinned"
+    );
+    assert!(matches!(server::dbsize(&e).await, Reply::Int(5000)));
+
+    e.store.views.set_config(ViewConfig {
+        enabled: false,
+        ..ViewConfig::default()
+    });
+    let holds = keyspace_metric(&e, |m| {
+        m.hold_seconds
+            .with_label_values(&["keyspace"])
+            .get_sample_count()
+    });
+    assert_eq!(keys_set(&e).await, want);
+    let (got, _) = scan_all(&e, 100).await;
+    assert_eq!(got, want);
+    server::flushall(&e).await;
+    assert!(matches!(server::dbsize(&e).await, Reply::Int(0)));
+    assert_eq!(
+        keyspace_metric(&e, |m| m
+            .hold_seconds
+            .with_label_values(&["keyspace"])
+            .get_sample_count()),
+        holds
+    );
+}

@@ -584,6 +584,112 @@ impl ReadView {
     }
 }
 
+/// How often a keyspace walk checks its chunk clock (records).
+const WALK_CLOCK_EVERY: usize = 1024;
+
+/// One chunk of [`walk_keyspace`]: visit from `start` until `visit` says
+/// stop (`Ok(None)`) or the chunk has run `limit` (`Ok(Some(resume))`, where
+/// `resume` is the first key not yet visited).
+fn walk_chunk<S>(
+    scan: impl FnOnce(&[u8], &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Result<(), ScanIncomplete>,
+    start: &[u8],
+    state: &mut S,
+    visit: &impl Fn(&mut S, &[u8], &[u8]) -> bool,
+    began: Instant,
+    limit: Duration,
+) -> Result<Option<Vec<u8>>, ScanIncomplete> {
+    let mut resume = None;
+    let mut n = 0usize;
+    scan(start, &mut |k, v| {
+        n += 1;
+        if n.is_multiple_of(WALK_CLOCK_EVERY) && began.elapsed() >= limit {
+            resume = Some(k.to_vec());
+            return false;
+        }
+        visit(state, k, v)
+    })?;
+    Ok(resume)
+}
+
+/// Walk the data family from `start` (inclusive) until `visit` returns
+/// false, for `KEYS`, `SCAN`, `DBSIZE` and `FLUSHALL` enumeration.
+///
+/// Each chunk reads under a [`ViewPurpose::Keyspace`] view pinned with
+/// [`ReadView::pin_unaligned`] on the blocking pool, so shard 0 is no longer
+/// blocked for a whole-store scan. A chunk that runs for half the keyspace
+/// deadline drops its view and the walk continues from the same key under a
+/// fresh one (`marekvs_read_view_repins_total`): the walk always completes
+/// and is never revoked, and is point-in-time per chunk, which is as much as
+/// these commands ever promised. When no view can be pinned, the chunk runs
+/// on shard 0 as before. No view outlives the call.
+pub async fn walk_keyspace<S, V>(
+    store: &Arc<Store>,
+    mut start: Vec<u8>,
+    mut state: S,
+    visit: V,
+) -> Result<S, ScanIncomplete>
+where
+    S: Send + 'static,
+    V: Fn(&mut S, &[u8], &[u8]) -> bool + Send + Sync + Copy + 'static,
+{
+    let limit = store.views.config().deadline(ViewPurpose::Keyspace) / 2;
+    let mut chunks = 0u64;
+    loop {
+        let resume;
+        match ReadView::pin_unaligned(store, ViewPurpose::Keyspace) {
+            Ok(view) => {
+                if chunks > 0 {
+                    store
+                        .views
+                        .metrics
+                        .repins_total
+                        .with_label_values(&[ViewPurpose::Keyspace.label()])
+                        .inc();
+                }
+                let (back, result) = tokio::task::spawn_blocking(move || {
+                    let began = view.slot.pinned_at;
+                    let r = walk_chunk(
+                        |from, f| view.scan_from(from, &[], f),
+                        &start,
+                        &mut state,
+                        &visit,
+                        began,
+                        limit,
+                    );
+                    drop(view);
+                    (state, r)
+                })
+                .await
+                .map_err(|e| ScanIncomplete(format!("keyspace walk: {e}")))?;
+                state = back;
+                resume = result?;
+            }
+            Err(_) => {
+                let (back, result) = store
+                    .run(0, move |ctx| {
+                        let r = walk_chunk(
+                            |from, f| super::scan_from(ctx, from, &[], f),
+                            &start,
+                            &mut state,
+                            &visit,
+                            Instant::now(),
+                            limit,
+                        );
+                        (state, r)
+                    })
+                    .await;
+                state = back;
+                resume = result?;
+            }
+        }
+        chunks += 1;
+        match resume {
+            None => return Ok(state),
+            Some(k) => start = k,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
