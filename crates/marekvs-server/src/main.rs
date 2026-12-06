@@ -77,8 +77,25 @@ async fn resolve(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
     anyhow::bail!("cannot resolve advertise host {host}: {last_err:?}")
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Backup staging: TMPDIR is set here, before the runtime's worker threads
+    // exist, because `set_var` is only sound while no other thread can read
+    // the environment.
+    let scratch = if std::env::var_os("MAREKVS_BACKUP_URL").is_some() {
+        prepare_scratch_dir(std::path::Path::new(&env_or(
+            "MAREKVS_DATA_DIR",
+            ".data/n0",
+        )))?
+    } else {
+        None
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(scratch))
+}
+
+async fn run(scratch: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     // Reloadable log filter: seeded from RUST_LOG, live-adjustable via
     // CONFIG SET loglevel (the hook is installed on the engine below).
     let log_spec = std::env::var("RUST_LOG").unwrap_or_else(|_| "info,chitchat=warn".into());
@@ -128,8 +145,8 @@ async fn main() -> anyhow::Result<()> {
     // Backups (plan 01): parsed before anything touches the data directory, so
     // a bad MAREKVS_BACKUP_URL fails the start instead of the first backup.
     let backup_cfg = BackupConfig::from_env(node_id)?;
-    if backup_cfg.is_some() {
-        prepare_scratch_dir(std::path::Path::new(&data_dir))?;
+    if let Some(dir) = &scratch {
+        tracing::info!(tmpdir = %dir.display(), "TMPDIR set for backup staging");
     }
     // Restore start-up mode: download a backup into an empty data directory
     // before the store opens it. Blocking (the S3 client owns its own runtime).
@@ -511,9 +528,9 @@ async fn main() -> anyhow::Result<()> {
 /// directory, and the production image has no `/tmp` and a root filesystem the
 /// server's uid cannot write, so without this every backup fails before its
 /// first upload.
-fn prepare_scratch_dir(data_dir: &std::path::Path) -> anyhow::Result<()> {
+fn prepare_scratch_dir(data_dir: &std::path::Path) -> anyhow::Result<Option<std::path::PathBuf>> {
     if std::env::var_os("TMPDIR").is_some() {
-        return Ok(());
+        return Ok(None);
     }
     let dir = marekvs_engine::backup::target::scratch_dir(data_dir);
     std::fs::create_dir_all(&dir)?;
@@ -524,11 +541,11 @@ fn prepare_scratch_dir(data_dir: &std::path::Path) -> anyhow::Result<()> {
             }
         }
     }
-    // Single-threaded so far as the environment is concerned: nothing has
-    // read TMPDIR yet, and no other thread writes the environment.
+    // SAFETY (soundness of set_var): called from `main` before the tokio
+    // runtime or any other thread exists, so nothing reads the environment
+    // concurrently.
     std::env::set_var("TMPDIR", &dir);
-    tracing::info!(tmpdir = %dir.display(), "TMPDIR set for backup staging");
-    Ok(())
+    Ok(Some(dir))
 }
 
 /// Batchable = parallel-safe data command (see `Engine::parallel_safe`).
