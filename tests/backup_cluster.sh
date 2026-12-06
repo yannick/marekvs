@@ -2,7 +2,7 @@
 # Whole-cluster backup/restore against a local 3-node cluster (plan 01).
 #
 # Usage: tests/backup_cluster.sh <marekvs-server binary> [scenario...]
-# Scenarios (default: all): ring, cluster, nodemode
+# Scenarios (default: all): ring, cluster, replace, stale, nodemode
 #
 #   ring      node 0 is backed up, then restarts twice (each restart moves its
 #             ring sequence 1M up, and the peers' cursors for it follow), then
@@ -15,6 +15,16 @@
 #             then nodes 1 and 2), wipe every volume, restore all: every key
 #             any backup holds is present on every node, and no node takes
 #             the gc_grace pull-only rejoin.
+#   replace   after a cluster restore, a node whose volume is lost again
+#             while the restore configuration is still set starts empty and
+#             bootstraps from its peers (one restore per node per
+#             MAREKVS_RESTORE_ID) instead of restoring as an authority.
+#   stale     with gc_grace 8 s: a key deleted between node 0's cut and the
+#             others' cuts, restored more than gc_grace/2 later. Without the
+#             override every node refuses; with
+#             MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES the deleted key comes
+#             back (the restored tombstones have expired), which is exactly
+#             the failure the refusal prevents.
 #   nodemode  MAREKVS_RESTORE_MODE=node is refused at start (not yet
 #             supported; planned as bootstrap-from-checkpoint).
 #
@@ -23,7 +33,7 @@ set -euo pipefail
 
 BIN=${1:?usage: backup_cluster.sh <binary> [scenario...]}
 shift
-SCENARIOS=${*:-ring cluster nodemode}
+SCENARIOS=${*:-ring cluster replace stale nodemode}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/mkv-backup-cluster.XXXXXX")
 DEST="$WORK/backups"
 LOGS="$WORK/logs"
@@ -125,10 +135,12 @@ up_all() {
   settled
 }
 
-restore_all() {
+RESTORE_ENV=(MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=cluster MAREKVS_RESTORE_ID=dr1)
+
+restore_all() { # [extra env...]
   for i in 0 1 2; do stop "$i"; done
   rm -rf "$WORK"/n0 "$WORK"/n1 "$WORK"/n2
-  for i in 0 1 2; do start "$i" MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=cluster; done
+  for i in 0 1 2; do start "$i" "${RESTORE_ENV[@]}" "$@"; done
   for i in 0 1 2; do ready "$i"; done
   settled
   for i in 0 1 2; do
@@ -183,12 +195,65 @@ scenario_cluster() {
   done
 }
 
+scenario_replace() {
+  echo "=== replace: a volume lost after the recovery is not restored again"
+  wipe_all; up_all
+  for k in $(seq 1 50); do r 0 SET "r:$k" v >/dev/null; done
+  converge "keys on node 2" v 60 r 2 GET r:50
+  for i in 0 1 2; do backup "$i"; done
+  restore_all
+  r 0 SET after:recovery yes >/dev/null
+  converge "post-recovery write on node 1" yes 30 r 1 GET after:recovery
+  stop 1; rm -rf "$WORK/n1"
+  start 1 "${RESTORE_ENV[@]}"; ready 1 300; settled 300
+  grep -q "already ran restore dr1" "$LOGS/$SCEN-n1.log" \
+    && echo "ok: the replaced node did not restore again" \
+    || { echo "FAIL: the replaced node restored again"; fail=1; }
+  converge "replaced node bootstrapped the post-recovery write" yes 60 r 1 GET after:recovery
+  converge "...and the restored keys" v 60 r 1 GET r:1
+}
+
+scenario_stale() {
+  echo "=== stale: a restore past gc_grace/2 is refused; overridden, deletes come back"
+  local GC_GRACE=8
+  wipe_all; up_all
+  r 0 SET doomed v >/dev/null
+  converge "doomed on node 1" v 60 r 1 GET doomed
+  converge "doomed on node 2" v 60 r 2 GET doomed
+  backup 0                       # node 0's cut holds the live key
+  r 1 DEL doomed >/dev/null
+  converge "delete on node 0" "" 60 r 0 GET doomed
+  converge "delete on node 2" "" 60 r 2 GET doomed
+  backup 1; backup 2             # their cuts hold the tombstone
+  sleep 10                       # the tombstones' TTL (gc_grace) passes
+  for i in 0 1 2; do stop "$i"; done
+  rm -rf "$WORK"/n0 "$WORK"/n1 "$WORK"/n2
+  for i in 0 1 2; do start "$i" "${RESTORE_ENV[@]}"; done
+  for i in 0 1 2; do
+    local code=0
+    wait "${PIDS[$i]}" || code=$?
+    PIDS[$i]=""
+    if [ "$code" != 0 ] && grep -q "MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES" "$LOGS/$SCEN-n$i.log"; then
+      echo "ok: node $i refused the stale restore"
+    else
+      echo "FAIL: node $i did not refuse the stale restore (exit $code)"; fail=1
+    fi
+  done
+  rm -rf "$WORK"/n0 "$WORK"/n1 "$WORK"/n2
+  for i in 0 1 2; do start "$i" "${RESTORE_ENV[@]}" MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES=true; done
+  for i in 0 1 2; do ready "$i"; done
+  settled
+  # The documented risk of the override, demonstrated: anti-entropy copies the
+  # live key from node 0 to nodes whose tombstones expired.
+  converge "overridden: the deleted key is back on node 1" v 60 r 1 GET doomed
+}
+
 scenario_nodemode() {
   echo "=== nodemode: restoring one node into a live cluster is refused"
   wipe_all; up_all
   backup 1
   stop 1; rm -rf "$WORK/n1"
-  start 1 MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=node
+  start 1 MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=node MAREKVS_RESTORE_ID=x
   local code=0
   wait "${PIDS[1]}" || code=$?
   PIDS[1]=""

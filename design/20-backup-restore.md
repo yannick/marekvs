@@ -42,6 +42,10 @@ parent came from the same database. Both facts shape the layout:
   MANIFEST first.
 - Generation names strictly increase: a `BACKUP FULL` in the same second, or a
   clock step backwards, takes the successor of the previous name.
+- Before an incremental the runner lists the generation and checks for its
+  MANIFEST and every parent object. The local state cannot see a second writer
+  on the prefix, a lifecycle rule, or a `backup-state.json` rolled back by a
+  volume snapshot; a missing object starts a new full generation.
 
 `marekvs-backup.json` beside each MANIFEST records the cut (wall clock and HLC,
 both read just before the checkpoint call, so lower bounds), the node, cluster,
@@ -89,12 +93,44 @@ the replication layer repairs, before it reads them:
 cohort would cold-start, the first node to go Active would become the sync
 source, and the others would drop whatever it lacks.
 
+## Tombstones expire on the wall clock
+
+Tombstones carry an ondaDB TTL of `gc_grace`, stored as an absolute expiry
+and compared with the wall clock on every read (ondaDB's TTL clock is not
+injectable, and expired entries cannot be read). A restored tombstone
+therefore vanishes `gc_grace` after its delete. In a cluster restore, a key
+deleted between two nodes' cuts is live in the earlier backup and a tombstone
+in the later one; once the tombstone has expired, anti-entropy copies the live
+record back. There is no repair from marekvs: the tombstone is gone before
+the database is opened. The restore instead refuses a cut older than half its
+source `gc_grace` (each node checks its own; the node with the earliest cut
+is the one that matters, and it refuses too), leaving half of `gc_grace` for
+the download and for anti-entropy to carry the tombstones (which get a fresh
+TTL on receipt). `MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES` overrides it. A
+real fix needs ondaDB: a read mode that sees expired entries, or a restore
+option that rebases TTLs.
+
+## One restore per node per id
+
+A restore configuration left in a pod template must not restore again into a
+live cluster: a pod replaced on an empty volume would come back as an
+authority from an old backup. `MAREKVS_RESTORE_ID` names a recovery, and a
+node records `restore-<id>.json` under its prefix once it has restored (or
+found no backup and started empty, which covers nodes added by a scale-up).
+A later start with the same id and an empty volume starts empty and
+bootstraps from its peers. The record is written after the download, so a
+crash before it resumes the same restore.
+
+## Tests
+
 `tests/backup_cluster.sh` (`just backup-cluster-test`) checks these on a local
 3-node cluster: after a cluster restore, writes on a node whose backup is
 older than its peers' (so they hold cursors for it above its restored
 `ring:hw`) replicate through the ring within seconds (fails without the
 `ring:hw` repair); a restore of backups cut at different times converges to
-their union without the pull-only rejoin; and `MAREKVS_RESTORE_MODE=node` is
+their union without the pull-only rejoin; a node replaced after the recovery
+does not restore again; a restore past half of gc_grace is refused, and with
+the override the deleted key comes back; and `MAREKVS_RESTORE_MODE=node` is
 refused.
 
 The marker is removed when the node finishes joining, so a crash during the
@@ -107,5 +143,6 @@ rejoin re-applies the (idempotent) repairs and keeps the budget fence.
 - Whether a restore should mint a new store epoch (design/13) is undecided; the
   epoch is kept and the grant-fence applied.
 - ondaDB requests: per-request deadline, cancellation and progress in the
-  checkpoint, multipart or streaming upload, parallel restore, a configurable
-  staging directory.
+  checkpoint, multipart or streaming upload (every object is one in-memory
+  buffer), parallel restore, a configurable staging directory, and reading
+  expired entries or rebasing TTLs on restore (above).

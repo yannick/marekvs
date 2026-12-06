@@ -76,7 +76,7 @@ The fields, and how the controller reads them:
 | `reclaimPvcs` | `false` | Delete PVCs of scaled-away ordinals once fully replicated again. Default keeps them so a later scale-up resumes from existing data. |
 | `extraEnv` | `{}` | Extra environment for the marekvs container (e.g. `RUST_LOG`). |
 | `backup` | *(unset)* | Online per-node backups ([Backup & restore](../backup/)): `destination` (`s3://...` or `file://...`; the operator appends `/<namespace>/<name>`), `s3.endpoint` / `s3.region` / `s3.pathStyle`, `credentialsSecret` (exposed to the pods via `envFrom`; keys `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`), `intervalSeconds`, `fullIntervalSeconds`, `retainGenerations`. |
-| `restore` | *(unset)* | Whole-cluster recovery: `from` (`latest` or a generation) and `mode` (`cluster`, required; `node` is not supported yet). Pods that start on an empty volume restore from `backup.destination` first. Needs `backup`; remove it once the cluster is healthy. |
+| `restore` | *(unset)* | Whole-cluster recovery: `from` (`latest` or a generation), `mode` (`cluster`, required; `node` is not supported yet), `id` (required, names the recovery) and `allowExpiredTombstones`. Pods that start on an empty volume restore from `backup.destination` first; each node does so once per `id`, so a pod replaced later or a node added by a scale-up starts empty and bootstraps from its peers. Needs `backup`. |
 | `serviceAccountName` | *(unset)* | ServiceAccount for the pods, e.g. one annotated for web-identity object-store credentials. |
 
 The operator only renders `backup` and `restore` into the pod template; the

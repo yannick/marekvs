@@ -66,6 +66,11 @@ The bucket must already exist; marekvs never creates or probes it.
   been unreferenced for `MAREKVS_BACKUP_PRUNE_GRACE_SECS` (default 1 day, and
   never less than one backup interval), so a restore that started from the
   previous MANIFEST can still finish.
+- Before an incremental, the node checks that its generation still holds the
+  MANIFEST and every table of the previous backup. If something else removed
+  one (a second writer on the prefix, a bucket lifecycle rule, a
+  `backup-state.json` brought back by a volume snapshot), it starts a new
+  full generation instead.
 - **Retention** keeps the newest `MAREKVS_BACKUP_RETAIN_GENERATIONS`
   generations (default 2; `0` keeps all) and deletes older ones MANIFEST first,
   so a half-deleted generation is never restorable. The current generation is
@@ -83,12 +88,12 @@ and `ABORT` work while the disk write stop is engaged.
 | `BACKUP FULL` | The same, forcing a new generation. |
 | `BACKUP STATUS` | Map: `configured`, `state` (`idle`, `running`, `failed`), `id`, `kind` (`full`, `incremental`), `started_ms`, `objects_done`, `bytes_done`, `bytes_total` (estimate from the tables live at the start, excluding the memtables the cut flushes), `last_success_ms`, `last_error`, `pending_bytes` (what the next backup would upload), `generation`. |
 | `BACKUP LIST` | One map per generation in the destination: `generation`, `restorable`, `current`, and from its catalog `sequence`, `kind`, `cut_unix_ms`, `completed_unix_ms`, `objects`, `total_bytes`, `marekvs_version`. |
-| `BACKUP ABORT` | Cancels the running backup. It stops once the uploads in flight return; the previous MANIFEST stays restorable. |
+| `BACKUP ABORT` | Cancels the running backup. It takes effect before the next object, retry or throttled wait; an upload already in flight finishes first (see Limits). The previous MANIFEST stays restorable. |
 
 Errors: `ERR backup not configured`, `ERR backup already in progress`,
-`MISCONF ...` when the disk checks below refuse, and an `ERR` naming the table
-when one is larger than `MAREKVS_BACKUP_MAX_OBJECT_BYTES` (objects are
-uploaded with a single PUT; S3 caps those at 5 GiB).
+`ERR the server is shutting down`, `MISCONF ...` when the disk checks below
+refuse, and an `ERR` naming the table when one is larger than
+`MAREKVS_BACKUP_MAX_OBJECT_BYTES` (see Memory below).
 
 `INFO backup` prints the `BACKUP STATUS` fields as `backup_<field>` plus
 `backup_restored_timestamp_seconds`.
@@ -98,8 +103,8 @@ uploaded with a single PUT; S3 caps those at 5 GiB).
 With `MAREKVS_BACKUP_INTERVAL_SECS > 0` each node starts a backup at every
 wall-clock multiple of the interval (`00:00`, `01:00`, ... for hourly). The
 ticks are aligned on purpose: every node cuts within clock skew of the others,
-which keeps a backup round inside one `gc_grace` window. That is what makes a
-whole-cluster restore free of resurrected deletes (see below). A node that is
+which keeps the window between the nodes' cuts, where a whole-cluster restore
+can lose or resurrect writes, as small as possible (see below). A node that is
 not `Active` or is in a gc_grace rejoin skips the tick, and so does a node
 whose previous backup is still running.
 
@@ -116,18 +121,32 @@ write stop:
   `MAREKVS_DISK_MIN_AVAIL_MB` available.
 - A running backup is cancelled when usage reaches
   `MAREKVS_BACKUP_ABORT_DISK_PCT` (default high-water minus 3, so 87%) with
-  less than twice `MAREKVS_DISK_MIN_AVAIL_MB` available. Cancelling releases the
-  pause and the queued deletions run.
+  less than twice `MAREKVS_DISK_MIN_AVAIL_MB` available. The watchdog samples
+  every second; cancelling releases the pause and the queued deletions run,
+  once the uploads in flight return.
 
 ## Restore
 
 Restore recovers the **whole cluster**: every node is restored together, each
 from its own backup. Set `MAREKVS_RESTORE_FROM` to `latest` or a generation
-name and `MAREKVS_RESTORE_MODE=cluster`, and start the node on an **empty**
-data directory. Before the store opens, the node downloads the generation into
-`<data_dir>/db` and writes `<data_dir>/restore.pending`. A node whose data
-directory already holds a database ignores the variables, so only pods with an
-empty volume restore.
+name, `MAREKVS_RESTORE_MODE=cluster` and `MAREKVS_RESTORE_ID` (any name for
+this recovery, e.g. the date), and start the node on an **empty** data
+directory. Before the store opens, the node downloads the generation into
+`<data_dir>/db` and writes `<data_dir>/restore.pending`.
+
+The configuration is safe to leave in place while the cluster recovers:
+
+- A node whose data directory already holds a database ignores it.
+- Each node restores **at most once per restore id**: it records the restore
+  as `restore-<id>.json` under its prefix in the destination. A pod replaced
+  on an empty volume later, with the same configuration, logs that it already
+  ran the restore, starts empty and bootstraps from its peers instead of
+  restoring an old backup as an authority into the live cluster.
+- A node with no restorable backup at all (one added by a scale-up after the
+  backups were taken) starts empty, with a warning, and bootstraps from its
+  peers.
+
+Use a new id for a new recovery.
 
 `MAREKVS_RESTORE_MODE` has no default. `node` (one node into a live cluster) is
 refused at start with "not yet supported": it is planned as
@@ -136,11 +155,43 @@ partitions the node no longer owns and syncs against the peers in one pass.
 
 The restore refuses a generation taken by another node id or another cluster
 (from its catalog), one written with ondaDB format features this binary cannot
-read, a generation with no MANIFEST, and a `db/` directory that holds files but
-no database. An interrupted download leaves the marker and no MANIFEST; the
-next start with the variable set wipes the partial download and starts over,
-and a start without it refuses to open rather than create an empty database
-over the partial one.
+read, one whose cut is too old (next section), a generation with no MANIFEST
+or no catalog, a `db/` directory that holds files but no database, and an
+interrupted layout migration (`db.migrating/`).
+
+Every read retries with exponential backoff on 5xx, 408, 429 and transport
+errors (8 attempts over about two minutes). An interrupted download leaves the
+marker and no MANIFEST; the next start with the variables set **resumes** a
+download of the same generation, fetching only the table files not yet in
+place, and wipes it when the generation changed. A start without the
+variables refuses to open rather than create an empty database over the
+partial download. A crash after the download finished but before the marker
+was marked complete is finished on the next start, with or without the
+variables.
+
+### Restore age and deletes
+
+A tombstone is stored with an ondaDB TTL of `gc_grace`, an **absolute**
+expiry checked against the wall clock when it is read. A restored tombstone
+keeps the expiry it was written with, so it disappears `gc_grace` after the
+delete, however recently the backup was taken. Once it has, nothing stops
+anti-entropy from copying the deleted record back from a node whose backup was
+cut before the delete.
+
+So a key deleted between the earliest and the latest cut of the restored
+backups stays deleted only if the tombstone reaches every node (where it gets
+a fresh TTL) before it expires. Each node therefore **refuses a backup cut more
+than half its `gc_grace` ago** (`gc_grace_secs` in the catalog), leaving the
+other half for the restore and for anti-entropy to converge. With the default
+`gc_grace` of one hour, that means a backup no more than 30 minutes old.
+
+`MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES=true` restores an older backup
+anyway. Then keys deleted between the earliest and the latest cut of the
+restored backups can come back; deletes before the earliest cut, and writes,
+are unaffected. If you depend on restoring older backups without that risk,
+raise `MAREKVS_GC_GRACE_SECS` so that half of it covers your backup interval
+plus the time a recovery takes (it also bounds how long a node may be down
+before it must rejoin pull-only; see design/05).
 
 On the first boot after a restore the node repairs the replication state the
 rollback would otherwise break:
@@ -166,21 +217,18 @@ release.
 ### Runbook: recover the whole cluster
 
 1. Stop every node and give every one an empty volume.
-2. Set `MAREKVS_RESTORE_FROM=latest` and `MAREKVS_RESTORE_MODE=cluster` on
-   **every** node, and start them together.
+2. Set `MAREKVS_RESTORE_FROM=latest`, `MAREKVS_RESTORE_MODE=cluster` and a new
+   `MAREKVS_RESTORE_ID` on **every** node, and start them together.
 3. Each node comes back at its own cut; replication and anti-entropy merge the
    copies. Expect under-replication metrics until anti-entropy converges.
-4. Remove the restore configuration once the cluster is healthy. Left in
-   place, a pod later replaced on an empty volume would restore as an
-   authority into the live cluster.
+4. Remove the restore configuration once the cluster has recovered (it is
+   harmless until then: see above).
 
 What you get is the merge of the per-node backups. Writes after the oldest
 participating cut may or may not survive (they do if another node's later cut
-holds them), so the restore point is a window, not an instant. A key deleted
-between two nodes' cuts can come back if one backup predates the delete and the
-other was taken after the tombstone was purged (`gc_grace` later); aligned
-scheduled backups keep a round well inside `gc_grace` so this does not happen.
-Restore every node from the same round when you can.
+holds them), so the restore point is a window, not an instant. Deletes in that
+window survive only within the age limit above. Restore every node from the
+same scheduled round when you can: aligned ticks keep the window small.
 
 ```warning
 Never restore a single node in `cluster` mode into a live cluster. Cluster mode
@@ -201,13 +249,16 @@ restore variables; it bootstraps from its peers.
 | `MAREKVS_BACKUP_INTERVAL_SECS` | `0` (no schedule) | Period of scheduled backups, aligned to wall-clock multiples. |
 | `MAREKVS_BACKUP_FULL_INTERVAL_SECS` | `604800` (7 d) | Age at which a new generation (full backup) starts. |
 | `MAREKVS_BACKUP_RETAIN_GENERATIONS` | `2` | Generations kept per node; `0` keeps all. |
-| `MAREKVS_BACKUP_UPLOAD_CONCURRENCY` | `4` | Parallel uploads. Each holds one whole table file in memory. |
+| `MAREKVS_BACKUP_UPLOAD_CONCURRENCY` | `4` | Parallel uploads, lowered automatically to fit `MAREKVS_BACKUP_MEMORY_BYTES`. |
+| `MAREKVS_BACKUP_MEMORY_BYTES` | `536870912` (512 MiB) | Budget for upload buffers: concurrency × largest table stays within it (concurrency never drops below 1). |
 | `MAREKVS_BACKUP_BPS` | `0` (unlimited) | Upload byte-rate limit. |
 | `MAREKVS_BACKUP_ABORT_DISK_PCT` | high-water − 3 | Disk used-percent at which a running backup is cancelled. |
 | `MAREKVS_BACKUP_PRUNE_GRACE_SECS` | `86400` | How long an object an incremental dropped is kept (at least one interval). Must exceed your longest restore. |
-| `MAREKVS_BACKUP_MAX_OBJECT_BYTES` | `5368709120` (5 GiB) | Refuse to start when a table file is larger. |
+| `MAREKVS_BACKUP_MAX_OBJECT_BYTES` | `1073741824` (1 GiB) | Refuse to start when a table file is larger. S3 accepts up to 5 GiB per PUT. |
 | `MAREKVS_RESTORE_FROM` | unset | `latest` or a generation name. Needs `MAREKVS_BACKUP_URL`. |
 | `MAREKVS_RESTORE_MODE` | unset (required with `MAREKVS_RESTORE_FROM`) | `cluster`. `node` is refused: not yet supported. |
+| `MAREKVS_RESTORE_ID` | unset (required with `MAREKVS_RESTORE_FROM`) | Names the recovery, 1-64 of `[A-Za-z0-9._-]`. Each node restores once per id. |
+| `MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES` | `false` | Restore a backup cut more than half its `gc_grace` ago; deletes between the nodes' cuts may come back. |
 | `MAREKVS_RESTORE_ONLY` | `false` | Exit after restoring, without serving. |
 
 **Credentials.** marekvs has no secret settings of its own. The S3 client uses
@@ -215,7 +266,8 @@ the standard chain: `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
 (/ `AWS_SESSION_TOKEN`), the shared credentials file, web identity
 (`AWS_ROLE_ARN` + `AWS_WEB_IDENTITY_TOKEN_FILE`, for IRSA-style setups), then
 instance metadata. Secrets therefore never appear in `CONFIG GET`, `INFO` or
-marekvs logs. The node needs Put, Get, List and Delete on its prefix, so a
+marekvs logs; an endpoint URL with embedded `user:pass@` is shown (and stored
+in `backup-state.json`) with the credentials replaced by `***`. The node needs Put, Get, List and Delete on its prefix, so a
 compromised node can delete its own backups: use bucket versioning or object
 lock if that matters. There is no client-side encryption; use the store's
 server-side encryption and bucket policy.
@@ -250,11 +302,16 @@ destinations and refuses an `s3://` URL at start-up.
 
 - **Stalled uploads.** The S3 client applies no per-request deadline that we
   could find, so a PUT to a store that stops answering may hold the backup, and
-  with it the deletion pause, until the connection fails. `BACKUP ABORT` and the
-  disk watchdog take effect only when the stuck request returns. Watch
+  with it the deletion pause, until the connection fails. `BACKUP ABORT`,
+  shutdown and the disk watchdog stop the run before its next object, retry or
+  throttled wait, but cannot interrupt a request in flight. Watch
   `marekvs_backup_running` against your interval.
-- **Memory.** Each upload buffers one whole table file:
-  `MAREKVS_BACKUP_UPLOAD_CONCURRENCY` × the largest table.
+- **Memory.** ondaDB uploads and restores every table file from one whole
+  in-memory buffer (there is no streaming upload). A backup holds at most
+  max(`MAREKVS_BACKUP_MEMORY_BYTES`, largest table) of such buffers, the
+  largest table being at most `MAREKVS_BACKUP_MAX_OBJECT_BYTES`; a restore
+  holds one table at a time. Budget for the HTTP client's own copy of the
+  request body on top.
 - **Restore is serial**, one object at a time; expect roughly the database size
   divided by single-stream throughput.
 - **A failed backup re-uploads** what it had already sent the next time.

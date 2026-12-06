@@ -230,13 +230,16 @@ Online per-node backups to S3 or a filesystem path; see
 | `MAREKVS_BACKUP_INTERVAL_SECS` | `0` (no schedule) | scheduled backups, aligned to wall-clock multiples across nodes |
 | `MAREKVS_BACKUP_FULL_INTERVAL_SECS` | `604800` (7 d) | age at which a new generation (full backup) starts |
 | `MAREKVS_BACKUP_RETAIN_GENERATIONS` | `2` | generations kept per node; `0` keeps all |
-| `MAREKVS_BACKUP_UPLOAD_CONCURRENCY` | `4` | parallel uploads, each buffering one table file |
+| `MAREKVS_BACKUP_UPLOAD_CONCURRENCY` | `4` | parallel uploads, each buffering one table file; lowered to fit the memory budget |
+| `MAREKVS_BACKUP_MEMORY_BYTES` | `536870912` | budget for upload buffers (concurrency × largest table) |
 | `MAREKVS_BACKUP_BPS` | `0` (unlimited) | upload byte-rate limit |
 | `MAREKVS_BACKUP_ABORT_DISK_PCT` | high-water − 3 | cancel a running backup at this disk usage (it pauses obsolete-file deletion) |
 | `MAREKVS_BACKUP_PRUNE_GRACE_SECS` | `86400` | keep objects an incremental dropped this long (at least one interval) |
-| `MAREKVS_BACKUP_MAX_OBJECT_BYTES` | `5368709120` | refuse when a table file is larger (single-PUT uploads) |
+| `MAREKVS_BACKUP_MAX_OBJECT_BYTES` | `1073741824` | refuse when a table file is larger (whole-object uploads) |
 | `MAREKVS_RESTORE_FROM` | unset | `latest` or a generation name; restores only into an empty data directory |
 | `MAREKVS_RESTORE_MODE` | unset | `cluster` (every node restored together; required with `MAREKVS_RESTORE_FROM`). `node` is not supported yet |
+| `MAREKVS_RESTORE_ID` | unset | Names the recovery (required with `MAREKVS_RESTORE_FROM`); each node restores once per id, so later pods on empty volumes start empty |
+| `MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES` | `false` | Restore a backup cut more than half its `gc_grace` ago, accepting that deletes between the nodes' cuts may come back |
 | `MAREKVS_RESTORE_ONLY` | `false` | exit after restoring, without serving |
 
 Reader memory is the one to watch: before ondaDB 0.7 it was unbounded and grew
