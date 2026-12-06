@@ -186,14 +186,27 @@ spec:
                 type: object
               restore:
                 description: |-
-                  Restore pods that start on an empty volume from `backup.destination`
-                  (pods whose volume holds a database ignore it). Whole-cluster recovery
-                  only: remove it once the cluster is healthy, or a pod later replaced on
-                  an empty volume would restore as an authority into the live cluster.
+                  Whole-cluster recovery: every pod that starts on an empty volume
+                  restores its own latest backup from `backup.destination` first (pods
+                  whose volume holds a database ignore it). Each node restores at most
+                  once per `restore.id`: a pod replaced later, or a node added by a
+                  scale-up, starts empty and bootstraps from its peers, so leaving the
+                  block in place is safe. Remove it once the cluster has recovered.
                 nullable: true
                 properties:
+                  allowExpiredTombstones:
+                    description: |-
+                      Restore backups cut more than half their gc_grace ago, accepting that
+                      keys deleted between the nodes' cuts may come back (docs/backup.md).
+                    nullable: true
+                    type: boolean
                   from:
                     description: '`latest` or a generation name (`gen-20261206T120000Z`).'
+                    type: string
+                  id:
+                    description: |-
+                      Names this recovery (1-64 of `[A-Za-z0-9._-]`, e.g. the date). Each
+                      node runs a given id once; use a new id for a new recovery.
                     type: string
                   mode:
                     description: |-
@@ -203,6 +216,7 @@ spec:
                     type: string
                 required:
                 - from
+                - id
                 - mode
                 type: object
               serviceAccountName:

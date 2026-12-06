@@ -45,6 +45,12 @@ pub fn statefulset(cr: &MarekvsCluster, replicas: i32, partition: i32) -> Statef
         if let Some(r) = &spec.restore {
             env.push(json!({"name": "MAREKVS_RESTORE_FROM", "value": r.from}));
             env.push(json!({"name": "MAREKVS_RESTORE_MODE", "value": r.mode}));
+            env.push(json!({"name": "MAREKVS_RESTORE_ID", "value": r.id}));
+            if r.allow_expired_tombstones == Some(true) {
+                env.push(
+                    json!({"name": "MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES", "value": "true"}),
+                );
+            }
         }
     }
     for (k, v) in &spec.extra_env {
@@ -341,6 +347,8 @@ mod tests {
         c.spec.restore = Some(crate::types::RestoreSpec {
             from: "latest".into(),
             mode: "cluster".into(),
+            id: "dr-1".into(),
+            allow_expired_tombstones: Some(true),
         });
         c.spec.service_account_name = Some("mkv".into());
         let sts = statefulset(&c, 3, 0);
@@ -355,6 +363,11 @@ mod tests {
         assert_eq!(get("MAREKVS_BACKUP_RETAIN_GENERATIONS"), Some("3"));
         assert_eq!(get("MAREKVS_RESTORE_FROM"), Some("latest"));
         assert_eq!(get("MAREKVS_RESTORE_MODE"), Some("cluster"));
+        assert_eq!(get("MAREKVS_RESTORE_ID"), Some("dr-1"));
+        assert_eq!(
+            get("MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES"),
+            Some("true")
+        );
         let pod = sts.spec.unwrap().template.spec.unwrap();
         assert_eq!(pod.service_account_name.as_deref(), Some("mkv"));
         let from = pod.containers[0].env_from.clone().unwrap();
@@ -365,6 +378,8 @@ mod tests {
         c.spec.restore = Some(crate::types::RestoreSpec {
             from: "latest".into(),
             mode: "cluster".into(),
+            id: "dr-1".into(),
+            allow_expired_tombstones: None,
         });
         assert!(!env_of(&statefulset(&c, 3, 0)).contains_key("MAREKVS_RESTORE_FROM"));
     }

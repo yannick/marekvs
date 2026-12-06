@@ -85,10 +85,12 @@ pub struct MarekvsClusterSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupSpec>,
 
-    /// Restore pods that start on an empty volume from `backup.destination`
-    /// (pods whose volume holds a database ignore it). Whole-cluster recovery
-    /// only: remove it once the cluster is healthy, or a pod later replaced on
-    /// an empty volume would restore as an authority into the live cluster.
+    /// Whole-cluster recovery: every pod that starts on an empty volume
+    /// restores its own latest backup from `backup.destination` first (pods
+    /// whose volume holds a database ignore it). Each node restores at most
+    /// once per `restore.id`: a pod replaced later, or a node added by a
+    /// scale-up, starts empty and bootstraps from its peers, so leaving the
+    /// block in place is safe. Remove it once the cluster has recovered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<RestoreSpec>,
 
@@ -145,6 +147,13 @@ pub struct RestoreSpec {
     /// live cluster (`node`) is not supported yet and is refused by the
     /// nodes; a replaced node bootstraps from its peers instead.
     pub mode: String,
+    /// Names this recovery (1-64 of `[A-Za-z0-9._-]`, e.g. the date). Each
+    /// node runs a given id once; use a new id for a new recovery.
+    pub id: String,
+    /// Restore backups cut more than half their gc_grace ago, accepting that
+    /// keys deleted between the nodes' cuts may come back (docs/backup.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_expired_tombstones: Option<bool>,
 }
 
 /// core/v1 Toleration, restated locally: the CRD schema needs JsonSchema,

@@ -54,10 +54,12 @@ spec:
     fullIntervalSeconds: 604800
     retainGenerations: 2
   # Whole-cluster recovery (docs/backup.md): with every volume empty, each
-  # pod restores its own latest backup before starting. Remove the block once
-  # the cluster is healthy. Restoring a single node is not supported yet; a
-  # replaced node bootstraps from its peers.
+  # pod restores its own latest backup before starting. Each node restores
+  # once per id; pods replaced later start empty and bootstrap from their
+  # peers. Remove the block once the cluster has recovered. Restoring a single
+  # node into a live cluster is not supported yet.
   # restore:
   #   from: latest
   #   mode: cluster
+  #   id: dr-2026-12-06
   # serviceAccountName: marekvs
