@@ -26,6 +26,7 @@
 
 pub mod catalog;
 pub mod restore;
+pub mod seed_source;
 pub mod sink;
 pub mod target;
 
@@ -121,6 +122,42 @@ pub fn effective_concurrency(configured: usize, budget: u64, largest: u64) -> us
     (configured as u64).min(fit).max(1) as usize
 }
 
+/// Seed-mode options (plan 02). `MAREKVS_RESTORE_MODE=node` is seed mode
+/// restricted to this node's own backups.
+fn seed_options(
+    env: &dyn Env,
+    raw_mode: &str,
+    from: &RestoreFrom,
+) -> anyhow::Result<seed_source::SeedOptions> {
+    use seed_source::SeedSource;
+    let configured = SeedSource::parse(&env.var("MAREKVS_SEED_SOURCE").unwrap_or_default())?;
+    let source = if raw_mode.trim().eq_ignore_ascii_case("node") {
+        anyhow::ensure!(
+            matches!(configured, SeedSource::Auto | SeedSource::SelfNode),
+            "MAREKVS_RESTORE_MODE=node restores this node's own backup; it cannot be combined \
+             with MAREKVS_SEED_SOURCE={configured:?} (use MAREKVS_RESTORE_MODE=seed)"
+        );
+        SeedSource::SelfNode
+    } else {
+        configured
+    };
+    anyhow::ensure!(
+        !(matches!(from, RestoreFrom::Generation(_)) && source == SeedSource::Auto),
+        "MAREKVS_RESTORE_FROM names a generation, which belongs to one node: set \
+         MAREKVS_SEED_SOURCE to `self` or a node id, or use MAREKVS_RESTORE_FROM=latest"
+    );
+    let min_coverage_pct: u8 = parse_num(env, "MAREKVS_SEED_MIN_COVERAGE_PCT", 50u8)?;
+    anyhow::ensure!(
+        min_coverage_pct <= 100,
+        "MAREKVS_SEED_MIN_COVERAGE_PCT must be 0..=100 (got {min_coverage_pct})"
+    );
+    Ok(seed_source::SeedOptions {
+        source,
+        max_age: Duration::from_secs(parse_num(env, "MAREKVS_SEED_MAX_AGE_SECS", 86_400u64)?),
+        min_coverage_pct,
+    })
+}
+
 impl BackupConfig {
     /// Read the configuration from the process environment. `Ok(None)` when
     /// `MAREKVS_BACKUP_URL` is unset (the feature is off).
@@ -164,28 +201,42 @@ impl BackupConfig {
             parse_num(env, "MAREKVS_BACKUP_UPLOAD_CONCURRENCY", 4usize)?;
         let restore = match restore_from {
             None => None,
-            Some(from) => Some(RestoreRequest {
-                from: RestoreFrom::parse(&from)?,
-                mode: RestoreMode::parse(&env.var("MAREKVS_RESTORE_MODE").unwrap_or_default())?,
-                id: {
-                    let id = env.var("MAREKVS_RESTORE_ID").unwrap_or_default();
-                    let id = id.trim();
-                    anyhow::ensure!(
-                        !id.is_empty(),
-                        "MAREKVS_RESTORE_FROM is set but MAREKVS_RESTORE_ID is not: name this \
-                         recovery (e.g. the date). Each node restores at most once per id, so a \
-                         pod replaced later with the same configuration starts empty instead of \
-                         restoring into the live cluster"
-                    );
-                    restore::check_restore_id(id)?;
-                    id.to_string()
-                },
-                allow_expired_tombstones: parse_bool(
-                    env,
-                    "MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES",
-                )?,
-                only: parse_bool(env, "MAREKVS_RESTORE_ONLY")?,
-            }),
+            Some(from) => {
+                let raw_mode = env.var("MAREKVS_RESTORE_MODE").unwrap_or_default();
+                let mode = RestoreMode::parse(&raw_mode)?;
+                let from = RestoreFrom::parse(&from)?;
+                let id = env.var("MAREKVS_RESTORE_ID").unwrap_or_default();
+                let id = id.trim().to_string();
+                let seed = match mode {
+                    RestoreMode::Cluster => {
+                        anyhow::ensure!(
+                            !id.is_empty(),
+                            "MAREKVS_RESTORE_FROM is set but MAREKVS_RESTORE_ID is not: name this \
+                             recovery (e.g. the date). Each node restores at most once per id, so a \
+                             pod replaced later with the same configuration starts empty instead of \
+                             restoring into the live cluster"
+                        );
+                        restore::check_restore_id(&id)?;
+                        None
+                    }
+                    RestoreMode::Seed => Some(seed_options(env, &raw_mode, &from)?),
+                };
+                Some(RestoreRequest {
+                    from,
+                    mode,
+                    id: if mode == RestoreMode::Cluster {
+                        id
+                    } else {
+                        String::new()
+                    },
+                    seed,
+                    allow_expired_tombstones: parse_bool(
+                        env,
+                        "MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES",
+                    )?,
+                    only: parse_bool(env, "MAREKVS_RESTORE_ONLY")?,
+                })
+            }
         };
         Ok(Some(BackupConfig {
             target,

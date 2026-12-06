@@ -412,9 +412,15 @@ pub async fn info(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         // slave_read_only is always 0.
         let up = engine.replicaof_info();
         let role = if up.active { "slave" } else { "master" };
+        let extra = engine
+            .replication_info
+            .read()
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or_default();
         out.push_str(&format!(
-            "# Replication\r\nrole:{}\r\n{}connected_slaves:0\r\n\r\n",
-            role, up.lines,
+            "# Replication\r\nrole:{}\r\n{}connected_slaves:0\r\n{}\r\n",
+            role, up.lines, extra,
         ));
     }
     if want("cluster") {

@@ -164,6 +164,21 @@ pub struct Metrics {
     pub bootstraps_completed_total: IntCounter,
     pub join_gate_timeouts_total: IntCounter,
 
+    // --- seed mode (plan 02; joiner unless noted) ---
+    pub seed_active: IntGauge,
+    pub seed_checkpoint_age_seconds: IntGauge,
+    pub seed_restored_bytes: IntGauge,
+    pub seed_pending_pids: IntGauge,
+    pub seed_sync_ranges_total: IntCounterVec, // {result}
+    pub seed_sync_pulled_records_total: IntCounter,
+    pub seed_sync_pulled_bytes_total: IntCounter,
+    pub seed_shed_records_total: IntCounter,
+    pub seed_demoted_pids_total: IntCounterVec, // {reason}
+    pub seed_purged_unowned_pids_total: IntCounter,
+    /// Donor side.
+    pub seed_sync_scanned_bytes_total: IntCounter,
+    pub seed_restore_failures_total: IntCounter,
+
     // --- cluster (repl stats task) ---
     pub cluster_members: IntGauge,
     pub cluster_underreplicated_partitions: IntGauge,
@@ -522,6 +537,80 @@ impl Metrics {
                 registry,
                 "marekvs_join_gate_timeouts_total",
                 "Times the join gate was overridden by MAREKVS_JOIN_TIMEOUT_SECS"
+            ),
+            seed_active: gauge!(
+                registry,
+                "marekvs_seed_active",
+                "1 while seed mode holds the join gate (verifying a checkpoint)"
+            ),
+            seed_checkpoint_age_seconds: gauge!(
+                registry,
+                "marekvs_seed_checkpoint_age_seconds",
+                "Age of the seed checkpoint's cut when it was opened (0 = none or unknown)"
+            ),
+            seed_restored_bytes: gauge!(
+                registry,
+                "marekvs_seed_restored_bytes",
+                "Bytes of the seed checkpoint downloaded or adopted"
+            ),
+            seed_pending_pids: gauge!(
+                registry,
+                "marekvs_seed_pending_pids",
+                "Partitions awaiting seed sync (also in marekvs_join_gate_pending_pids)"
+            ),
+            seed_sync_ranges_total: {
+                let v = IntCounterVec::new(
+                    Opts::new(
+                        "marekvs_seed_sync_ranges_total",
+                        "Seed sync ranges compared, by result (match, mismatch)",
+                    ),
+                    &["result"],
+                )
+                .unwrap();
+                registry.register(Box::new(v.clone())).unwrap();
+                v
+            },
+            seed_sync_pulled_records_total: counter!(
+                registry,
+                "marekvs_seed_sync_pulled_records_total",
+                "Records received for mismatched seed ranges"
+            ),
+            seed_sync_pulled_bytes_total: counter!(
+                registry,
+                "marekvs_seed_sync_pulled_bytes_total",
+                "Payload bytes received for mismatched seed ranges"
+            ),
+            seed_shed_records_total: counter!(
+                registry,
+                "marekvs_seed_shed_records_total",
+                "Checkpoint records dropped because the co-owner does not hold them"
+            ),
+            seed_demoted_pids_total: {
+                let v = IntCounterVec::new(
+                    Opts::new(
+                        "marekvs_seed_demoted_pids_total",
+                        "Seed partitions dropped and streamed instead, by reason",
+                    ),
+                    &["reason"],
+                )
+                .unwrap();
+                registry.register(Box::new(v.clone())).unwrap();
+                v
+            },
+            seed_purged_unowned_pids_total: counter!(
+                registry,
+                "marekvs_seed_purged_unowned_pids_total",
+                "Checkpoint partitions this node will not own, range-deleted when seed mode ended"
+            ),
+            seed_sync_scanned_bytes_total: counter!(
+                registry,
+                "marekvs_seed_sync_scanned_bytes_total",
+                "Donor: bytes read to serve seed sync (digests and ranges)"
+            ),
+            seed_restore_failures_total: counter!(
+                registry,
+                "marekvs_seed_restore_failures_total",
+                "Seed download attempts that failed (each retried, then the node starts empty)"
             ),
             cluster_members: gauge!(
                 registry,

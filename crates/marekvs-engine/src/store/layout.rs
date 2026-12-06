@@ -34,6 +34,7 @@ const NOT_DB: &[&str] = &[
     "backup-state.tmp",
     "restore.pending",
     "restore.tmp",
+    "seed.adopt",
     "tmp",
 ];
 /// Present in every ondaDB database directory, so it identifies a flat layout.
