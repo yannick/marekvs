@@ -940,6 +940,7 @@ impl Store {
             meta.clone(),
             std::path::PathBuf::from(&cfg.data_dir),
             reclaim_cfg,
+            views.clone(),
         )?;
 
         Ok(Arc::new(Store {

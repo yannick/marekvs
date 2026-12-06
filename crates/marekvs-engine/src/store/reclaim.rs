@@ -746,7 +746,15 @@ struct Shared {
     partitions_with_data: AtomicU64,
     /// Disk-pressure trigger state: `(above, last request)`.
     pressure: Mutex<(bool, Option<Instant>)>,
+    /// Read views: excise skips every table a live pin older than the range
+    /// delete can still see, so it first lets such views drop.
+    views: Arc<super::read_view::ViewRegistry>,
 }
+
+/// Longest an excise waits for older read views to drop. Views are
+/// milliseconds to seconds long; past this the excise runs anyway and the
+/// tables it could not take wait for the next cycle.
+const EXCISE_VIEW_WAIT: Duration = Duration::from_secs(5);
 
 /// Resets `in_call` even when the engine call panics, so a shutdown never
 /// waits on a call that is no longer running.
@@ -820,6 +828,17 @@ impl Shared {
     /// Step 2 / 6: unlink wholly covered tables by catalog edit.
     fn excise(&self, report: &mut CycleReport) -> bool {
         self.set_state(State::Excising);
+        // A view pinned before now may predate a range delete this excise is
+        // meant to apply, and ondaDB excises nothing a live pin can see.
+        // Views pinned from here on are newer than every purge so far.
+        if !self
+            .views
+            .wait_pinned_before(Instant::now(), EXCISE_VIEW_WAIT, || {
+                self.stop.load(Ordering::SeqCst)
+            })
+        {
+            tracing::info!("excise: an older read view is still alive; excising what it allows");
+        }
         match self.call(|| self.db.excise_covered(&self.data)) {
             None => false,
             Some(Ok(n)) => {
@@ -1139,6 +1158,7 @@ impl Reclaimer {
         meta: Arc<ColumnFamily>,
         data_dir: PathBuf,
         cfg: ReclaimConfig,
+        views: Arc<super::read_view::ViewRegistry>,
     ) -> anyhow::Result<Reclaimer> {
         tracing::info!(
             mode = cfg.mode.as_str(),
@@ -1165,6 +1185,7 @@ impl Reclaimer {
             detail: Mutex::new(Detail::default()),
             partitions_with_data: AtomicU64::new(PARTITIONS as u64),
             pressure: Mutex::new((false, None)),
+            views,
         });
         let worker = shared.clone();
         let handle = std::thread::Builder::new()

@@ -395,6 +395,28 @@ impl ViewRegistry {
         stats
     }
 
+    /// Wait until no live view was pinned before `t`, for at most `timeout`
+    /// or until `abort` says so. Returns whether none is left. The reclaim
+    /// worker calls this before an excise: ondaDB excises no table a live pin
+    /// older than the covering range delete can still see.
+    pub fn wait_pinned_before(
+        &self,
+        t: Instant,
+        timeout: Duration,
+        abort: impl Fn() -> bool,
+    ) -> bool {
+        let until = Instant::now() + timeout;
+        loop {
+            if !self.live.lock().values().any(|s| s.pinned_at < t) {
+                return true;
+            }
+            if abort() || Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Refuse new views, revoke every live one, and wait up to `timeout` for
     /// reads in progress to stop. Called by [`Store::close`] before the
     /// database closes, so no held view can delay a shutdown. Returns false if
@@ -766,6 +788,33 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1500));
         assert_eq!(view.get_raw(b"t").unwrap(), None);
         assert!(keys(&view, b"t").unwrap().is_empty());
+    }
+
+    #[test]
+    fn excise_waits_for_older_views_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path(), ViewConfig::default());
+        let old = ReadView::pin_unaligned(&store, ViewPurpose::AntiEntropy).unwrap();
+        let cut = Instant::now();
+        let newer = ReadView::pin_unaligned(&store, ViewPurpose::AntiEntropy).unwrap();
+        assert!(!store
+            .views
+            .wait_pinned_before(cut, Duration::from_millis(30), || false));
+        // An abort ends the wait at once.
+        let started = Instant::now();
+        assert!(!store
+            .views
+            .wait_pinned_before(cut, Duration::from_secs(30), || true));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let dropper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(old);
+        });
+        assert!(store
+            .views
+            .wait_pinned_before(cut, Duration::from_secs(5), || false));
+        dropper.join().unwrap();
+        drop(newer);
     }
 
     #[test]
