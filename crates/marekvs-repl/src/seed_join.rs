@@ -734,9 +734,14 @@ impl ReplEngine {
                 .metrics
                 .seed_purged_unowned_pids_total
                 .inc_by(purged);
-            let db = self.store.db.clone();
-            let data = self.store.data.clone();
-            let _ = tokio::task::spawn_blocking(move || db.excise_covered(&data)).await;
+            // The reclaim worker flushes the range tombstones first; an
+            // excise straight after the range deletes would see none of them.
+            let with_data = self.partitions_with_data().await;
+            self.store.reclaim.request(store::reclaim::ReclaimRequest {
+                trigger: store::reclaim::Trigger::Seed,
+                purged,
+                partitions_with_data: Some(with_data),
+            });
         }
         // `alive:last` (only written while Active) is set to when the data is
         // in sync as of, BEFORE `seed:state` goes: a crash after this point

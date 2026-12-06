@@ -1190,6 +1190,9 @@ impl ReplEngine {
             return;
         }
         let used_pct = ((total - avail.min(total)) * 100 / total) as u8;
+        // Disk pressure asks the reclaim worker for a cycle (flush + excise,
+        // and compaction in mode `compact` when the preflight allows it).
+        self.store.reclaim.on_disk_sample(used_pct, Instant::now());
         let stopped = self
             .engine
             .write_stopped
@@ -1874,9 +1877,11 @@ impl ReplEngine {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
+                let mut purged = 0u64;
                 for pid in 0..marekvs_core::PARTITIONS as Pid {
                     match self.purge_partition(pid).await {
                         Ok(PurgeOutcome::Purged) => {
+                            purged += 1;
                             self.engine.metrics.cold_purged_partitions_total.inc()
                         }
                         Ok(PurgeOutcome::Empty) => {
@@ -1889,8 +1894,35 @@ impl ReplEngine {
                         Err(e) => tracing::warn!(pid, error = %e, "cold purge incomplete"),
                     }
                 }
+                if purged > 0 {
+                    // One reclaim request per sweep: 300 partitions purged in
+                    // one tick are one flush, one excise and one plan.
+                    let with_data = self.partitions_with_data().await;
+                    self.store.reclaim.request(store::reclaim::ReclaimRequest {
+                        trigger: store::reclaim::Trigger::Purge,
+                        purged,
+                        partitions_with_data: Some(with_data),
+                    });
+                }
             }
         });
+    }
+
+    /// Partitions holding live data on this node (a purged one reads as
+    /// empty), for the reclaim worker's dead-bytes estimate. One bounded seek per partition, run only after a sweep that
+    /// purged something; a failed probe counts as non-empty.
+    pub(crate) async fn partitions_with_data(&self) -> u64 {
+        let mut n = 0u64;
+        for pid in 0..marekvs_core::PARTITIONS as Pid {
+            let has = self
+                .store
+                .run(pid, move |ctx| {
+                    store::partition_has_data(ctx, pid).unwrap_or(true)
+                })
+                .await;
+            n += u64::from(has);
+        }
+        n
     }
 
     async fn purge_partition(self: &Arc<Self>, pid: Pid) -> anyhow::Result<PurgeOutcome> {
@@ -1926,30 +1958,10 @@ impl ReplEngine {
                 })
             })
             .await?;
-        if outcome != PurgeOutcome::Purged {
-            return Ok(outcome);
-        }
-
-        // Reclaim eagerly. A purge is exactly what delete-only excise is for:
-        // a whole interval proven deleted, so a table lying entirely inside it
-        // can be unlinked by catalog edit without reading a byte of it. The
-        // range delete alone only masks the records; this is what returns the
-        // space.
-        //
-        // Best-effort by design — excise declines whenever a table is busy (an
-        // overlapping compaction, an in-flight part move, a foreign mount), and
-        // that is a skip rather than an error. A failure here must not fail a
-        // purge that has already succeeded.
-        let db = self.store.db.clone();
-        let data = self.store.data.clone();
-        match tokio::task::spawn_blocking(move || db.excise_covered(&data)).await {
-            Ok(Ok(n)) if n > 0 => {
-                tracing::info!(pid, tables = n, "excise retired tables after purge")
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => tracing::warn!(pid, error = ?e, "excise pass failed after purge"),
-            Err(e) => tracing::warn!(pid, error = %e, "excise task panicked after purge"),
-        }
+        // Disk is reclaimed by the store's reclaim worker, once per sweep
+        // (`spawn_cold_purge`). An excise here would be a no-op: the range
+        // tombstone is still in the memtable, and excise only trusts durable
+        // fragments.
         Ok(outcome)
     }
 
