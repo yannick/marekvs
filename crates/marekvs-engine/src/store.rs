@@ -473,15 +473,16 @@ impl Drop for Store {
             let _ = h.join(); // no in-flight job may race db.close()
         }
         // Nor may a reclaim call: ondaDB's close does not wait for a
-        // caller-thread compact_range. Generous, since a drop has no budget
-        // to keep; on timeout the database is left open rather than closed
-        // under a running compaction.
+        // caller-thread compact_range. Short: the explicit close paths
+        // (SIGTERM, SHUTDOWN) have already waited within their budget, and a
+        // drop must not stall a process for minutes. On timeout the database
+        // is left open rather than closed under a running compaction.
         let _ = self.close(DROP_RECLAIM_WAIT);
     }
 }
 
 /// How long `Store::drop` waits for an in-flight reclaim call.
-const DROP_RECLAIM_WAIT: Duration = Duration::from_secs(600);
+const DROP_RECLAIM_WAIT: Duration = Duration::from_secs(5);
 
 /// `MAREKVS_CLOSE_TIMEOUT_SECS`: the shutdown budget for [`Store::close`]
 /// (waiting for an in-flight reclaim call, then `db.close()`).

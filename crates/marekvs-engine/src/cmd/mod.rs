@@ -151,7 +151,9 @@ async fn dispatch_inner(
             // Store::close waits for an in-flight reclaim call first; ondaDB's
             // close would otherwise release resources a compact_range is using.
             let store = engine.store.clone();
-            let timeout = crate::store::close_timeout();
+            // Half the budget for an in-flight reclaim call, the rest for
+            // db.close(), as on SIGTERM.
+            let timeout = crate::store::close_timeout() / 2;
             match tokio::task::spawn_blocking(move || store.close(timeout)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {

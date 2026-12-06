@@ -534,9 +534,18 @@ async fn pressure_trigger_fires_on_crossing_and_retries() {
         .pending_partitions
         .store(1, std::sync::atomic::Ordering::Relaxed);
     assert!(r.on_disk_sample(85, t0 + Duration::from_secs(800)));
-    // Below, then above again: a new crossing fires at once.
-    assert!(!r.on_disk_sample(50, t0 + Duration::from_secs(801)));
-    assert!(r.on_disk_sample(90, t0 + Duration::from_secs(802)));
+    // Hovering at the threshold (84 <-> 85) does not re-arm the crossing.
+    assert!(!r.on_disk_sample(84, t0 + Duration::from_secs(801)));
+    assert!(!r.on_disk_sample(85, t0 + Duration::from_secs(803)));
+    // Well below (more than 2 points), then above again: a new crossing,
+    // but not sooner than a minute after the last request.
+    assert!(!r.on_disk_sample(50, t0 + Duration::from_secs(805)));
+    assert!(!r.on_disk_sample(90, t0 + Duration::from_secs(807)));
+    // The held-back crossing fires once the spacing has passed, while usage
+    // simply stays above.
+    assert!(!r.on_disk_sample(90, t0 + Duration::from_secs(830)));
+    assert!(r.on_disk_sample(90, t0 + Duration::from_secs(861)));
+    assert!(!r.on_disk_sample(90, t0 + Duration::from_secs(863)));
     // Disabled.
     store.reclaim.configure(|c| c.pressure_pct = 0);
     assert!(!r.on_disk_sample(50, t0));

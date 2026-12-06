@@ -630,7 +630,9 @@ async fn close_storage(engine: &Arc<Engine>) {
     // may happen on a runtime worker. The outer timeout bounds the two
     // together; a reclaim call still running at the deadline means the
     // database is left open and the WAL replays at the next start.
-    let close = tokio::task::spawn_blocking(move || store.close(budget));
+    // Half the budget for the reclaim wait, so a long compact_range cannot
+    // leave db.close() (the memtable flush this close exists for) no time.
+    let close = tokio::task::spawn_blocking(move || store.close(budget / 2));
     match tokio::time::timeout(budget, close).await {
         Ok(Ok(Ok(()))) => {
             tracing::info!(

@@ -559,6 +559,13 @@ pub enum Sweep {
 
 const MAX_QUEUED_SWEEPS: usize = 16;
 
+/// Points below `pressure_pct` usage must fall before the pressure trigger
+/// re-arms.
+pub const PRESSURE_REARM_PCT: u8 = 2;
+
+/// Minimum spacing of two pressure requests caused by threshold crossings.
+pub const PRESSURE_MIN_SPACING: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Default, Clone, Copy)]
 struct PendingCycle {
     waive_threshold: bool,
@@ -1222,25 +1229,40 @@ impl Reclaimer {
     /// cycle when used percent crosses `pressure_pct` upward, and again every
     /// `retry` while it stays above and something is left to reclaim.
     /// Returns whether a request was sent.
+    ///
+    /// Hysteresis: the trigger re-arms only once usage falls
+    /// [`PRESSURE_REARM_PCT`] points below the threshold, and a crossing is
+    /// itself spaced at least [`PRESSURE_MIN_SPACING`] (or `retry`, if
+    /// shorter) from the last request, so usage hovering at the threshold
+    /// does not request a cycle every sample.
     pub fn on_disk_sample(&self, used_pct: u8, now: Instant) -> bool {
         let (pct, retry) = {
             let c = self.shared.cfg.lock();
             (c.pressure_pct, c.retry)
         };
         let mut p = self.shared.pressure.lock();
-        if pct == 0 || used_pct < pct {
+        if pct == 0 {
             p.0 = false;
             return false;
         }
-        let crossed = !p.0;
-        let due =
-            p.1.is_none_or(|t| now.saturating_duration_since(t) >= retry)
-                && (self.shared.stats.dirty_tables.load(Ordering::Relaxed) > 0
-                    || self.shared.stats.pending_partitions.load(Ordering::Relaxed) > 0);
-        p.0 = true;
-        if !(crossed || due) {
+        if used_pct < pct {
+            if used_pct < pct.saturating_sub(PRESSURE_REARM_PCT) {
+                p.0 = false;
+            }
             return false;
         }
+        let since_last =
+            |min: Duration| p.1.is_none_or(|t| now.saturating_duration_since(t) >= min);
+        let crossed = !p.0 && since_last(PRESSURE_MIN_SPACING.min(retry));
+        let due = since_last(retry)
+            && (self.shared.stats.dirty_tables.load(Ordering::Relaxed) > 0
+                || self.shared.stats.pending_partitions.load(Ordering::Relaxed) > 0);
+        if !(crossed || due) {
+            // A crossing held back by the spacing stays pending (`p.0`
+            // unset), so it fires once the spacing has passed.
+            return false;
+        }
+        p.0 = true;
         p.1 = Some(now);
         drop(p);
         tracing::info!(

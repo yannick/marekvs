@@ -809,14 +809,26 @@ impl ReplEngine {
 
     async fn retry_unpurged(&self) {
         let pids: Vec<Pid> = self.seed.lock().unpurged.iter().copied().collect();
+        let mut purged = 0u64;
         for pid in pids {
             match self.purge_unowned(pid).await {
-                Ok(_) => {
+                Ok(dropped) => {
+                    purged += u64::from(dropped);
                     self.seed.lock().unpurged.remove(&pid);
                     tracing::info!(pid, "seed: leftover unowned partition purged");
                 }
                 Err(e) => tracing::warn!(pid, error = %e, "seed: purge retry failed"),
             }
+        }
+        if purged > 0 {
+            // As after the first pass: the range tombstones only free disk
+            // once the reclaim worker has flushed and excised.
+            let with_data = self.partitions_with_data().await;
+            self.store.reclaim.request(store::reclaim::ReclaimRequest {
+                trigger: store::reclaim::Trigger::Seed,
+                purged,
+                partitions_with_data: Some(with_data),
+            });
         }
     }
 
