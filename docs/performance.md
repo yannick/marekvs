@@ -169,6 +169,77 @@ opt-in. The first chunk after a scattered purge rewrites nearly the whole
 store, because the flushed tombstone table spans all purged partitions. Full
 table and caveats in [Disk reclaim](../disk-reclaim/#measured).
 
+### Read profiling
+
+ondaDB can sum its per-read counters across the whole database while
+profiling is on. marekvs exposes the switch per node and leaves it **off**:
+
+- `CONFIG SET read-profiling yes|no` (also `on`/`off`, `1`/`0`), until
+  restart. `MAREKVS_READ_PROFILING=1` turns it on at boot. Asking for "on"
+  while it is on keeps the counters, so two operators cannot reset each
+  other's window.
+- `DEBUG READPROFILE` replies with `enabled`, the four operation counts and
+  the nineteen mechanism counters, in the same `[name, value, ...]` shape as
+  `DEBUG PERFCTX`. `DEBUG READPROFILE RESET` zeroes them (profiling must be
+  on). `DEBUG READPROFILE SAMPLE <seconds>` switches on for a window, switches
+  off and replies with that window, and refuses if profiling is already on.
+- `INFO readprofile` shows the counters since the last enable or reset, plus
+  the ratios in the table below.
+- `marekvs_db_read_profile_*_total` mirror the counters as monotonic
+  Prometheus counters ([metrics reference](../metrics/#read-profiling-off-by-default)).
+
+`DEBUG PERFCTX` answers "why was this one read slow"; read profiling answers
+"what is the read path of this node doing". The always-on series
+(`marekvs_db_block_cache_*`, `marekvs_db_bloom_skips_total`,
+`marekvs_db_sst_probes_total`, `marekvs_db_point_reads_total`,
+`marekvs_db_l0_files`) answer the cache and filter questions at no cost;
+switch profiling on when they show a problem they cannot explain.
+
+The counters cover **engine reads**, not client commands: the read before
+every merged write, replication apply, anti-entropy and expiry scans, and
+`INFO keyspace` all count, and both column families are summed. Divide by
+the profiler's own operation counts, never by `marekvs_commands_total`.
+
+With `keys = rate(point_reads) + rate(multi_get_keys)` and
+`ops = keys + rate(iterator_ops)`, all from `marekvs_db_read_profile_*_total`
+(`INFO readprofile` prints the same ratios as `read_profile_<name>`):
+
+| Symptom | Number to read | Reading |
+|---|---|---|
+| Block cache too small | `block_cache_hits / (block_cache_hits + block_misses)` (`block_cache_hit_rate`) falling; `block_misses / ops` (`block_fetches_per_op`) and the `block_read_bytes` rate rising while L0 is flat. Always on: `marekvs_db_block_cache_*` with evictions climbing and bytes pinned at capacity. | Raise `MAREKVS_BLOCK_CACHE_BYTES`. A low hit rate with no evictions is a cold cache after a restart, not a small one. |
+| Weak or missing filters | `bloom_negatives / bloom_probes` (`bloom_negative_rate`) low while `sstable_probes / keys` (`sstable_probes_per_key`) sits well above 1. | Filters are not ruling tables out. With a 1 % false-positive rate, wasted probes per key are about 1 % of the tables considered. |
+| Deep L0, compaction behind | `bloom_probes / keys` (`tables_considered_per_key`) rising with `marekvs_db_l0_files` and `marekvs_db_compaction_debt_bytes`; `index_seeks / keys` with it. | Every L0 file is a candidate for every point read. The fix is compaction capacity (`MAREKVS_COMPACTION_THREADS`), not cache. |
+| vlog-heavy reads | `vlog_reads / keys` (`vlog_reads_per_key`) near 1, `vlog_read_bytes / vlog_reads` large, `vlog_cache_hits` at zero. | Most values exceed the 512 B klog threshold and each read pays a second positional read. Consider `MAREKVS_VLOG_VALUE_CACHE_BYTES`; then `vlog_cache_hits` should take over from `vlog_reads`. |
+| Long scans | `iterator_steps / iterator_seeks` | Records surfaced per positioned scan; large values mean big collections or wide SCAN/KEYS patterns dominate block traffic. |
+| Range-delete build-up | `range_sources` far above `sstable_probes`, `range_masked` non-zero | Cold-purge fragments have accumulated; cross-check `marekvs_db_range_fragments`. |
+| Batching pays off | `multiget_blocks_deduped / multi_get_keys` | Share of batch keys that reused a block already fetched. |
+
+The numbers cannot give a true bloom false-positive rate (probe outcomes are
+not recorded; `sstable_probes_per_key` also rises when a key's versions span
+several tables), nor per-read-type block costs (block, byte and vlog counters
+are summed over point reads, batches and iterator steps).
+
+**Overhead, measured** (`tests/read_profile_bench.rs`, in process, Apple
+M-series laptop with 12 cores, 400k keys of 100 B over an 8 MiB block cache,
+every shard thread reading at once, 5 trials per arm with alternating order,
+p50 throughput and the delta of on against off):
+
+| Shards | Hot point reads | Cold point reads | Scans (seek + 100 steps) |
+|---|---|---|---|
+| 2 | 2.52 M/s → 2.17 M/s (−14 %) | 743 k/s → 717 k/s (−3.5 %, inside spread) | 124 k/s → 88 k/s (−29 %) |
+| 8 | 3.19 M/s → 2.95 M/s (−8 %) | 1.29 M/s → 1.26 M/s (−2 %, inside spread) | 256 k/s → 62 k/s (−76 %) |
+| 16 | 3.26 M/s → 3.10 M/s (−5 %) | 1.20 M/s → 1.16 M/s (−3 %, inside spread) | 285 k/s → 55 k/s (−81 %) |
+
+16 shards oversubscribes the 12 cores. Scans are the expensive case and get
+worse with shard count: every iterator step clones the profiler's `Arc` and
+adds to atomics that every shard thread shares, so the cache lines bounce.
+Hot point reads lose 5 to 14 %. That fails the bar for default-on (at most
+1 % on hot reads and 2 % on scans), so profiling stays a diagnostic you
+switch on for a window (`DEBUG READPROFILE SAMPLE`) and is not left on.
+Making it cheap enough for always-on needs ondaDB to drop the per-step
+`Arc` clone and stripe or pad the profiler's counters. These are
+laptop numbers; repeat on Linux with NVMe before quoting them for production.
+
 ### Memory
 
 - No user data lives in process heaps beyond transient buffers — the ondaDB block

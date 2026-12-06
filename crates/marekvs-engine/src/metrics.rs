@@ -232,6 +232,14 @@ pub struct Metrics {
     /// it is right on nodes converted before the report was persisted.
     pub db_format_upgrade_backup_bytes: IntGauge,
 
+    // Read profiling (plan 08; mirrored by `store::read_profile`).
+    /// 1 while database-wide read profiling is on.
+    pub db_read_profile_enabled: IntGauge,
+    /// `marekvs_db_read_profile_<name>_total`, in `read_profile::NAMES`
+    /// order. Real counters: the engine zeroes its values on every enable,
+    /// the mirror keeps these monotonic.
+    pub db_read_profile: Vec<IntCounter>,
+
     pub ring_ops: IntGauge,
     pub ring_bytes: IntGauge,
     pub join_gate_pending_pids: IntGauge,
@@ -763,6 +771,26 @@ impl Metrics {
                 "marekvs_db_format_upgrade_backup_bytes",
                 "Bytes held by kept pre-conversion directories (<data_dir>/.db.pre-yolo-*)"
             ),
+            db_read_profile_enabled: gauge!(
+                registry,
+                "marekvs_db_read_profile_enabled",
+                "1 while database-wide read profiling is on (CONFIG SET read-profiling)"
+            ),
+            db_read_profile: crate::store::read_profile::NAMES
+                .iter()
+                .map(|name| {
+                    let c = IntCounter::new(
+                        format!("marekvs_db_read_profile_{name}_total"),
+                        format!(
+                            "Read profiling: ondaDB ReadStats {name}, both families, counted \
+                             only while profiling is on"
+                        ),
+                    )
+                    .unwrap();
+                    registry.register(Box::new(c.clone())).unwrap();
+                    c
+                })
+                .collect(),
             ring_ops: gauge!(
                 registry,
                 "marekvs_ring_ops",

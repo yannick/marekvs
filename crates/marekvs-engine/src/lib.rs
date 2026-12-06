@@ -299,6 +299,9 @@ impl Engine {
         store.maintenance.metrics.register(&metrics.registry);
         store.views.metrics.register(&metrics.registry);
         metrics.observe_format_upgrade(store.format_upgrade.as_ref());
+        metrics
+            .db_read_profile_enabled
+            .set(i64::from(store.db.read_profiling_enabled()));
         let backup = backup::BackupManager::new(&metrics.registry);
         let now = store::now_ms();
         let run_id = format!(

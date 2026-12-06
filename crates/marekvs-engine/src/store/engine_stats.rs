@@ -129,6 +129,7 @@ pub fn publish_engine_stats(store: &Store, m: &Metrics) -> EngineStatsSample {
             .set(n as i64);
     }
 
+    store.read_profile.mirror(store, m);
     publish_reclaim(store, m);
     publish_read_views(store, m);
 

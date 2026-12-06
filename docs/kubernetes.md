@@ -326,7 +326,9 @@ rolling update naturally respects the health rule.
   cursor lag, interest-table size, fetch/check rates, per-command RESP
   latencies, and the storage engine's cache, compaction and format-upgrade
   statistics. The [metrics reference](../metrics/) lists every series and
-  suggests alert rules.
+  suggests alert rules. Read profiling (`marekvs_db_read_profile_*`) is off
+  by default; switch it on per pod with `CONFIG SET read-profiling yes` when
+  the cache or filter series show a problem they cannot explain.
 - **`INFO replication`** mirrors the cluster gauges for `redis-cli` users
   (`cluster_members`, `underreplicated_partitions`, `effective_rf_min`).
 - **Structured logs** (tracing → JSON) to stdout; the level is
