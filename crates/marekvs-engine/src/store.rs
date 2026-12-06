@@ -220,6 +220,9 @@ pub struct ShardCtx {
     /// wraparound rescan from the prefix start. Single-threaded per shard,
     /// hence RefCell.
     pub pop_hints: std::cell::RefCell<std::collections::HashMap<Vec<u8>, Vec<u8>>>,
+    /// Reusable buffer for point reads ([`with_raw`]). Empty between reads;
+    /// capacity above [`SCRATCH_RETAIN_BYTES`] is released after each read.
+    pub scratch: std::cell::RefCell<Vec<u8>>,
     /// Registry of bounded read snapshots ([`read_view`]), shared by all
     /// shards and the [`Store`].
     pub views: Arc<read_view::ViewRegistry>,
@@ -925,6 +928,7 @@ impl Store {
                 shard_count: cfg.shard_threads,
                 maintenance: maintenance.clone(),
                 pop_hints: std::cell::RefCell::new(std::collections::HashMap::new()),
+                scratch: std::cell::RefCell::new(Vec::new()),
                 views: views.clone(),
             };
             let handle = std::thread::Builder::new()
@@ -1191,6 +1195,58 @@ pub fn get_raw(ctx: &ShardCtx, ikey: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Largest scratch buffer a shard keeps between point reads. A bigger value
+/// costs one allocation that is freed as soon as its read finishes, so what a
+/// shard pins is bounded by this however large the values it serves.
+pub const SCRATCH_RETAIN_BYTES: usize = 256 * 1024;
+
+/// Point read into the shard's scratch buffer, without allocating for the
+/// value when the buffer is already big enough. `f` sees the raw record
+/// (envelope + payload), or `None` on a miss; its result is returned. A
+/// storage error is returned as `Err`, and `f` is not called.
+///
+/// The buffer is taken out of [`ShardCtx::scratch`] for the read and put back
+/// cleared, so `f` sees exactly one record's bytes, and a point read nested
+/// inside `f` finds an empty buffer and allocates its own instead of
+/// panicking on a second borrow.
+pub fn with_raw<T>(
+    ctx: &ShardCtx,
+    ikey: &[u8],
+    f: impl FnOnce(Option<&[u8]>) -> T,
+) -> Result<T, ondadb::OndaError> {
+    let mut buf = ctx.scratch.take();
+    // Empty already (every put-back clears it); cleared again so a value can
+    // never be read with a previous one in front of it.
+    buf.clear();
+    // `get_into` appends at `buf.len()` and truncates back on a miss or an
+    // error, so on success the buffer holds exactly this record.
+    let out = match ctx.db.get_into(&ctx.data, ikey, &mut buf) {
+        Ok(n) => {
+            debug_assert_eq!(n, buf.len());
+            Ok(f(Some(&buf)))
+        }
+        Err(ondadb::OndaError::NotFound) => Ok(f(None)),
+        Err(e) => Err(e),
+    };
+    buf.clear();
+    if buf.capacity() > SCRATCH_RETAIN_BYTES {
+        buf = Vec::new();
+    }
+    *ctx.scratch.borrow_mut() = buf;
+    out
+}
+
+/// Today's point-read error policy: log a storage error and report a miss
+/// (`T::default()`: `None`, `false`). The `with_*` and `try_*` helpers
+/// propagate the error; callers that must keep the old behaviour wrap them in
+/// this, which keeps every such site greppable.
+pub fn miss_on_error<T: Default>(r: Result<T, ondadb::OndaError>) -> T {
+    r.unwrap_or_else(|e| {
+        tracing::error!(?e, "ondadb get failed");
+        T::default()
+    })
+}
+
 /// Raw put with the ondaDB TTL backstop derived from the record.
 pub fn put_raw(ctx: &ShardCtx, ikey: &[u8], value: &[u8]) {
     let onda_ttl = onda_ttl_for_keyed(ikey, value);
@@ -1391,10 +1447,20 @@ fn write_merged_checked(ctx: &ShardCtx, ikey: &[u8], incoming: &[u8]) -> anyhow:
 
 /// Collection head lookup: (envelope, ctype, del_hlc).
 pub fn get_head(ctx: &ShardCtx, userkey: &[u8]) -> Option<(Envelope, u8, u64)> {
-    let v = get_raw(ctx, &ikey::head_key(userkey))?;
-    let (env, pay) = Envelope::decode(&v)?;
-    let (ctype, del_hlc) = head::decode(pay)?;
-    Some((env, ctype, del_hlc))
+    miss_on_error(try_get_head(ctx, userkey))
+}
+
+/// [`get_head`] that returns a storage error instead of a miss. Reads the
+/// head into the scratch buffer: no allocation for the record.
+pub fn try_get_head(
+    ctx: &ShardCtx,
+    userkey: &[u8],
+) -> Result<Option<(Envelope, u8, u64)>, ondadb::OndaError> {
+    with_raw(ctx, &ikey::head_key(userkey), |raw| {
+        let (env, pay) = Envelope::decode(raw?)?;
+        let (ctype, del_hlc) = head::decode(pay)?;
+        Some((env, ctype, del_hlc))
+    })
 }
 
 /// A record is visible if it is not a tombstone, not expired, and (for
@@ -1404,6 +1470,41 @@ pub fn visible<'a>(env: &Envelope, payload: &'a [u8], del_hlc: u64, now: u64) ->
         return None;
     }
     Some(payload)
+}
+
+/// Borrowing form of [`read_lww`]: `f` sees the envelope and payload of a
+/// visible LWW record in the scratch buffer. `Ok(None)` is a miss (absent,
+/// tombstoned, expired, older than `del_hlc`, or undecodable).
+pub fn with_lww<T>(
+    ctx: &ShardCtx,
+    ikey_bytes: &[u8],
+    del_hlc: u64,
+    f: impl FnOnce(Envelope, &[u8]) -> T,
+) -> Result<Option<T>, ondadb::OndaError> {
+    with_lww_at(ctx, ikey_bytes, del_hlc, now_ms(), f)
+}
+
+fn with_lww_at<T>(
+    ctx: &ShardCtx,
+    ikey_bytes: &[u8],
+    del_hlc: u64,
+    now: u64,
+    f: impl FnOnce(Envelope, &[u8]) -> T,
+) -> Result<Option<T>, ondadb::OndaError> {
+    with_raw(ctx, ikey_bytes, |raw| {
+        let (env, pay) = Envelope::decode(raw?)?;
+        let pay = visible(&env, pay, del_hlc, now)?;
+        Some(f(env, pay))
+    })
+}
+
+/// The envelope of a visible LWW record, without copying its payload.
+pub fn read_envelope(
+    ctx: &ShardCtx,
+    ikey_bytes: &[u8],
+    del_hlc: u64,
+) -> Result<Option<Envelope>, ondadb::OndaError> {
+    with_lww(ctx, ikey_bytes, del_hlc, |env, _| env)
 }
 
 /// Read a visible LWW record (string / list / head-managed blob).
@@ -1497,12 +1598,16 @@ pub fn scan_prefix(
 /// a head ctype (design/02 §What a TYPE check reads). None = key absent.
 pub fn key_type(ctx: &ShardCtx, userkey: &[u8]) -> Option<u8> {
     let now = now_ms();
-    if let Some(v) = get_raw(ctx, &ikey::string_key(userkey)) {
-        if let Some((env, pay)) = Envelope::decode(&v) {
-            if visible(&env, pay, 0, now).is_some() {
-                return Some(b's');
-            }
-        }
+    if miss_on_error(with_lww_at(
+        ctx,
+        &ikey::string_key(userkey),
+        0,
+        now,
+        |_, _| (),
+    ))
+    .is_some()
+    {
+        return Some(b's');
     }
     if let Some((env, ctype, del_hlc)) = get_head(ctx, userkey) {
         if !env.is_tombstone()
@@ -1512,12 +1617,16 @@ pub fn key_type(ctx: &ShardCtx, userkey: &[u8]) -> Option<u8> {
             return Some(ctype);
         }
     }
-    if let Some(v) = get_raw(ctx, &ikey::list_key(userkey)) {
-        if let Some((env, pay)) = Envelope::decode(&v) {
-            if visible(&env, pay, 0, now).is_some() {
-                return Some(b'l');
-            }
-        }
+    if miss_on_error(with_lww_at(
+        ctx,
+        &ikey::list_key(userkey),
+        0,
+        now,
+        |_, _| (),
+    ))
+    .is_some()
+    {
+        return Some(b'l');
     }
     None
 }
@@ -1589,9 +1698,10 @@ pub fn ensure_head(ctx: &ShardCtx, userkey: &[u8], ctype: u8) -> u64 {
 }
 
 fn record_live(ctx: &ShardCtx, ikey_bytes: &[u8], now: u64) -> bool {
-    get_raw(ctx, ikey_bytes)
-        .and_then(|v| Envelope::decode(&v).map(|(e, _)| e))
-        .is_some_and(|e| !e.is_tombstone() && !e.is_expired(now))
+    miss_on_error(with_raw(ctx, ikey_bytes, |raw| {
+        raw.and_then(Envelope::decode)
+            .is_some_and(|(e, _)| !e.is_tombstone() && !e.is_expired(now))
+    }))
 }
 
 /// Cheap type gate for command handlers. `want` is b's', b'l' (legacy blob

@@ -242,27 +242,28 @@ async fn measure(e: &Arc<Engine>, tier: &'static str, max: &[u64; 13]) -> Vec<Ro
 /// include one allocation per memtable probe inside ondaDB (the crossbeam
 /// memtable builds an owned probe key); the 1 KiB flushed counts include the
 /// vlog frame ondaDB allocates for a separated value.
+// `was` is the count before plan 06 (ondaDB `get` plus a payload copy).
 #[rustfmt::skip]
 const MEMTABLE_MAX: [u64; 13] = [
-    3, 3,   // read_lww 100 B, 1 KiB
-    3,      // get_head
-    5, 2,   // check_type hash, string
-    5, 5,   // read_element 100 B, 1 KiB
-    3,      // key_type
-    12, 12, // GET 100 B, 1 KiB
-    10, 9,  // STRLEN, EXISTS
-    20,     // HGET
+    3, 3,   // read_lww 100 B, 1 KiB          was 3, 3
+    2,      // get_head                        was 3
+    4, 2,   // check_type hash, string         was 5, 2
+    5, 5,   // read_element 100 B, 1 KiB       was 5, 5
+    2,      // key_type                        was 3
+    11, 11, // GET 100 B, 1 KiB                was 12, 12
+    8, 8,   // STRLEN, EXISTS                  was 10, 9
+    19,     // HGET                            was 20
 ];
 #[rustfmt::skip]
 const FLUSHED_MAX: [u64; 13] = [
-    2, 5,
-    2,
-    4, 2,
-    4, 7,
-    2,
-    11, 14,
-    9, 8,
-    18,
+    2, 5,   // was 2, 5
+    1,      // was 2
+    3, 2,   // was 4, 2
+    4, 7,   // was 4, 7
+    1,      // was 2
+    10, 13, // was 11, 14
+    7, 7,   // was 9, 8
+    17,     // was 18
 ];
 
 #[tokio::test]

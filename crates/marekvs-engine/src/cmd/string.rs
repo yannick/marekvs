@@ -11,11 +11,15 @@ use std::sync::Arc;
 
 use crate::cmd::{eq_ignore_case, fmt_f64, parse_f64, parse_i64, parse_u64};
 use crate::reply::Reply;
-use crate::store::{check_type, new_lww, new_tombstone, now_ms, read_lww, write_merged, ShardCtx};
+use crate::store::{
+    check_type, miss_on_error, new_lww, new_tombstone, now_ms, read_envelope, read_lww, with_lww,
+    write_merged, ShardCtx,
+};
 use crate::Engine;
 use marekvs_core::counter::CounterState;
 use marekvs_core::envelope::{Envelope, RecordType};
 use marekvs_core::ikey;
+use std::borrow::Cow;
 
 /// Materialized read of a string key: counter records render as decimal.
 ///
@@ -24,8 +28,24 @@ use marekvs_core::ikey;
 /// string miss — hot GET/INCR cost one point read instead of three
 /// (profiling: the eager gate was the top marekvs cost under load).
 fn read_string(ctx: &ShardCtx, key: &[u8]) -> Result<Option<Vec<u8>>, ()> {
-    if let Some((env, payload)) = read_lww(ctx, &ikey::string_key(key), 0) {
-        return Ok(materialize_string(env.rtype(), payload));
+    with_string(ctx, key, |v| v.into_owned())
+}
+
+/// Borrowing form of [`read_string`]: `f` sees the materialized value, which
+/// for a plain string is the payload still in the shard's scratch buffer.
+/// `Ok(None)` is a miss, `Err(())` WRONGTYPE, exactly as for `read_string`.
+fn with_string<T>(
+    ctx: &ShardCtx,
+    key: &[u8],
+    f: impl FnOnce(Cow<'_, [u8]>) -> T,
+) -> Result<Option<T>, ()> {
+    let hit = miss_on_error(with_lww(ctx, &ikey::string_key(key), 0, |env, payload| {
+        materialize_borrowed(env.rtype(), payload).map(f)
+    }));
+    if let Some(v) = hit {
+        // A record that decodes but does not materialize (a corrupt counter)
+        // is a miss, as it always was: no type gate behind it.
+        return Ok(v);
     }
     check_type(ctx, key, b's')?; // miss: WRONGTYPE if a collection holds the key
     Ok(None)
@@ -37,9 +57,20 @@ fn read_string(ctx: &ShardCtx, key: &[u8]) -> Result<Option<Vec<u8>>, ()> {
 /// that knows a `Counter` record is not its own payload.
 fn materialize_string(rtype: RecordType, payload: Vec<u8>) -> Option<Vec<u8>> {
     if rtype == RecordType::Counter {
-        CounterState::decode(&payload).and_then(|st| Some(st.value()?.to_string().into_bytes()))
+        materialize_borrowed(rtype, &payload).map(Cow::into_owned)
     } else {
         Some(payload)
+    }
+}
+
+/// [`materialize_string`] over a borrowed payload: a plain string stays
+/// borrowed, a counter becomes its decimal fold.
+fn materialize_borrowed(rtype: RecordType, payload: &[u8]) -> Option<Cow<'_, [u8]>> {
+    if rtype == RecordType::Counter {
+        CounterState::decode(payload)
+            .and_then(|st| Some(Cow::Owned(st.value()?.to_string().into_bytes())))
+    } else {
+        Some(Cow::Borrowed(payload))
     }
 }
 
@@ -66,7 +97,8 @@ fn write_string(ctx: &ShardCtx, key: &[u8], value: &[u8], ttl_deadline_ms: u64) 
 }
 
 fn current_ttl_deadline(ctx: &ShardCtx, key: &[u8]) -> u64 {
-    read_lww(ctx, &ikey::string_key(key), 0).map_or(0, |(env, _)| env.ttl_deadline_ms)
+    miss_on_error(read_envelope(ctx, &ikey::string_key(key), 0))
+        .map_or(0, |env| env.ttl_deadline_ms)
 }
 
 pub async fn get(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
@@ -155,19 +187,23 @@ pub async fn set(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                 return Reply::wrongtype();
             }
             let need_old = nx || xx || keepttl || get_old;
-            let old = if need_old {
-                read_lww(ctx, &ikey::string_key(&key), 0)
+            // Only SET ... GET needs the old value; NX/XX/KEEPTTL need its
+            // envelope, which is read without copying the payload.
+            let ik = ikey::string_key(&key);
+            let old: Option<(Envelope, Option<Vec<u8>>)> = if get_old {
+                read_lww(ctx, &ik, 0).map(|(env, v)| (env, Some(v)))
+            } else if need_old {
+                miss_on_error(read_envelope(ctx, &ik, 0)).map(|env| (env, None))
             } else {
                 None
+            };
+            let old_reply = |old: Option<(Envelope, Option<Vec<u8>>)>| {
+                old.and_then(|(_, v)| v).map_or(Reply::Null, Reply::Bulk)
             };
             if need_old {
                 let exists = old.is_some();
                 if (nx && exists) || (xx && !exists) {
-                    return if get_old {
-                        old.map_or(Reply::Null, |(_, v)| Reply::Bulk(v))
-                    } else {
-                        Reply::Null
-                    };
+                    return if get_old { old_reply(old) } else { Reply::Null };
                 }
             }
             let deadline = if keepttl {
@@ -177,7 +213,7 @@ pub async fn set(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             };
             write_string(ctx, &key, &value, deadline);
             if get_old {
-                old.map_or(Reply::Null, |(_, v)| Reply::Bulk(v))
+                old_reply(old)
             } else {
                 Reply::ok()
             }
@@ -200,7 +236,7 @@ pub async fn setnx(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             if check_type(ctx, &key, b's').is_err() {
                 return Reply::Int(0);
             }
-            if read_lww(ctx, &ikey::string_key(&key), 0).is_some() {
+            if miss_on_error(read_envelope(ctx, &ikey::string_key(&key), 0)).is_some() {
                 return Reply::Int(0);
             }
             write_string(ctx, &key, &value, 0);
@@ -360,9 +396,11 @@ pub async fn strlen(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     engine.ensure_local(&key).await;
     engine
         .store
-        .run_key(&args[1], move |ctx| match read_string(ctx, &key) {
-            Err(()) => Reply::wrongtype(),
-            Ok(v) => Reply::Int(v.map_or(0, |v| v.len() as i64)),
+        .run_key(&args[1], move |ctx| {
+            match with_string(ctx, &key, |v| v.len()) {
+                Err(()) => Reply::wrongtype(),
+                Ok(n) => Reply::Int(n.map_or(0, |n| n as i64)),
+            }
         })
         .await
 }
@@ -600,7 +638,7 @@ pub async fn msetnx(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         let exists = engine
             .store
             .run_key(&pair[0], move |ctx| {
-                read_lww(ctx, &ikey::string_key(&key), 0).is_some()
+                miss_on_error(read_envelope(ctx, &ikey::string_key(&key), 0)).is_some()
             })
             .await;
         if exists {
