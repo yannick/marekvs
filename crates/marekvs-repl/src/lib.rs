@@ -1936,7 +1936,14 @@ impl ReplEngine {
                 repl.cluster.with_view(|view| {
                     let rejoin = repl.rejoin.lock();
                     let owners = view.owners(pid, repl.cluster.replicas_n);
-                    let eligible = !rejoin.active
+                    // Only an Active node purges. A joining node's
+                    // ownership is still settling while it bootstraps, and
+                    // a leaving one has nothing to gain; both used to be
+                    // fenced only by accident, because cold proofs never
+                    // completed (the dialing side of every mesh connection
+                    // never learned its peer's feature bits).
+                    let eligible = repl.cluster.phase() == NodePhase::Active
+                        && !rejoin.active
                         && !owners.contains(&repl.store.node_id)
                         && owners.len() >= repl.cluster.replicas_n
                         && owners.iter().all(|owner| {

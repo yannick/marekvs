@@ -224,7 +224,15 @@ impl Mesh {
             }
         };
         tracing::info!(peer, ?kind, "peer connected (inbound)");
-        self.run_connection(peer, kind, stream, buf).await
+        // Answer with our own Hello. Only the dialer used to say Hello, so
+        // the dialing side (always the lower node id) never learned the
+        // acceptor's feature bits: `peer_features` stayed `None` there, and
+        // every feature-gated exchange that needs both directions — cold
+        // proofs, which a requester sends only to a peer it knows supports
+        // them and a responder answers only for a requester it knows
+        // supports them — could never complete. Older peers forward an
+        // unexpected Hello to the engine, which ignores it.
+        self.run_connection(peer, kind, stream, buf, true).await
     }
 
     /// Dial loop: keep ctl+bulk connections to `peer` alive while it stays in
@@ -256,7 +264,9 @@ impl Mesh {
                             })
                             .expect("encode hello");
                             if stream.write_all(&hello).await.is_ok() {
-                                let _ = mesh.run_connection(peer, kind, stream, Vec::new()).await;
+                                let _ = mesh
+                                    .run_connection(peer, kind, stream, Vec::new(), false)
+                                    .await;
                             }
                         }
                         Err(e) => {
@@ -345,9 +355,19 @@ impl Mesh {
         kind: ConnKind,
         stream: TcpStream,
         preread: Vec<u8>,
+        reply_hello: bool,
     ) -> anyhow::Result<()> {
         let (mut rd, mut wr) = stream.into_split();
         let (tx, mut rx) = mpsc::channel::<PeerMsg>(WRITER_QUEUE);
+        if reply_hello {
+            // First frame on the fresh queue, so it precedes everything else.
+            let _ = tx.try_send(PeerMsg::Hello {
+                node: self.node_id,
+                kind,
+                proto: marekvs_proto::PROTO_VERSION,
+                features: marekvs_proto::features::ALL,
+            });
+        }
 
         // Register handle (ctl and bulk arrive on separate calls).
         {
@@ -416,6 +436,16 @@ impl Mesh {
                             let _ = tx.try_send(PeerMsg::Pong { nonce });
                         }
                         PeerMsg::Pong { .. } => {}
+                        // The acceptor's answering Hello: the dialer learns
+                        // the peer's capabilities here.
+                        PeerMsg::Hello {
+                            node,
+                            proto,
+                            features,
+                            ..
+                        } if node == peer => {
+                            self.note_peer_caps(node, proto, features);
+                        }
                         msg if is_heavy_lane(&msg) => {
                             if self.ae_tx.send((peer, msg)).await.is_err() {
                                 break Ok(());
@@ -513,6 +543,43 @@ mod tests {
             "a peer back in the view must be dialable again"
         );
         assert!(m.forgotten_peers().is_empty());
+    }
+
+    /// Both ends of a connection learn each other's feature bits: the
+    /// acceptor from the dialer's Hello, the dialer from the acceptor's
+    /// answering Hello. Before the answer, the dialer (the lower node id)
+    /// never knew its peers' features, so cold-partition proofs, gated on
+    /// both sides knowing the other supports them, never completed and no
+    /// partition was ever cold-purged.
+    #[tokio::test]
+    async fn dialer_and_acceptor_both_learn_peer_features() {
+        let mk = |id| {
+            let (incoming_tx, rx1) = mpsc::channel(64);
+            let (ae_tx, rx2) = mpsc::channel(64);
+            let (events_tx, rx3) = mpsc::unbounded_channel();
+            (
+                Mesh::new(id, incoming_tx, ae_tx, events_tx, None, None),
+                (rx1, rx2, rx3),
+            )
+        };
+        let (low, _keep_low) = mk(1);
+        let (high, _keep_high) = mk(2);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(high.clone().run_listener(listener));
+        low.clone().maintain_peer(2, addr).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while low.peer_features(2).is_none() || high.peer_features(1).is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "dialer knows {:?}, acceptor knows {:?}",
+                low.peer_features(2),
+                high.peer_features(1)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(low.peer_features(2), Some(marekvs_proto::features::ALL));
+        assert_eq!(high.peer_features(1), Some(marekvs_proto::features::ALL));
     }
 
     /// Forgetting is per-peer: it must not disturb other peers' dial state.
