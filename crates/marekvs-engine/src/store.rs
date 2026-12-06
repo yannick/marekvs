@@ -1390,43 +1390,10 @@ pub fn write_merged(ctx: &ShardCtx, ikey: &[u8], incoming: &[u8]) -> bool {
 }
 
 fn write_merged_checked(ctx: &ShardCtx, ikey: &[u8], incoming: &[u8]) -> anyhow::Result<bool> {
-    let local = match ctx.db.get(&ctx.data, ikey) {
-        Ok(value) => Some(value),
-        Err(ondadb::OndaError::NotFound) => None,
-        Err(e) => return Err(e.into()),
-    };
-    let changed = match local {
-        None => {
-            ctx.db.put(
-                &ctx.data,
-                ikey,
-                incoming,
-                onda_ttl_for_keyed(ikey, incoming),
-            )?;
-            true
-        }
-        Some(local) => {
-            // Budget elements (tag 'b') have their own merges — slot
-            // pointwise-max, token rank lattice — routed by the element kind
-            // byte; heads (which carry no element suffix) stay on the
-            // ordinary LWW path in merge_values (design/13).
-            let outcome = match ikey::parse(ikey) {
-                Some(p) if p.tag == Tag::Budget as u8 && !p.suffix.is_empty() => {
-                    marekvs_core::budget::merge_budget(p.suffix[0], &local, incoming)
-                }
-                _ => merge_values(&local, incoming),
-            };
-            match &outcome {
-                MergeOutcome::KeepLocal => false,
-                _ => {
-                    let winner = resolve(&local, incoming, &outcome);
-                    ctx.db
-                        .put(&ctx.data, ikey, winner, onda_ttl_for_keyed(ikey, winner))?;
-                    true
-                }
-            }
-        }
-    };
+    // The local record is read into the scratch buffer and the merge winner
+    // may borrow from it, so the put happens inside the closure (ondaDB copies
+    // the value before `put` returns). A read error fails the write.
+    let changed = with_raw(ctx, ikey, |local| merge_put(ctx, ikey, local, incoming))??;
     // Pop-cursor maintenance for set members: a LIVE member landing on a
     // popped-from collection must rewind the cursor / clear the drained
     // marker, whatever its source (local SADD, replication, AE, bootstrap).
@@ -1443,6 +1410,48 @@ fn write_merged_checked(ctx: &ShardCtx, ikey: &[u8], incoming: &[u8]) -> anyhow:
         }
     }
     Ok(changed)
+}
+
+/// The write half of [`write_merged_checked`]: merge `incoming` into the
+/// stored record `local` (None when absent) and put the winner if it changed.
+fn merge_put(
+    ctx: &ShardCtx,
+    ikey: &[u8],
+    local: Option<&[u8]>,
+    incoming: &[u8],
+) -> anyhow::Result<bool> {
+    Ok(match local {
+        None => {
+            ctx.db.put(
+                &ctx.data,
+                ikey,
+                incoming,
+                onda_ttl_for_keyed(ikey, incoming),
+            )?;
+            true
+        }
+        Some(local) => {
+            // Budget elements (tag 'b') have their own merges — slot
+            // pointwise-max, token rank lattice — routed by the element kind
+            // byte; heads (which carry no element suffix) stay on the
+            // ordinary LWW path in merge_values (design/13).
+            let outcome = match ikey::parse(ikey) {
+                Some(p) if p.tag == Tag::Budget as u8 && !p.suffix.is_empty() => {
+                    marekvs_core::budget::merge_budget(p.suffix[0], local, incoming)
+                }
+                _ => merge_values(local, incoming),
+            };
+            match &outcome {
+                MergeOutcome::KeepLocal => false,
+                _ => {
+                    let winner = resolve(local, incoming, &outcome);
+                    ctx.db
+                        .put(&ctx.data, ikey, winner, onda_ttl_for_keyed(ikey, winner))?;
+                    true
+                }
+            }
+        }
+    })
 }
 
 /// Collection head lookup: (envelope, ctype, del_hlc).
@@ -1508,11 +1517,13 @@ pub fn read_envelope(
 }
 
 /// Read a visible LWW record (string / list / head-managed blob).
+///
+/// One exact-size allocation, for the payload: the record is read into the
+/// shard's scratch buffer. A storage error is logged and reported as a miss.
 pub fn read_lww(ctx: &ShardCtx, ikey_bytes: &[u8], del_hlc: u64) -> Option<(Envelope, Vec<u8>)> {
-    let v = get_raw(ctx, ikey_bytes)?;
-    let (env, pay) = Envelope::decode(&v)?;
-    visible(&env, pay, del_hlc, now_ms())?;
-    Some((env, pay.to_vec()))
+    miss_on_error(with_lww(ctx, ikey_bytes, del_hlc, |env, pay| {
+        (env, pay.to_vec())
+    }))
 }
 
 /// [`read_lww`] for many keys of the data CF in one pass.
@@ -1535,12 +1546,14 @@ pub fn read_lww_batch(
         return Vec::new();
     }
     let refs: Vec<&[u8]> = ikeys.iter().map(|k| k.as_slice()).collect();
-    let mut txn = ctx.db.begin();
     let now = now_ms();
-    txn.multi_get(&ctx.data, &refs)
+    // `DB::multi_get` resolves the batch at one sequence, as a fresh
+    // transaction's did, without building the transaction.
+    ctx.db
+        .multi_get(&ctx.data, &refs)
         .into_iter()
         .map(|r| {
-            let raw = match r {
+            let mut raw = match r {
                 Ok(v) => v,
                 // NotFound is an ordinary miss; anything else is a storage
                 // fault, and a batched read must not report it as a miss any
@@ -1551,21 +1564,30 @@ pub fn read_lww_batch(
                     return None;
                 }
             };
-            let (env, pay) = Envelope::decode(&raw)?;
-            visible(&env, pay, del_hlc, now)?;
-            Some((env, pay.to_vec()))
+            let env = {
+                let (env, pay) = Envelope::decode(&raw)?;
+                visible(&env, pay, del_hlc, now)?;
+                env
+            };
+            // Strip the envelope in place: the batch's own Vec becomes the
+            // payload, instead of a second allocation and copy.
+            raw.drain(..marekvs_core::envelope::ENVELOPE_LEN);
+            Some((env, raw))
         })
         .collect()
 }
 
 /// Read a visible OR-element's current value.
+///
+/// The record is read into the shard's scratch buffer; the only allocation
+/// is the value returned. A storage error is logged and reported as a miss.
 pub fn read_element(ctx: &ShardCtx, ikey_bytes: &[u8], del_hlc: u64) -> Option<Vec<u8>> {
-    let v = get_raw(ctx, ikey_bytes)?;
-    let (env, pay) = Envelope::decode(&v)?;
-    visible(&env, pay, del_hlc, now_ms())?;
     // display_value, not element_value: a counter-valued hash field must
     // render as the fold over every live dot, not one dot's raw state (T2-12).
-    marekvs_core::merge::element_display_value(env.rtype(), pay)
+    miss_on_error(with_lww(ctx, ikey_bytes, del_hlc, |env, pay| {
+        marekvs_core::merge::element_display_value(env.rtype(), pay)
+    }))
+    .flatten()
 }
 
 /// Prefix scan over the data CF. `f` returns false to stop early.

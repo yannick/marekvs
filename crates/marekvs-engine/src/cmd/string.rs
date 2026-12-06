@@ -704,10 +704,9 @@ pub async fn getrange(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     engine.ensure_local(&key).await;
     engine
         .store
-        .run_key(&args[1], move |ctx| match read_string(ctx, &key) {
-            Err(()) => Reply::wrongtype(),
-            Ok(None) => Reply::Bulk(Vec::new()),
-            Ok(Some(v)) => {
+        .run_key(&args[1], move |ctx| {
+            // Copies only the requested slice out of the scratch buffer.
+            let slice = |v: Cow<'_, [u8]>| {
                 let len = v.len() as i64;
                 let mut s = if start < 0 {
                     (len + start).max(0)
@@ -717,10 +716,14 @@ pub async fn getrange(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                 let mut e = if end < 0 { len + end } else { end };
                 e = e.min(len - 1);
                 if s > e || len == 0 {
-                    return Reply::Bulk(Vec::new());
+                    return Vec::new();
                 }
                 s = s.max(0);
-                Reply::Bulk(v[s as usize..=(e as usize)].to_vec())
+                v[s as usize..=(e as usize)].to_vec()
+            };
+            match with_string(ctx, &key, slice) {
+                Err(()) => Reply::wrongtype(),
+                Ok(v) => Reply::Bulk(v.unwrap_or_default()),
             }
         })
         .await

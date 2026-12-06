@@ -165,7 +165,7 @@ struct Row {
     max: u64,
 }
 
-async fn measure(e: &Arc<Engine>, tier: &'static str, max: &[u64; 13]) -> Vec<Row> {
+async fn measure(e: &Arc<Engine>, tier: &'static str, max: &[u64; 14]) -> Vec<Row> {
     let s = &e.store;
     let mut rows = Vec::new();
     let mut push = |what: &'static str, got: u64| {
@@ -225,6 +225,18 @@ async fn measure(e: &Arc<Engine>, tier: &'static str, max: &[u64; 13]) -> Vec<Ro
             shard_allocs(s, key, move |ctx| store::key_type(ctx, &k)).await,
         );
     }
+    {
+        // Four hits of one key: a batch has no per-key allocations of its own
+        // beyond the results.
+        let ik = ikey::string_key(b"s100");
+        push(
+            "read_lww_batch 4 x 100 B",
+            shard_allocs(s, b"s100", move |ctx| {
+                store::read_lww_batch(ctx, &[ik.clone(), ik.clone(), ik.clone(), ik.clone()], 0)
+            })
+            .await,
+        );
+    }
     let cmds: [(&'static str, Vec<Vec<u8>>); 5] = [
         ("GET 100 B (dispatch)", a(&[b"GET", b"s100"])),
         ("GET 1 KiB (dispatch)", a(&[b"GET", b"s1k"])),
@@ -244,26 +256,28 @@ async fn measure(e: &Arc<Engine>, tier: &'static str, max: &[u64; 13]) -> Vec<Ro
 /// vlog frame ondaDB allocates for a separated value.
 // `was` is the count before plan 06 (ondaDB `get` plus a payload copy).
 #[rustfmt::skip]
-const MEMTABLE_MAX: [u64; 13] = [
-    3, 3,   // read_lww 100 B, 1 KiB          was 3, 3
+const MEMTABLE_MAX: [u64; 14] = [
+    2, 2,   // read_lww 100 B, 1 KiB          was 3, 3
     2,      // get_head                        was 3
     4, 2,   // check_type hash, string         was 5, 2
-    5, 5,   // read_element 100 B, 1 KiB       was 5, 5
+    4, 4,   // read_element 100 B, 1 KiB       was 5, 5
     2,      // key_type                        was 3
+    15,     // read_lww_batch 4 keys           was 22
     11, 11, // GET 100 B, 1 KiB                was 12, 12
     8, 8,   // STRLEN, EXISTS                  was 10, 9
-    19,     // HGET                            was 20
+    18,     // HGET                            was 20
 ];
 #[rustfmt::skip]
-const FLUSHED_MAX: [u64; 13] = [
-    2, 5,   // was 2, 5
+const FLUSHED_MAX: [u64; 14] = [
+    1, 4,   // was 2, 5
     1,      // was 2
     3, 2,   // was 4, 2
-    4, 7,   // was 4, 7
+    3, 6,   // was 4, 7
     1,      // was 2
+    11,     // was 18
     10, 13, // was 11, 14
     7, 7,   // was 9, 8
-    17,     // was 18
+    16,     // was 18
 ];
 
 #[tokio::test]

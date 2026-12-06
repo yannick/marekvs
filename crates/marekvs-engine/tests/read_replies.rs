@@ -137,6 +137,13 @@ fn write_matrix() -> Vec<Vec<Vec<u8>>> {
     ]
 }
 
+/// FNV-1a, so an elided long reply is still compared whole.
+fn fnv(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &c| {
+        (h ^ u64::from(c)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
 fn quote(b: &[u8]) -> String {
     let mut s = String::new();
     for &c in b {
@@ -161,9 +168,10 @@ async fn transcript(resp3: bool) -> String {
         let c: Vec<String> = cmd.iter().map(|p| quote(&p[..p.len().min(16)])).collect();
         let r = if reply.len() > 200 {
             format!(
-                "{}..[{} bytes]..{}",
+                "{}..[{} bytes, fnv {:016x}]..{}",
                 quote(&reply[..40]),
                 reply.len(),
+                fnv(reply),
                 quote(&reply[reply.len() - 40..])
             )
         } else {
@@ -231,7 +239,7 @@ async fn reply_transcript() {
     let frame = 1 + n.to_string().len() + 2 + n + 2;
     has(&format!("plain GET big => ${n}\\x0d\\x0aABCDEFGHIJ"));
     has(&format!(
-        "plain GET big => ${n}\\x0d\\x0aABCDEFGHIJKLMNOPQRSTUVWXYZABCDE..[{frame} bytes]"
+        "plain GET big => ${n}\\x0d\\x0aABCDEFGHIJKLMNOPQRSTUVWXYZABCDE..[{frame} bytes, fnv"
     ));
     has("plain GET small => $2\\x0d\\x0ahi\\x0d\\x0a");
     has("plain GET ctr => $5\\x0d\\x0a12345\\x0d\\x0a");
