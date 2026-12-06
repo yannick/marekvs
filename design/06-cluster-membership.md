@@ -120,6 +120,27 @@ Streaming ── BootstrapDone{pid} ──► pid leaves the gate's pending set
   per node, no per-partition placement churn. Previous owners that drop out of
   `owners(pid)` demote those partitions to cold.
 
+### Seed mode (join from a backup)
+
+A node started with `MAREKVS_RESTORE_MODE=seed`/`node`, or on a directory
+carrying `seed.adopt`, joins from a backup instead of empty
+([20](20-backup-restore.md#seed-mode-bootstrap-from-a-checkpoint)). Its
+`meta` is scrubbed and it gets a new store epoch, so it looks like a new
+node with data. The join gate holds in every view while `seed:state` exists:
+each future-owned partition is **verified** against an `Active` co-owner
+advertising `SEED_SYNC` (ranged digests; mismatched ranges replaced, records
+the co-owner lacks shed) instead of streamed. Partitions with no capable
+donor, too many failed attempts, a join timeout or no `Active` peer within
+`MAREKVS_SEED_PEER_WAIT_SECS` are range-deleted and streamed as above. At the
+end the node range-deletes every partition it will not own, then goes
+`Active`. Until then the node is quarantined like a gc_grace rejoin (mode
+`Seed`): it drops replication batches, pushes nothing in anti-entropy, and
+answers no read-through. Seeding needs a live cluster; a whole-cluster
+recovery is cluster mode.
+
+The Kubernetes startup probe is `/alive`, not `/ready`: a long join (stream or
+seed) must not be restarted by the probe budget. Readiness stays on `/ready`.
+
 ## Planned leave (Kubernetes drain)
 
 preStop hook → node sets `Leaving`:

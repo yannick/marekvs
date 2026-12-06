@@ -150,6 +150,16 @@ impl Target {
         }
     }
 
+    /// `<base>/<cluster>`, in this backend's key syntax: where every node's
+    /// prefix lives (seed source discovery lists it).
+    pub fn cluster_prefix(&self, cluster: &str) -> String {
+        match self {
+            Target::File { root } => format!("{}/{cluster}", root.display()),
+            Target::S3 { base, .. } if base.is_empty() => cluster.to_string(),
+            Target::S3 { base, .. } => format!("{base}/{cluster}"),
+        }
+    }
+
     /// `<base>/<cluster>/node-<id>`, in this backend's key syntax.
     pub fn node_prefix(&self, cluster: &str, node_id: u16) -> String {
         let rel = format!("{cluster}/node-{node_id}");

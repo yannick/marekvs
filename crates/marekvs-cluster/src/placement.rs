@@ -107,6 +107,33 @@ pub fn owners_for_zoned(
     out
 }
 
+/// Partitions `node` would home once it is an Active member alongside
+/// `candidates` (it is added when absent). The single definition of "future
+/// ownership": the join gate (`Cluster::future_owned_pids`) and a joiner
+/// estimating, from a backup's recorded membership, how much of its future
+/// ownership that backup covers (plan 02 seed source selection) must agree.
+pub fn future_owned_by(
+    candidates: &[Candidate],
+    node: NodeId,
+    zone: Option<String>,
+    n: usize,
+    zone_spread: bool,
+) -> Vec<Pid> {
+    // Placement scores ignore `active` (it only picks H1), so a present
+    // entry is used as it is.
+    let mut candidates = candidates.to_vec();
+    if !candidates.iter().any(|c| c.node == node) {
+        candidates.push(Candidate {
+            node,
+            active: true,
+            zone,
+        });
+    }
+    (0..marekvs_core::ikey::PARTITIONS)
+        .filter(|pid| owners_for_zoned(&candidates, *pid, n, zone_spread).contains(&node))
+        .collect()
+}
+
 /// Pure-HRW placement (no zone spreading) — see [`owners_for_zoned`].
 pub fn owners_for(candidates: &[Candidate], pid: Pid, n: usize) -> Vec<NodeId> {
     owners_for_zoned(candidates, pid, n, false)

@@ -44,6 +44,7 @@ use ondadb::Storage;
 use serde::{Deserialize, Serialize};
 
 use super::catalog::{self, Sidecar};
+use super::seed_source::{self, Ranked, SeedOptions};
 use super::sink::{BackupSink, Progress, RetryPolicy};
 use super::target;
 use super::BackupConfig;
@@ -52,41 +53,40 @@ use super::BackupConfig;
 pub const MARKER: &str = "restore.pending";
 
 /// What a restore is for (see `docs/backup.md`).
-///
-/// Only `cluster` exists. Restoring a single node into a live cluster
-/// (`node`) is deliberately left to bootstrap-from-checkpoint (plan 02), which
-/// adds it as its seed mode with the node's own backup as the source: a
-/// variant here, the meta scrub, the non-owned purge and the one-pass sync
-/// there. Until then `MAREKVS_RESTORE_MODE=node` is refused with an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RestoreMode {
     /// Every node restored together: the restored data is the authority.
     Cluster,
+    /// One node joining a live cluster from a checkpoint (plan 02): the
+    /// download is an untrusted warm cache. `Store::open` scrubs the node
+    /// state it carries and the replication layer verifies every partition
+    /// against a live co-owner before the node serves. `MAREKVS_RESTORE_MODE`
+    /// accepts `seed` (any source, `MAREKVS_SEED_SOURCE`) and `node` (this
+    /// node's own backups only: seed mode with `MAREKVS_SEED_SOURCE=self`).
+    Seed,
 }
 
 impl RestoreMode {
     pub fn parse(s: &str) -> anyhow::Result<RestoreMode> {
         match s.trim().to_ascii_lowercase().as_str() {
             "cluster" => Ok(RestoreMode::Cluster),
-            "node" => anyhow::bail!(
-                "MAREKVS_RESTORE_MODE=node is not yet supported: restoring one node into a \
-                 live cluster is planned as bootstrap-from-checkpoint. Start the node on \
-                 an empty volume without MAREKVS_RESTORE_FROM and it bootstraps from its \
-                 peers"
-            ),
+            "seed" | "node" => Ok(RestoreMode::Seed),
             "" => anyhow::bail!(
                 "MAREKVS_RESTORE_FROM is set but MAREKVS_RESTORE_MODE is not: set \
                  MAREKVS_RESTORE_MODE=cluster when restoring every node of the cluster \
-                 together (docs/backup.md)"
+                 together, or seed/node to join a live cluster from a backup (docs/backup.md)"
             ),
-            other => anyhow::bail!("MAREKVS_RESTORE_MODE must be `cluster` (got {other:?})"),
+            other => anyhow::bail!(
+                "MAREKVS_RESTORE_MODE must be `cluster`, `seed` or `node` (got {other:?})"
+            ),
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             RestoreMode::Cluster => "cluster",
+            RestoreMode::Seed => "seed",
         }
     }
 }
@@ -119,8 +119,11 @@ pub struct RestoreRequest {
     pub from: RestoreFrom,
     pub mode: RestoreMode,
     /// `MAREKVS_RESTORE_ID`: names one recovery. Each node restores at most
-    /// once per id (recorded in the destination).
+    /// once per id (recorded in the destination). Cluster mode only; empty in
+    /// seed mode, where restoring again is always safe (the seed is verified).
     pub id: String,
+    /// Seed-mode options; `Some` exactly when `mode` is `Seed`.
+    pub seed: Option<SeedOptions>,
     /// `MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES`: restore a cut older than
     /// half its `gc_grace` anyway (see the module docs).
     pub allow_expired_tombstones: bool,
@@ -163,6 +166,12 @@ pub struct RestoreMarker {
     pub completed_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_id: Option<String>,
+    /// Seed mode: the node whose backup this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_node: Option<u16>,
+    /// Seed mode: bytes of the downloaded checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_bytes: Option<u64>,
 }
 
 pub fn marker_path(data_dir: &Path) -> PathBuf {
@@ -250,7 +259,16 @@ pub enum RestoreOutcome {
         sidecar: Option<Box<Sidecar>>,
         /// Table files an interrupted download had already put in place.
         reused_files: u64,
+        /// Seed mode: download attempts that failed before this one.
+        failed_attempts: u32,
     },
+    /// Seed mode found no backup worth seeding from (none, too old, another
+    /// version, coverage below `MAREKVS_SEED_MIN_COVERAGE_PCT`): the node
+    /// starts empty and bootstraps by stream.
+    SeedSkipped { reason: String },
+    /// Seed mode failed every download attempt; the partial download is
+    /// removed and the node starts empty.
+    SeedFailed { attempts: u32, error: String },
 }
 
 /// Read a whole object, `None` if it does not exist.
@@ -313,6 +331,9 @@ pub fn restore_if_requested(cfg: &BackupConfig, data_dir: &Path) -> anyhow::Resu
     let Some(req) = cfg.restore.as_ref() else {
         return Ok(RestoreOutcome::NotRequested);
     };
+    if req.mode == RestoreMode::Seed {
+        return restore_seed(cfg, req, data_dir);
+    }
     std::fs::create_dir_all(data_dir)?;
     let db_dir = data_dir.join(crate::store::layout::DB_SUBDIR);
     let previous = settle_marker(data_dir)?;
@@ -414,6 +435,8 @@ pub fn restore_if_requested(cfg: &BackupConfig, data_dir: &Path) -> anyhow::Resu
         started_unix_ms: crate::store::now_ms(),
         completed_unix_ms: None,
         restore_id: Some(req.id.clone()),
+        source_node: None,
+        restored_bytes: None,
     };
     write_marker(data_dir, &marker)?;
     // Any local backup state describes a database this restore replaces: its
@@ -463,7 +486,270 @@ pub fn restore_if_requested(cfg: &BackupConfig, data_dir: &Path) -> anyhow::Resu
         generation,
         sidecar: sidecar.map(Box::new),
         reused_files,
+        failed_attempts: 0,
     })
+}
+
+/// Seed downloads are retried this many times, each from discovery (a
+/// generation retired under a slow reader makes a table `NotFound`; the next
+/// discovery picks whatever is newest then).
+const SEED_ATTEMPTS: u32 = 3;
+
+/// Seed mode (`MAREKVS_RESTORE_MODE=seed|node`): choose a backup, download it
+/// into the empty data directory and leave a `seed` marker for `Store::open`,
+/// which scrubs the node state the checkpoint carries. Unlike cluster mode
+/// there is no one-shot restore id and no tombstone-age refusal: the seed is
+/// verified partition by partition against a live co-owner before the node
+/// serves (the co-owner's absence of a record drops it), so neither a repeat
+/// nor an old cut can bring a deleted key back. Every failure ends in an
+/// empty start, never in a refusal to start.
+fn restore_seed(
+    cfg: &BackupConfig,
+    req: &RestoreRequest,
+    data_dir: &Path,
+) -> anyhow::Result<RestoreOutcome> {
+    let opts = req
+        .seed
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("seed restore without seed options"))?;
+    std::fs::create_dir_all(data_dir)?;
+    let db_dir = data_dir.join(crate::store::layout::DB_SUBDIR);
+    let mut previous = settle_marker(data_dir)?;
+    if db_dir.join(target::MANIFEST).exists() || data_dir.join(target::MANIFEST).exists() {
+        tracing::info!(
+            data_dir = %data_dir.display(),
+            "MAREKVS_RESTORE_FROM ignored: the data directory already holds a database"
+        );
+        return Ok(RestoreOutcome::Skipped);
+    }
+    let migrating = data_dir.join("db.migrating");
+    anyhow::ensure!(
+        !migrating.exists(),
+        "{} exists: an interrupted layout migration of an existing database; refusing to \
+         seed over it. Start without MAREKVS_RESTORE_FROM to finish the migration, or move \
+         it away",
+        migrating.display()
+    );
+    if previous.is_none() && db_dir.exists() && std::fs::read_dir(&db_dir)?.next().is_some() {
+        anyhow::bail!(
+            "{} holds files but no database MANIFEST and no restore marker; refusing to \
+             seed over it — move it away first (to adopt a copied database, put its MANIFEST \
+             in place and write seed.adopt instead)",
+            db_dir.display()
+        );
+    }
+
+    let store: Arc<dyn Storage> = Arc::new(retrying(cfg.target.open()?));
+    let mut failed = 0u32;
+    let mut last_error = String::new();
+    for attempt in 1..=SEED_ATTEMPTS {
+        let chosen = match select_seed(store.as_ref(), cfg, req, opts, crate::store::now_ms()) {
+            Ok(Ok(c)) => c,
+            Ok(Err(reason)) => {
+                tracing::warn!(reason, "no backup to seed from: starting empty");
+                discard_partial(data_dir, &db_dir)?;
+                return Ok(RestoreOutcome::SeedSkipped { reason });
+            }
+            Err(e) => {
+                failed += 1;
+                last_error = format!("{e:#}");
+                tracing::warn!(attempt, error = last_error, "seed source discovery failed");
+                continue;
+            }
+        };
+        let (ranked, sidecar) = chosen;
+        let gen_prefix = target::join(
+            &cfg.target.node_prefix(&cfg.cluster, ranked.node),
+            &ranked.generation,
+        );
+        let resume = previous.as_ref().is_some_and(|m| {
+            m.mode == RestoreMode::Seed
+                && m.generation == ranked.generation
+                && m.source_node == Some(ranked.node)
+        });
+        if db_dir.exists() && !resume {
+            std::fs::remove_dir_all(&db_dir)?;
+        }
+        let mut marker = RestoreMarker {
+            format: catalog::FORMAT,
+            mode: RestoreMode::Seed,
+            generation: ranked.generation.clone(),
+            sequence: Some(sidecar.sequence),
+            source_cut_unix_ms: Some(sidecar.cut_unix_ms),
+            started_unix_ms: crate::store::now_ms(),
+            completed_unix_ms: None,
+            restore_id: None,
+            source_node: Some(ranked.node),
+            restored_bytes: None,
+        };
+        write_marker(data_dir, &marker)?;
+        catalog::remove_state(data_dir)?;
+        tracing::info!(
+            source_node = ranked.node,
+            generation = ranked.generation,
+            coverage_pct = ranked.coverage_pct(),
+            covered = ranked.covered,
+            future_owned = ranked.future,
+            cut_age_secs = crate::store::now_ms().saturating_sub(sidecar.cut_unix_ms) / 1000,
+            resume,
+            attempt,
+            "seeding the database from a backup"
+        );
+        let started = std::time::Instant::now();
+        let source = ResumingSource {
+            inner: store.clone(),
+            gen_prefix: format!("{}/", gen_prefix.trim_end_matches('/')),
+            db_dir: db_dir.clone(),
+            reused: AtomicU64::new(0),
+        };
+        match ondadb::restore_from_object_store(&source, &gen_prefix, &db_dir) {
+            Ok(()) => {
+                let bytes = crate::seed::dir_bytes(&db_dir);
+                marker.completed_unix_ms = Some(crate::store::now_ms());
+                marker.restored_bytes = Some(bytes);
+                write_marker(data_dir, &marker)?;
+                let elapsed = started.elapsed();
+                tracing::info!(
+                    source_node = ranked.node,
+                    generation = ranked.generation,
+                    bytes,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    mib_per_sec = format!(
+                        "{:.1}",
+                        bytes as f64 / 1_048_576.0 / elapsed.as_secs_f64().max(1e-3)
+                    ),
+                    reused_files = source.reused.load(Ordering::Relaxed),
+                    "seed download complete"
+                );
+                let reused_files = source.reused.load(Ordering::Relaxed);
+                return Ok(RestoreOutcome::Restored {
+                    generation: ranked.generation,
+                    sidecar: Some(Box::new(sidecar)),
+                    reused_files,
+                    failed_attempts: failed,
+                });
+            }
+            Err(e) => {
+                failed += 1;
+                last_error = format!("restore from {gen_prefix} failed: {e:?}");
+                tracing::warn!(attempt, error = last_error, "seed download failed");
+                // The next attempt re-discovers; a partial download of a
+                // generation it no longer picks is wiped then.
+                previous = Some(marker);
+            }
+        }
+    }
+    tracing::error!(
+        attempts = failed,
+        error = last_error,
+        "seeding failed: starting empty and bootstrapping from the peers"
+    );
+    discard_partial(data_dir, &db_dir)?;
+    Ok(RestoreOutcome::SeedFailed {
+        attempts: failed,
+        error: last_error,
+    })
+}
+
+/// Remove a seed download that will not be used, and its marker.
+fn discard_partial(data_dir: &Path, db_dir: &Path) -> anyhow::Result<()> {
+    if db_dir.exists() && !db_dir.join(target::MANIFEST).exists() {
+        std::fs::remove_dir_all(db_dir)?;
+    }
+    remove_marker(data_dir)?;
+    Ok(())
+}
+
+/// Rank every usable backup (module `seed_source`). `Ok(Err(reason))` when
+/// there is nothing worth seeding from.
+fn select_seed(
+    store: &dyn Storage,
+    cfg: &BackupConfig,
+    req: &RestoreRequest,
+    opts: &SeedOptions,
+    now_ms: u64,
+) -> anyhow::Result<Result<(Ranked, Sidecar), String>> {
+    let nodes: Vec<u16> = match opts.source.node(cfg.node_id) {
+        Some(n) => vec![n],
+        None => {
+            let base = cfg.target.cluster_prefix(&cfg.cluster);
+            let mut nodes: Vec<u16> = super::list_all_prefixes(store, &base)?
+                .iter()
+                .filter_map(|p| seed_source::node_of_prefix(target::leaf(p)))
+                .collect();
+            nodes.sort_unstable();
+            nodes.dedup();
+            nodes
+        }
+    };
+    let zone = marekvs_cluster::self_zone();
+    let spread = marekvs_cluster::zone_spread_enabled();
+    let mut ranked = Vec::new();
+    let mut sidecars = Vec::new();
+    for node in nodes {
+        let prefix = cfg.target.node_prefix(&cfg.cluster, node);
+        let gens = super::list_generations(store, &cfg.target, &prefix)?;
+        let gen = match &req.from {
+            RestoreFrom::Generation(g) => gens.iter().find(|x| &x.name == g && x.complete),
+            // Lexicographically greatest with a MANIFEST: the newest may be a
+            // full upload still in progress.
+            RestoreFrom::Latest => gens.iter().rev().find(|g| g.complete),
+        };
+        let Some(gen) = gen else {
+            tracing::info!(node, "seed candidate has no restorable generation");
+            continue;
+        };
+        let Some(sidecar) = read_sidecar(store, &target::join(&prefix, &gen.name))? else {
+            tracing::info!(
+                node,
+                generation = gen.name,
+                "seed candidate has no catalog; skipped"
+            );
+            continue;
+        };
+        match seed_source::assess(
+            &sidecar,
+            cfg.node_id,
+            zone.clone(),
+            spread,
+            &cfg.cluster,
+            opts,
+            now_ms,
+        ) {
+            Ok(r) => {
+                tracing::info!(
+                    node,
+                    generation = gen.name,
+                    coverage_pct = r.coverage_pct(),
+                    "seed candidate"
+                );
+                ranked.push(r);
+                sidecars.push(sidecar);
+            }
+            Err(why) => {
+                tracing::info!(node, generation = gen.name, ?why, "seed candidate rejected")
+            }
+        }
+    }
+    if ranked.is_empty() {
+        return Ok(Err(format!(
+            "no usable backup under {} (source {:?})",
+            cfg.target.cluster_prefix(&cfg.cluster),
+            opts.source
+        )));
+    }
+    let best_pct = ranked.iter().map(Ranked::coverage_pct).max().unwrap_or(0);
+    let Some(choice) = seed_source::choose(ranked, cfg.node_id, opts.min_coverage_pct) else {
+        return Ok(Err(format!(
+            "best estimated coverage {best_pct}% is below MAREKVS_SEED_MIN_COVERAGE_PCT={}",
+            opts.min_coverage_pct
+        )));
+    };
+    let sidecar = sidecars
+        .into_iter()
+        .find(|s| s.node_id == choice.node && s.generation == choice.generation)
+        .ok_or_else(|| anyhow::anyhow!("chosen seed lost its catalog"))?;
+    Ok(Ok((choice, sidecar)))
 }
 
 /// Record in the destination that this node ran restore `req.id`.
@@ -653,8 +939,8 @@ mod tests {
     #[test]
     fn parses_modes_and_sources() {
         assert_eq!(RestoreMode::parse("Cluster").unwrap(), RestoreMode::Cluster);
-        let node = RestoreMode::parse("node").unwrap_err().to_string();
-        assert!(node.contains("not yet supported"), "{node}");
+        assert_eq!(RestoreMode::parse("node").unwrap(), RestoreMode::Seed);
+        assert_eq!(RestoreMode::parse("SEED").unwrap(), RestoreMode::Seed);
         let unset = RestoreMode::parse("").unwrap_err().to_string();
         assert!(unset.contains("MAREKVS_RESTORE_MODE=cluster"), "{unset}");
         assert!(RestoreMode::parse("all").is_err());
@@ -679,6 +965,8 @@ mod tests {
             started_unix_ms: 6,
             completed_unix_ms: None,
             restore_id: Some("r1".into()),
+            source_node: None,
+            restored_bytes: None,
         };
         write_marker(dir.path(), &m).unwrap();
         assert_eq!(read_marker(dir.path()).unwrap().unwrap(), m);

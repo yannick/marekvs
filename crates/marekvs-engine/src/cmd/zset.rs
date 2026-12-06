@@ -86,6 +86,21 @@ pub fn apply_member_record(ctx: &ShardCtx, userkey: &[u8], member: &[u8], incomi
     changed
 }
 
+/// Physically drop a member record **and** its score-index entry: the
+/// node-local shed of a record a sync source does not hold (gc_grace rejoin,
+/// seed range replacement). Never a client delete — that is an
+/// observed-remove tombstone ([`remove_member`]). Callers suppress the commit
+/// hook. Without the index half a shed member left its `Z` entry behind for
+/// good: reads re-verify it, so it was garbage rather than a wrong answer,
+/// but nothing ever removed it.
+pub fn drop_member_record(ctx: &ShardCtx, userkey: &[u8], member: &[u8]) {
+    let mk = ikey::zset_member_key(userkey, member);
+    if let Some(s) = get_raw(ctx, &mk).as_deref().and_then(score_from_record) {
+        del_raw(ctx, &ikey::zset_score_key(userkey, encode_score(s), member));
+    }
+    del_raw(ctx, &mk);
+}
+
 /// Local ZADD-style write of one member at `score`.
 fn write_member(ctx: &ShardCtx, key: &[u8], member: &[u8], score: f64) {
     let rec = element_add(

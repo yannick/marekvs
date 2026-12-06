@@ -66,3 +66,11 @@ Knobs (env): `BENCH_REQUESTS` (default 100000), `BENCH_CLIENTS` (50),
 | `report.py` | results.csv → report.md (side-by-side + ratios) |
 | `results.csv` | appended raw results (gitignored) |
 | `report.md` | last rendered report (gitignored) |
+
+## Join benchmark (seed mode)
+
+`bench/seed_join.sh <release marekvs-server>` joins a fourth node to a local
+3-node RF 3 cluster by bootstrap stream (default and unthrottled) and by seed
+mode with 1% and 30% churn since the backup, and prints join time, bytes
+moved, donor CPU and donor GET p99 for each (`BENCH_KEYS`, default 1 M keys
+of 1000 B). See the script header and docs/backup.md.

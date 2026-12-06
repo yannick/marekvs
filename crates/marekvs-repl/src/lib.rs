@@ -5,6 +5,8 @@
 pub mod ae;
 pub mod mesh;
 pub mod ring;
+pub mod seed;
+mod seed_join;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -170,9 +172,22 @@ const RING_HW_KEY: &[u8] = b"ring:hw";
 /// rather than serving them. Completion = MerkleRootMatch per partition.
 struct RejoinState {
     active: bool,
+    /// Why the node is quarantined. `Seed`: started from a checkpoint (plan
+    /// 02); it shares the quarantine (no stranded-record AE, never serves
+    /// `RequestKeys`, no cold purge) but not the Merkle driver — seed sync
+    /// (`seed_join`) verifies its partitions instead.
+    mode: RejoinMode,
     /// Scope resolved (requires a view with ≥1 Active other member).
     scoped: bool,
     unsynced: HashSet<Pid>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RejoinMode {
+    /// Down longer than gc_grace.
+    Outage,
+    /// Started from a checkpoint.
+    Seed,
 }
 
 /// Rollback repairs for a data directory restored from a backup (plan 01),
@@ -273,6 +288,10 @@ struct JoinGate {
 }
 
 /// Pure gate predicate (unit-tested):
+/// - seed mode (plan 02) holds the gate until it has ended: verified every
+///   partition the node will own, or dropped the unverified ones — whatever
+///   the view, so a seeded node never serves its checkpoint unverified, even
+///   as a sole survivor
 /// - anything pending (bootstrap or rejoin) → not ready
 /// - a rejoin that has not resolved its scope yet holds the gate whenever
 ///   Active others exist (the scope may still turn out non-empty); with no
@@ -280,7 +299,9 @@ struct JoinGate {
 /// - Active others exist → ready only after a sweep against such a view
 /// - only Joining others exist → cold start, ready after the settle window
 /// - alone → ready
+#[allow(clippy::too_many_arguments)] // one predicate over the whole gate state
 fn join_ready(
+    seed_active: bool,
     pending: usize,
     rejoin: usize,
     rejoin_unscoped: bool,
@@ -289,7 +310,7 @@ fn join_ready(
     any_others: bool,
     cold_settled: bool,
 ) -> bool {
-    if pending > 0 || rejoin > 0 {
+    if seed_active || pending > 0 || rejoin > 0 {
         return false;
     }
     if active_others {
@@ -464,7 +485,12 @@ fn valid_message_partition(msg: &PeerMsg) -> bool {
         | PeerMsg::BootstrapChunk { pid, .. }
         | PeerMsg::BootstrapDone { pid, .. }
         | PeerMsg::ColdProofRequest { pid, .. }
-        | PeerMsg::ColdProofResponse { pid, .. } => *pid,
+        | PeerMsg::ColdProofResponse { pid, .. }
+        | PeerMsg::SeedSyncReq { pid, .. }
+        | PeerMsg::SeedDigests { pid, .. }
+        | PeerMsg::SeedRangeReq { pid, .. }
+        | PeerMsg::SeedRangeData { pid, .. }
+        | PeerMsg::SeedSyncAbort { pid, .. } => *pid,
         _ => return true,
     };
     (pid as usize) < marekvs_core::PARTITIONS as usize
@@ -684,6 +710,12 @@ pub struct ReplEngine {
     /// joiners cannot amplify streams at the source (measured 9x
     /// re-streaming feedback loops before this existed).
     streams_served: Mutex<HashMap<(NodeId, Pid), Instant>>,
+    /// Joiner: seed mode (plan 02); inactive unless the store was seeded.
+    seed: Mutex<seed_join::SeedRun>,
+    /// Wakes the seed driver early (an attempt finished or failed).
+    seed_kick: tokio::sync::Notify,
+    /// Donor: seed-sync attempt being served per (peer, pid), for dedup.
+    seed_served: Mutex<seed::Served>,
     /// AE root cache: pid → (root, computed_at). Entries are invalidated by
     /// the commit hook's dirty set; quiescent partitions cost NO scan per
     /// round (previously the whole keyspace was re-hashed every ~5 s —
@@ -727,6 +759,86 @@ impl ReplEngine {
         // A restored data directory is a rollback: repair the replication
         // state it carries before anything below reads it.
         apply_restore_repairs(&store).await;
+        // Seed mode (plan 02): `Store::open` scrubbed `meta` and left
+        // `seed:state`. Probe which partitions hold checkpoint data before
+        // anything can write.
+        let seed_run = {
+            let state = store
+                .run(0, |ctx| {
+                    marekvs_engine::seed::read_state(&ctx.db, &ctx.meta)
+                })
+                .await;
+            match state {
+                None => seed_join::SeedRun::inactive(),
+                Some(_) if standalone_cfg => {
+                    // A configured single node has nobody to verify against:
+                    // its checkpoint is all the data there is (a restore).
+                    tracing::warn!(
+                        "seed on a standalone node: nothing to verify against; the \
+                         checkpoint is served as it is"
+                    );
+                    store
+                        .run(0, |ctx| {
+                            let _ = ctx
+                                .db
+                                .delete(&ctx.meta, marekvs_engine::seed::SEED_STATE_KEY);
+                        })
+                        .await;
+                    seed_join::SeedRun::inactive()
+                }
+                Some(state) => {
+                    // The restored ring high-water mark was scrubbed; peers may
+                    // still hold cursors for this node id from an earlier
+                    // incarnation, so restart the sequence space above any of
+                    // them (wall-clock µs, as the cluster restore does).
+                    let hw = store::now_ms().saturating_mul(1000);
+                    store
+                        .run(0, move |ctx| {
+                            let cur = match ctx.db.get(&ctx.meta, RING_HW_KEY) {
+                                Ok(v) if v.len() == 8 => {
+                                    u64::from_be_bytes(v.as_slice().try_into().unwrap())
+                                }
+                                _ => 0,
+                            };
+                            let _ = ctx.db.put(
+                                &ctx.meta,
+                                RING_HW_KEY,
+                                &cur.max(hw).to_be_bytes(),
+                                Duration::ZERO,
+                            );
+                        })
+                        .await;
+                    let data = seed_join::probe_data_pids(&store).await;
+                    let m = &engine.metrics;
+                    m.seed_active.set(1);
+                    m.seed_restored_bytes.set(state.restored_bytes as i64);
+                    m.seed_checkpoint_age_seconds.set(if state.cut_unix_ms > 0 {
+                        (state.restored_unix_ms.saturating_sub(state.cut_unix_ms) / 1000) as i64
+                    } else {
+                        0
+                    });
+                    tracing::warn!(
+                        source_node = ?state.source_node,
+                        cut_unix_ms = state.cut_unix_ms,
+                        checkpoint_pids = data.len(),
+                        verified = state.verified.len(),
+                        "seed mode: holding the join gate until every partition this node \
+                         will own is verified against a live co-owner"
+                    );
+                    let persisted = state.verified.len();
+                    let run = seed_join::SeedRun::load(state, data, store::now_ms());
+                    if run.verified.len() < persisted {
+                        tracing::warn!(
+                            stale = persisted - run.verified.len(),
+                            "seed: partitions synced more than gc_grace/2 ago (the node was \
+                             down) are verified again"
+                        );
+                    }
+                    run
+                }
+            }
+        };
+        let seeding = seed_run.active;
         // Resume the ring seq space ABOVE anything consumers may have seen
         // from a previous incarnation (see Ring::new_starting_at). The jump
         // covers ops pushed after the last high-water persist.
@@ -824,11 +936,19 @@ impl ReplEngine {
                 ..JoinGate::default()
             }),
             rejoin: Mutex::new(RejoinState {
-                active: rejoin_needed,
+                active: rejoin_needed || seeding,
+                mode: if seeding {
+                    RejoinMode::Seed
+                } else {
+                    RejoinMode::Outage
+                },
                 scoped: false,
                 unsynced: HashSet::new(),
             }),
             streams_served: Mutex::new(HashMap::new()),
+            seed: Mutex::new(seed_run),
+            seed_kick: tokio::sync::Notify::new(),
+            seed_served: Mutex::new(seed::Served::default()),
             ae_roots: Mutex::new(HashMap::new()),
             cold_evidence: Arc::new(Mutex::new(HashMap::new())),
             cold_requests: Arc::new(Mutex::new(ColdProofRequests::new())),
@@ -922,6 +1042,10 @@ impl ReplEngine {
         // 6c. gc_grace rejoin driver (exits immediately when not needed).
         if rejoin_needed {
             repl.clone().spawn_rejoin();
+        }
+        // 6d. Seed sync driver (plan 02).
+        if seeding {
+            repl.clone().spawn_seed_sync();
         }
 
         // 7. Pub/sub cluster fan-out.
@@ -1020,9 +1144,11 @@ impl ReplEngine {
                         .max()
                         .unwrap_or(0) as i64,
                 );
+                let seed_pending = self.seed_pending_count();
+                m.seed_pending_pids.set(seed_pending as i64);
                 m.join_gate_pending_pids.set({
                     let g = self.gate.lock();
-                    (g.bootstrap_pending.len() + g.rejoin_pending.len()) as i64
+                    (g.bootstrap_pending.len() + g.rejoin_pending.len() + seed_pending) as i64
                 });
                 m.interest_entries.set(self.interest.lock().total as i64);
                 let stats = self.cluster.cluster_stats();
@@ -1187,6 +1313,14 @@ impl ReplEngine {
         }
     }
 
+    /// Quarantine (design/05 §gc_grace rejoin, plan 02 seed mode): the
+    /// node's data may be stale past gc_grace, so nothing it holds may reach
+    /// another node until its partitions are verified — not via `RequestKeys`,
+    /// not as an anti-entropy push, not as a read-through answer.
+    fn quarantined(&self) -> bool {
+        self.rejoin.lock().active
+    }
+
     fn req_id(&self) -> u64 {
         self.next_req.fetch_add(1, Ordering::Relaxed)
     }
@@ -1325,7 +1459,10 @@ impl ReplEngine {
                     // Rejoin-scoped pids are being Merkle-synced by the
                     // rejoin driver; bootstrap-streaming them too would
                     // re-copy data the node already has.
-                    || g.rejoin_pending.contains(&pid);
+                    || g.rejoin_pending.contains(&pid)
+                    // Seed partitions are verified by seed sync, or demoted
+                    // (emptied) and then streamed.
+                    || self.seed_holds(pid);
                 let next_attempts = if entry.is_some() { attempts + 1 } else { 0 };
                 (skip, g.resume_pids.contains(&pid), next_attempts)
             };
@@ -1424,7 +1561,7 @@ impl ReplEngine {
         };
         let rejoin_unscoped = {
             let r = self.rejoin.lock();
-            r.active && !r.scoped
+            r.active && r.mode == RejoinMode::Outage && !r.scoped
         };
         let active_others = view
             .members
@@ -1432,6 +1569,7 @@ impl ReplEngine {
             .any(|m| m.node != self_id && m.phase == NodePhase::Active);
         let any_others = view.members.iter().any(|m| m.node != self_id);
         join_ready(
+            self.seed_active(),
             pending,
             rejoin,
             rejoin_unscoped,
@@ -1869,7 +2007,7 @@ impl ReplEngine {
     fn complete_rejoin_pid(&self, pid: Pid) {
         let done = {
             let mut r = self.rejoin.lock();
-            if !r.active {
+            if !r.active || r.mode != RejoinMode::Outage {
                 return;
             }
             r.unsynced.remove(&pid);
@@ -1923,6 +2061,7 @@ impl ReplEngine {
                     if let Some(flow) = self.flows.lock().get_mut(&peer) {
                         flow.clear_inflight();
                     }
+                    self.seed_peer_down(peer).await;
                 }
             }
         });
@@ -2340,10 +2479,27 @@ impl ReplEngine {
                     .metrics
                     .repl_ops_applied_total
                     .inc_by(batch.ops.len() as u64);
-                for op in &batch.ops {
+                // Seed mode: a joiner is no owner, so a batch reaches it only
+                // through a peer's stale view of this node id (its previous
+                // incarnation was a member). The re-ship starts from cursor 0
+                // (the scrub removed `cur:*`) and stops wherever the peer's
+                // view catches up, so it can deliver an old SET without the
+                // DEL that followed it, whose tombstone has long expired: a
+                // live record no owner holds, landing after its partition was
+                // verified. Drop it and ack; anything real is healed by
+                // anti-entropy after Active, like every write during a join.
+                let skip = self.seed_active();
+                if skip {
+                    tracing::debug!(
+                        peer,
+                        n = batch.ops.len(),
+                        "seed mode: replication batch dropped"
+                    );
+                }
+                for op in batch.ops.iter().filter(|_| !skip) {
                     self.apply_op_from(op.clone(), Some(batch.origin)).await;
                 }
-                if batch.implicit_sub {
+                if batch.implicit_sub && !skip {
                     self.register_interest_ops(peer, &batch.ops);
                 }
                 // Ack/persist the seq the batch COVERS (incl. entries the
@@ -2368,6 +2524,23 @@ impl ReplEngine {
                 // Reconnect: the peer's persisted applied-seq is authoritative;
                 // in-flight accounting from the dead connection is void.
                 self.flows.lock().insert(peer, PeerFlow::at(seq));
+            }
+            PeerMsg::Fetch { ikey, .. } | PeerMsg::Check { ikey, .. }
+                if self.quarantined()
+                    || ikey::parse(&ikey).is_some_and(|p| self.seed_unpurged(p.pid)) =>
+            {
+                tracing::debug!(peer, "quarantined: read-through request ignored");
+            }
+            PeerMsg::FetchCollection { userkey, .. }
+                if self.quarantined() || self.seed_unpurged(marekvs_core::pid_of(&userkey)) =>
+            {
+                // A quarantined node (gc_grace rejoin, seed mode) serves
+                // nothing it holds: a peer still holding a view from this
+                // node id's previous incarnation can address it as an owner,
+                // and a reply would put unverified records into that peer's
+                // cache, from where stranded-record AE pushes them to the
+                // owners. Silence makes the peer try the next owner.
+                tracing::debug!(peer, "quarantined: read-through request ignored");
             }
             PeerMsg::Fetch { id, ikey } => {
                 let k = ikey.clone();
@@ -2567,6 +2740,12 @@ impl ReplEngine {
                     self.engine.metrics.ae_scan_failures_total.inc();
                     return;
                 };
+                if self.quarantined() || self.seed_unpurged(pid) {
+                    // Never push what a quarantined node holds (see
+                    // `quarantined`), nor a partition a forced seed finish
+                    // could not purge: only pull what it lacks.
+                    push.clear();
+                }
                 if no_backfill {
                     // Stranded exchange: never GROW the non-owner's cache,
                     // but DO refresh records it already holds (it offered
@@ -2638,7 +2817,10 @@ impl ReplEngine {
                         self.store
                             .run(pid, move |ctx| {
                                 let _g = store::suppress_commit_hook();
-                                store::del_raw(ctx, &ik);
+                                // With the record's node-local derived state:
+                                // a plain delete left a zset member's score
+                                // index entry behind for good.
+                                seed::shed_record(ctx, &ik);
                             })
                             .await;
                         dropped += 1;
@@ -2731,7 +2913,39 @@ impl ReplEngine {
                     g.chunks_applied += 1;
                 }
                 self.engine.metrics.bootstraps_completed_total.inc();
+                self.seed_streamed(pid);
                 self.persist_join_pending().await;
+            }
+            PeerMsg::SeedSyncReq { pid, id } => self.serve_seed_sync(peer, pid, id).await,
+            PeerMsg::SeedRangeReq {
+                pid,
+                id,
+                after,
+                upto,
+            } => self.serve_seed_range(peer, pid, id, after, upto).await,
+            PeerMsg::SeedDigests {
+                pid,
+                id,
+                after,
+                ranges,
+                done,
+            } => {
+                self.on_seed_digests(peer, pid, id, after, ranges, done)
+                    .await
+            }
+            PeerMsg::SeedRangeData {
+                pid,
+                id,
+                after,
+                upto,
+                ops,
+                last,
+            } => {
+                self.on_seed_range_data(peer, pid, id, after, upto, ops, last)
+                    .await
+            }
+            PeerMsg::SeedSyncAbort { pid, id, reason } => {
+                self.on_seed_abort(peer, pid, id, reason).await
             }
             PeerMsg::Publish { channel, payload } => {
                 self.engine.pubsub.publish_local(&channel, &payload);
@@ -3360,8 +3574,8 @@ mod join_gate_tests {
 
     #[test]
     fn pending_work_holds_the_gate() {
-        assert!(!join_ready(1, 0, false, true, true, true, true));
-        assert!(!join_ready(0, 1, false, true, true, true, true));
+        assert!(!join_ready(false, 1, 0, false, true, true, true, true));
+        assert!(!join_ready(false, 0, 1, false, true, true, true, true));
     }
 
     #[test]
@@ -3369,18 +3583,18 @@ mod join_gate_tests {
         // Active others visible but no bootstrap sweep ran against that
         // view yet: the gate must hold (the sweep may still find empty
         // future-owned pids).
-        assert!(!join_ready(0, 0, false, false, true, true, true));
-        assert!(join_ready(0, 0, false, true, true, true, true));
+        assert!(!join_ready(false, 0, 0, false, false, true, true, true));
+        assert!(join_ready(false, 0, 0, false, true, true, true, true));
     }
 
     #[test]
     fn unscoped_rejoin_holds_the_gate_with_active_others() {
         // A gc_grace rejoin whose scope is not yet resolved may still turn
         // out non-empty — the gate must hold while Active others exist.
-        assert!(!join_ready(0, 0, true, true, true, true, true));
+        assert!(!join_ready(false, 0, 0, true, true, true, true, true));
         // Sole survivor: no Active others → the alone/cold rules apply and
         // the rejoin driver stands down after the gate passes.
-        assert!(join_ready(0, 0, true, true, false, false, true));
+        assert!(join_ready(false, 0, 0, true, true, false, false, true));
     }
 
     #[test]
@@ -3388,13 +3602,22 @@ mod join_gate_tests {
         // Others exist but nobody is Active: either a cluster cold start
         // (no data anywhere — ready) or gossip lag (state keys not yet
         // delivered — hold). The settle window separates the two.
-        assert!(!join_ready(0, 0, false, false, false, true, false));
-        assert!(join_ready(0, 0, false, false, false, true, true));
+        assert!(!join_ready(false, 0, 0, false, false, false, true, false));
+        assert!(join_ready(false, 0, 0, false, false, false, true, true));
+    }
+
+    #[test]
+    fn seed_mode_holds_the_gate_in_every_view() {
+        // Unverified checkpoint data must never be served: not in a populated
+        // cluster, not in an all-Joining cohort, not alone.
+        assert!(!join_ready(true, 0, 0, false, true, true, true, true));
+        assert!(!join_ready(true, 0, 0, false, false, false, true, true));
+        assert!(!join_ready(true, 0, 0, false, false, false, false, false));
     }
 
     #[test]
     fn alone_is_ready_immediately() {
-        assert!(join_ready(0, 0, false, false, false, false, false));
+        assert!(join_ready(false, 0, 0, false, false, false, false, false));
     }
 }
 
@@ -3824,6 +4047,8 @@ mod restore_repair_tests {
             started_unix_ms: 2,
             completed_unix_ms: Some(3),
             restore_id: Some("r1".into()),
+            source_node: None,
+            restored_bytes: None,
         };
         std::fs::write(
             marekvs_engine::backup::restore::marker_path(dir),

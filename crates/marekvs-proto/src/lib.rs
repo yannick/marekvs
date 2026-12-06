@@ -68,7 +68,14 @@ pub mod features {
     /// Correlated, generation-bound evidence for node-local cold cleanup.
     /// Legacy Merkle acknowledgements never authorize destructive cleanup.
     pub const COLD_PROOF: u32 = 1 << 1;
-    pub const ALL: u32 = COUNTER_FIELD | COLD_PROOF;
+    /// The peer serves and understands the seed-sync messages
+    /// ([`PeerMsg::SeedSyncReq`] .. [`PeerMsg::SeedSyncAbort`]): a node joining
+    /// from a checkpoint verifies each partition it will own against a live
+    /// co-owner range by range. An older peer cannot decode those variants, so
+    /// a joiner sends them only to peers announcing this bit and streams the
+    /// partition (`BootstrapReq`) from anyone else.
+    pub const SEED_SYNC: u32 = 1 << 2;
+    pub const ALL: u32 = COUNTER_FIELD | COLD_PROOF | SEED_SYNC;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -242,6 +249,67 @@ pub enum PeerMsg {
         nonce: [u8; 24],
         root: u64,
     },
+
+    // --- seed sync (bulk), design/06 §Join from a checkpoint ---
+    // APPEND ONLY. Send only to a peer that advertises features::SEED_SYNC.
+    /// Joiner → donor: describe partition `pid` as key-ordered ranges. `id`
+    /// names this attempt; every reply carries it, so replies to an abandoned
+    /// attempt are recognised and dropped.
+    SeedSyncReq {
+        pid: Pid,
+        id: u64,
+    },
+    /// Donor → joiner: the next ranges of the partition, in key order. The
+    /// first range starts after `after` (empty = the partition start); each
+    /// range ends at, and includes, its `end` internal key; an empty `end`
+    /// is the partition end, so the last range covers whatever the joiner
+    /// holds past the donor's last key. `done` marks the final batch.
+    SeedDigests {
+        pid: Pid,
+        id: u64,
+        after: Vec<u8>,
+        ranges: Vec<SeedRange>,
+        done: bool,
+    },
+    /// Joiner → donor: send the current records of `(after, upto]` (empty
+    /// bounds as in [`PeerMsg::SeedDigests`]).
+    SeedRangeReq {
+        pid: Pid,
+        id: u64,
+        after: Vec<u8>,
+        upto: Vec<u8>,
+    },
+    /// Donor → joiner: every record the donor holds in `(after, upto]`. The
+    /// joiner merges them and deletes its own records in that interval that
+    /// are not among them. A range is answered as consecutive chunks that
+    /// tile it; `last` marks the chunk whose `upto` is the requested one.
+    SeedRangeData {
+        pid: Pid,
+        id: u64,
+        after: Vec<u8>,
+        upto: Vec<u8>,
+        ops: Vec<ReplOp>,
+        last: bool,
+    },
+    /// Donor → joiner: the attempt cannot be served (not an owner, scan
+    /// failure). The joiner retries with another co-owner or gives up on
+    /// seeding the partition.
+    SeedSyncAbort {
+        pid: Pid,
+        id: u64,
+        reason: String,
+    },
+}
+
+/// One range of a [`PeerMsg::SeedDigests`] batch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeedRange {
+    /// Last internal key of the range (inclusive); empty = partition end.
+    pub end: Vec<u8>,
+    /// Records in the range.
+    pub count: u32,
+    /// XOR of the per-record anti-entropy hashes (ikey, hlc, value hash).
+    pub digest: u64,
 }
 
 /// Token identity on the wire (client form is `gen-hlc-node-epoch` hex).
@@ -426,7 +494,7 @@ mod proto_tests {
     fn announced_features_are_implemented() {
         assert_eq!(
             features::ALL,
-            features::COUNTER_FIELD | features::COLD_PROOF,
+            features::COUNTER_FIELD | features::COLD_PROOF | features::SEED_SYNC,
             "a capability bit was added to ALL — confirm the code that honours \
              it landed in the same change"
         );
@@ -456,5 +524,78 @@ mod cold_proof_wire_tests {
             assert_eq!(decoded, message);
             assert_eq!(consumed, bytes.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod seed_sync_wire_tests {
+    use super::*;
+
+    #[test]
+    fn seed_sync_messages_round_trip() {
+        for message in [
+            PeerMsg::SeedSyncReq { pid: 4095, id: 7 },
+            PeerMsg::SeedDigests {
+                pid: 1,
+                id: 7,
+                after: vec![0, 1, b's', 3],
+                ranges: vec![
+                    SeedRange {
+                        end: vec![0, 1, b's', 9],
+                        count: 512,
+                        digest: u64::MAX,
+                    },
+                    SeedRange {
+                        end: Vec::new(),
+                        count: 3,
+                        digest: 1,
+                    },
+                ],
+                done: true,
+            },
+            PeerMsg::SeedRangeReq {
+                pid: 1,
+                id: 7,
+                after: Vec::new(),
+                upto: vec![0, 1, 2],
+            },
+            PeerMsg::SeedRangeData {
+                pid: 1,
+                id: 7,
+                after: Vec::new(),
+                upto: vec![0, 1, 2],
+                ops: vec![ReplOp {
+                    ikey: vec![0, 1, 2],
+                    value: vec![9; 40],
+                }],
+                last: true,
+            },
+            PeerMsg::SeedSyncAbort {
+                pid: 1,
+                id: 7,
+                reason: "not an owner".into(),
+            },
+        ] {
+            let bytes = encode(&message).unwrap();
+            let (decoded, consumed) = decode(&bytes).unwrap().unwrap();
+            assert_eq!(decoded, message);
+            assert_eq!(consumed, bytes.len());
+        }
+    }
+
+    /// The new variants are appended: every existing discriminant keeps its
+    /// encoding, so an older peer still parses everything it parsed before
+    /// (it is never sent the new ones; see `features::SEED_SYNC`).
+    #[test]
+    fn appending_seed_sync_keeps_existing_discriminants() {
+        let bytes = postcard::to_allocvec(&PeerMsg::ColdProofResponse {
+            pid: 0,
+            nonce: [0; 24],
+            root: 0,
+        })
+        .unwrap();
+        assert_eq!(bytes[0], 28, "ColdProofResponse moved");
+        let bytes = postcard::to_allocvec(&PeerMsg::SeedSyncReq { pid: 0, id: 0 }).unwrap();
+        assert_eq!(bytes[0], 29);
     }
 }

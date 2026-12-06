@@ -25,8 +25,9 @@
 #             MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES the deleted key comes
 #             back (the restored tombstones have expired), which is exactly
 #             the failure the refusal prevents.
-#   nodemode  MAREKVS_RESTORE_MODE=node is refused at start (not yet
-#             supported; planned as bootstrap-from-checkpoint).
+#   nodemode  MAREKVS_RESTORE_MODE=node restores one node into the live
+#             cluster as seed mode from its own backup (plan 02; the full
+#             seed scenarios are in tests/seed_cluster.sh).
 #
 # Needs redis-cli and curl. Uses ports 1740x-1743x and a temp directory.
 set -euo pipefail
@@ -249,21 +250,21 @@ scenario_stale() {
 }
 
 scenario_nodemode() {
-  echo "=== nodemode: restoring one node into a live cluster is refused"
+  echo "=== nodemode: one node restored into a live cluster seeds and verifies"
   wipe_all; up_all
+  for k in $(seq 1 50); do r 0 SET "nm:$k" v >/dev/null; done
+  converge "keys on node 1" v 60 r 1 GET nm:50
   backup 1
+  r 0 SET nm:after yes >/dev/null
+  converge "post-backup write on node 1" yes 30 r 1 GET nm:after
   stop 1; rm -rf "$WORK/n1"
-  start 1 MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=node MAREKVS_RESTORE_ID=x
-  local code=0
-  wait "${PIDS[1]}" || code=$?
-  PIDS[1]=""
-  if [ "$code" != 0 ] && grep -q "not yet supported" "$LOGS/$SCEN-n1.log"; then
-    echo "ok: node mode refused (exit $code)"
-  else
-    echo "FAIL: node mode was not refused (exit $code)"; fail=1
-  fi
-  [ -e "$WORK/n1/db/MANIFEST" ] && { echo "FAIL: node mode wrote a database"; fail=1; }
-  true
+  start 1 MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=node
+  ready 1 300; settled 300
+  grep -q "seed: complete" "$LOGS/$SCEN-n1.log" \
+    && echo "ok: node mode seeded from the node's own backup" \
+    || { echo "FAIL: node mode did not seed"; fail=1; }
+  converge "restored keys on node 1" v 10 r 1 GET nm:1
+  converge "post-backup write on node 1" yes 10 r 1 GET nm:after
 }
 
 for s in $SCENARIOS; do SCEN=$s; "scenario_$s"; done

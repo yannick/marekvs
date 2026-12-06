@@ -1758,6 +1758,7 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "libc",
+ "marekvs-cluster",
  "marekvs-core",
  "marekvs-diff",
  "marekvs-resp",

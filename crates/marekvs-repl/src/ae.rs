@@ -29,7 +29,8 @@ pub const BUCKETS: usize = 256;
 /// costs one AE interval; repairing against a fabricated digest corrupts.
 pub type AeResult<T> = Result<T, ScanIncomplete>;
 
-fn entry_hash(ikey: &[u8], hlc: u64, vhash: u64) -> u64 {
+/// Per-record hash folded into bucket digests (and seed range digests).
+pub fn entry_hash(ikey: &[u8], hlc: u64, vhash: u64) -> u64 {
     let mut buf = Vec::with_capacity(ikey.len() + 16);
     buf.extend_from_slice(ikey);
     buf.extend_from_slice(&hlc.to_be_bytes());

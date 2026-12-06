@@ -377,3 +377,90 @@ fn restore_needs_an_id() {
             .allow_expired_tombstones
     );
 }
+
+#[test]
+fn seed_mode_parses_its_knobs_and_needs_no_restore_id() {
+    use super::seed_source::SeedSource;
+    let c = BackupConfig::from_env_with(
+        &env(&[
+            ("MAREKVS_BACKUP_URL", "file:///b"),
+            ("MAREKVS_RESTORE_FROM", "latest"),
+            ("MAREKVS_RESTORE_MODE", "seed"),
+            ("MAREKVS_SEED_SOURCE", "2"),
+            ("MAREKVS_SEED_MAX_AGE_SECS", "600"),
+            ("MAREKVS_SEED_MIN_COVERAGE_PCT", "10"),
+        ]),
+        4,
+    )
+    .unwrap()
+    .unwrap();
+    let r = c.restore.unwrap();
+    assert_eq!(r.mode, RestoreMode::Seed);
+    assert!(r.id.is_empty());
+    let s = r.seed.unwrap();
+    assert_eq!(s.source, SeedSource::Node(2));
+    assert_eq!(s.max_age, Duration::from_secs(600));
+    assert_eq!(s.min_coverage_pct, 10);
+
+    // Defaults.
+    let c = BackupConfig::from_env_with(
+        &env(&[
+            ("MAREKVS_BACKUP_URL", "file:///b"),
+            ("MAREKVS_RESTORE_FROM", "latest"),
+            ("MAREKVS_RESTORE_MODE", "seed"),
+        ]),
+        4,
+    )
+    .unwrap()
+    .unwrap();
+    let s = c.restore.unwrap().seed.unwrap();
+    assert_eq!(s.source, SeedSource::Auto);
+    assert_eq!(s.max_age, Duration::from_secs(86_400));
+    assert_eq!(s.min_coverage_pct, 50);
+
+    // `node` is seed mode from this node's own backups.
+    let c = BackupConfig::from_env_with(
+        &env(&[
+            ("MAREKVS_BACKUP_URL", "file:///b"),
+            ("MAREKVS_RESTORE_FROM", "gen-20261206T000000Z"),
+            ("MAREKVS_RESTORE_MODE", "node"),
+        ]),
+        4,
+    )
+    .unwrap()
+    .unwrap();
+    let r = c.restore.unwrap();
+    assert_eq!(r.mode, RestoreMode::Seed);
+    assert_eq!(r.seed.unwrap().source, SeedSource::SelfNode);
+
+    for bad in [
+        // A generation belongs to one node.
+        vec![
+            ("MAREKVS_RESTORE_FROM", "gen-20261206T000000Z"),
+            ("MAREKVS_RESTORE_MODE", "seed"),
+        ],
+        // `node` means self.
+        vec![
+            ("MAREKVS_RESTORE_FROM", "latest"),
+            ("MAREKVS_RESTORE_MODE", "node"),
+            ("MAREKVS_SEED_SOURCE", "3"),
+        ],
+        vec![
+            ("MAREKVS_RESTORE_FROM", "latest"),
+            ("MAREKVS_RESTORE_MODE", "seed"),
+            ("MAREKVS_SEED_MIN_COVERAGE_PCT", "101"),
+        ],
+        vec![
+            ("MAREKVS_RESTORE_FROM", "latest"),
+            ("MAREKVS_RESTORE_MODE", "seed"),
+            ("MAREKVS_SEED_SOURCE", "node-3"),
+        ],
+    ] {
+        let mut e = vec![("MAREKVS_BACKUP_URL", "file:///b")];
+        e.extend(bad.iter().copied());
+        assert!(
+            BackupConfig::from_env_with(&env(&e), 4).is_err(),
+            "{bad:?} accepted"
+        );
+    }
+}

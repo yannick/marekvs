@@ -150,8 +150,15 @@ async fn run(scratch: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     }
     // Restore start-up mode: download a backup into an empty data directory
     // before the store opens it. Blocking (the S3 client owns its own runtime).
+    let mut seed_restore_failures = 0u64;
     if let Some(cfg) = backup_cfg.clone() {
         if let Some(req) = cfg.restore.clone() {
+            if req.mode == RestoreMode::Seed {
+                tracing::info!(
+                    "MAREKVS_RESTORE_MODE=seed: joining from a backup; every partition is \
+                     verified against a live co-owner before this node serves"
+                );
+            }
             if req.mode == RestoreMode::Cluster {
                 tracing::warn!(
                     "MAREKVS_RESTORE_MODE=cluster: this node will rejoin as an authority. \
@@ -164,9 +171,18 @@ async fn run(scratch: Option<std::path::PathBuf>) -> anyhow::Result<()> {
                 tokio::task::spawn_blocking(move || restore::restore_if_requested(&cfg, &dir))
                     .await??;
             let restored = match &outcome {
-                restore::RestoreOutcome::Restored { generation, .. } => {
+                restore::RestoreOutcome::Restored {
+                    generation,
+                    failed_attempts,
+                    ..
+                } => {
                     tracing::info!(generation, "data directory restored from backup");
+                    seed_restore_failures += u64::from(*failed_attempts);
                     true
+                }
+                restore::RestoreOutcome::SeedFailed { attempts, .. } => {
+                    seed_restore_failures += u64::from(*attempts);
+                    false
                 }
                 _ => false,
             };
@@ -217,6 +233,10 @@ async fn run(scratch: Option<std::path::PathBuf>) -> anyhow::Result<()> {
         }
     }
     let engine = Engine::new(store.clone());
+    engine
+        .metrics
+        .seed_restore_failures_total
+        .inc_by(seed_restore_failures);
     if let Some(cfg) = backup_cfg {
         tracing::info!(
             destination = %cfg.target.describe(),
@@ -310,7 +330,13 @@ async fn run(scratch: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     )
     .await;
 
-    // INFO replication section.
+    // INFO replication: seed mode (plan 02).
+    {
+        let repl = repl.clone();
+        engine.set_replication_info(Arc::new(move || repl.seed_info()));
+    }
+
+    // INFO cluster section.
     {
         let cluster = cluster.clone();
         engine.set_cluster_info(Arc::new(move || {
@@ -344,7 +370,8 @@ async fn run(scratch: Option<std::path::PathBuf>) -> anyhow::Result<()> {
                     .collect(),
                 owned_pids: cluster.owned_pids(),
                 serving: cluster.phase() == NodePhase::Active
-                    && metrics_engine.metrics.rejoin_active.get() == 0,
+                    && metrics_engine.metrics.rejoin_active.get() == 0
+                    && metrics_engine.metrics.seed_active.get() == 0,
             }
         }));
     }
@@ -481,6 +508,21 @@ async fn run(scratch: Option<std::path::PathBuf>) -> anyhow::Result<()> {
                  reads may be empty/stale until anti-entropy converges"
             );
             engine.metrics.join_gate_timeouts_total.inc();
+            // Never go Active as an authority for unverified checkpoint data:
+            // drop it first (empty partitions are what a timeout means).
+            if repl.seed_active()
+                && !repl
+                    .abandon_seed(marekvs_repl::seed::Demotion::Timeout)
+                    .await
+            {
+                // Unverified seed data could not be dropped: going Active
+                // would serve it. Exit instead (the restart resumes seed
+                // mode and retries the drop).
+                anyhow::bail!(
+                    "join gate timeout in seed mode: unverified partitions could not be \
+                     dropped; refusing to go Active"
+                );
+            }
         }
         cluster.set_phase(NodePhase::Active).await;
         // Join complete: clear the crash-resume marker so a later healthy

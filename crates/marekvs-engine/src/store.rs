@@ -450,7 +450,55 @@ impl Store {
         // A restore marker without a database means a restore was interrupted
         // and has not been retried: opening would create an empty database
         // over the partial download.
-        let restored = crate::backup::restore::settle_marker(std::path::Path::new(&cfg.data_dir))?;
+        let data_path = std::path::Path::new(&cfg.data_dir);
+        let restored = crate::backup::restore::settle_marker(data_path)?;
+        // Seed mode (plan 02): the database is somebody's checkpoint, a warm
+        // cache to be verified. Its `meta` family is scrubbed below, before
+        // anything reads it.
+        let mut seed_trigger: Option<crate::seed::SeedTrigger> = None;
+        let restored = match restored {
+            Some(m) if m.mode == crate::backup::restore::RestoreMode::Seed => {
+                if db_dir.join("MANIFEST").exists() && m.completed_unix_ms.is_some() {
+                    seed_trigger = Some(crate::seed::SeedTrigger::Restore {
+                        source_node: m.source_node,
+                        cut_unix_ms: m.source_cut_unix_ms,
+                        restored_bytes: m.restored_bytes,
+                    });
+                } else {
+                    // A seed is only a cache: an interrupted download is
+                    // dropped and the node starts empty rather than refusing
+                    // to start.
+                    tracing::warn!(
+                        generation = m.generation,
+                        "discarding an interrupted seed download: starting empty"
+                    );
+                    if db_dir.exists() {
+                        std::fs::remove_dir_all(&db_dir)?;
+                    }
+                    crate::backup::restore::remove_marker(data_path)?;
+                }
+                None
+            }
+            other => other,
+        };
+        if let Some(adopt) = crate::seed::read_adopt(data_path)? {
+            anyhow::ensure!(
+                restored.is_none() && seed_trigger.is_none(),
+                "{}: {} next to a restore marker; remove one of them",
+                cfg.data_dir,
+                crate::seed::ADOPT_FILE
+            );
+            anyhow::ensure!(
+                db_dir.join("MANIFEST").exists(),
+                "{}: {} is present but {}/ holds no database (no MANIFEST); place the \
+                 copied database there first, or remove {}",
+                cfg.data_dir,
+                crate::seed::ADOPT_FILE,
+                layout::DB_SUBDIR,
+                crate::seed::ADOPT_FILE
+            );
+            seed_trigger = Some(adopt);
+        }
         if let Some(m) = &restored {
             anyhow::ensure!(
                 db_dir.join("MANIFEST").exists() && m.completed_unix_ms.is_some(),
@@ -651,6 +699,28 @@ impl Store {
         };
         let hlc = Arc::new(Hlc::new());
 
+        // Seed scrub: every `meta` key describes the node that wrote it (the
+        // store epoch included), so all of it goes, in one transaction that
+        // also writes `seed:state` — before the epoch is read below, which
+        // then mints a fresh one. A crash before the trigger is removed
+        // repeats this with the same result.
+        if let Some(trigger) = &seed_trigger {
+            let state = trigger.initial_state(
+                now_ms(),
+                crate::seed::dir_bytes(std::path::Path::new(db_dir)),
+            );
+            let scrubbed = crate::seed::scrub_meta(&db, &meta, &state)?;
+            tracing::warn!(
+                trigger = trigger.as_str(),
+                source_node = ?state.source_node,
+                cut_unix_ms = state.cut_unix_ms,
+                bytes = state.restored_bytes,
+                scrubbed_meta_keys = scrubbed,
+                "opening a seed: node state scrubbed; every partition is verified against a \
+                 live co-owner before this node serves"
+            );
+        }
+
         // Store epoch: minted only when absent; persisted in the meta CF so
         // it is stable across restarts of the same data directory.
         const EPOCH_KEY: &[u8] = b"store:epoch";
@@ -683,6 +753,21 @@ impl Store {
                 (epoch, empty)
             }
         };
+        // A seed always gets a new epoch (its meta was scrubbed) and the boot
+        // grant-fence: budget records of the source — this node's earlier
+        // incarnation included — exist only as replicated state on peers.
+        let epoch_fresh = epoch_fresh || seed_trigger.is_some();
+        if let Some(trigger) = &seed_trigger {
+            db.sync_wal()?;
+            match trigger {
+                crate::seed::SeedTrigger::Restore { .. } => {
+                    crate::backup::restore::remove_marker(data_path)?
+                }
+                crate::seed::SeedTrigger::Adopt { .. } => crate::seed::remove_adopt(data_path)?,
+            }
+            // Backup state describes a database this one replaced.
+            crate::backup::catalog::remove_state(data_path)?;
+        }
 
         let mut shards = Vec::with_capacity(cfg.shard_threads);
         let mut shard_handles = Vec::with_capacity(cfg.shard_threads);

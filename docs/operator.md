@@ -76,8 +76,19 @@ The fields, and how the controller reads them:
 | `reclaimPvcs` | `false` | Delete PVCs of scaled-away ordinals once fully replicated again. Default keeps them so a later scale-up resumes from existing data. |
 | `extraEnv` | `{}` | Extra environment for the marekvs container (e.g. `RUST_LOG`). |
 | `backup` | *(unset)* | Online per-node backups ([Backup & restore](../backup/)): `destination` (`s3://...` or `file://...`; the operator appends `/<namespace>/<name>`), `s3.endpoint` / `s3.region` / `s3.pathStyle`, `credentialsSecret` (exposed to the pods via `envFrom`; keys `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`), `intervalSeconds`, `fullIntervalSeconds`, `retainGenerations`. |
-| `restore` | *(unset)* | Whole-cluster recovery: `from` (`latest` or a generation), `mode` (`cluster`, required; `node` is not supported yet), `id` (required, names the recovery) and `allowExpiredTombstones`. Pods that start on an empty volume restore from `backup.destination` first; each node does so once per `id`, so a pod replaced later or a node added by a scale-up starts empty and bootstraps from its peers. Needs `backup`. |
+| `backup.seed` | *(unset)* | Seed mode ([Seeding a node](../backup/#seeding-a-node-from-a-backup)): `enabled`, `maxAgeSeconds`, `minCoveragePercent`, `peerWaitSeconds` (default 600: a pod that sees no `Active` member this long drops its seed and joins empty, so a cluster whose pods all start empty comes up instead of hanging; recover such a cluster with `restore`). A pod that starts on an empty volume downloads the best-covering backup in a `marekvs-seed` init container (no probes during the download), then verifies it against its live peers before it serves. A pod whose volume holds data is unaffected. Ignored while `restore` is set. |
+| `restore` | *(unset)* | Whole-cluster recovery: `from` (`latest` or a generation), `mode` (`cluster`, required), `id` (required, names the recovery) and `allowExpiredTombstones`. Pods that start on an empty volume restore from `backup.destination` first; each node does so once per `id`, so a pod replaced later or a node added by a scale-up starts empty and bootstraps from its peers (or seeds, with `backup.seed`). Remove it once the recovery is done. Needs `backup`. |
 | `serviceAccountName` | *(unset)* | ServiceAccount for the pods, e.g. one annotated for web-identity object-store credentials. |
+
+The startup probe is `/alive` (the process is up); readiness stays on
+`/ready`. A long join, streamed or seeded, therefore holds the pod unready
+instead of being restarted by the startup budget.
+
+To **replace a node** with `backup.seed.enabled`: delete the pod and its PVC;
+the new pod seeds from its own (or the best) backup. To **scale up**, raise
+`nodes`; each new pod seeds when a backup covers at least
+`minCoveragePercent` of its partitions and streams otherwise. Neither works
+without a live cluster: for a whole-cluster recovery use `restore`.
 
 The operator only renders `backup` and `restore` into the pod template; the
 nodes schedule their own backups, so the operator needs neither a RESP client
