@@ -51,7 +51,7 @@ regressions over 10 % fail CI.
   keeps at most 256 KiB of scratch buffer between reads.
 - Replies: the shard job returns the reply; the connection serializes it into
   a per-connection reply buffer and writes it once per burst, so pipelines
-  amortize syscalls in both directions. The buffer keeps up to 64 KiB of
+  amortize syscalls in both directions. The buffer keeps up to 16 KiB of
   capacity between writes; a larger reply's buffer is freed after it is sent.
 
 ```note Zero-copy value pass-through

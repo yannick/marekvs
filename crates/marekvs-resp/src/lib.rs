@@ -245,10 +245,11 @@ fn parse_int(s: &[u8]) -> Result<i64, RespError> {
     Ok(if neg { -val } else { val })
 }
 
-/// Reply buffer capacity a connection keeps between flushes: the size of the
-/// per-connection read buffer. A larger reply grows the buffer for that flush
-/// only; see [`ReplyBuf::reset`].
-pub const REPLY_RETAIN_BYTES: usize = 64 * 1024;
+/// Reply buffer capacity a connection keeps between flushes. Enough for a
+/// burst of pipelined small replies; a larger reply grows the buffer for that
+/// flush only (see [`ReplyBuf::reset`]). Kept small because every idle
+/// connection holds this much: 10k connections pin at most 160 MiB.
+pub const REPLY_RETAIN_BYTES: usize = 16 * 1024;
 
 /// Reply serializer. RESP3-aware with automatic RESP2 downgrades.
 ///
@@ -522,6 +523,21 @@ mod tests {
         assert_eq!(out.buf.capacity(), 0);
         out.int(7);
         assert_eq!(out.as_slice(), b":7\r\n");
+
+        // A 40 KiB reply (capacity grows to 64 KiB) is not kept.
+        out.reset(REPLY_RETAIN_BYTES);
+        out.bulk(&vec![b'y'; 40 * 1024]);
+        out.reset(REPLY_RETAIN_BYTES);
+        assert_eq!(out.buf.capacity(), 0);
+
+        // A burst of small pipelined replies keeps its buffer.
+        for _ in 0..100 {
+            out.bulk(&[b'z'; 100]);
+        }
+        let cap = out.buf.capacity();
+        assert!(cap <= REPLY_RETAIN_BYTES, "capacity {cap}");
+        out.reset(REPLY_RETAIN_BYTES);
+        assert_eq!(out.buf.capacity(), cap);
     }
 
     use super::*;

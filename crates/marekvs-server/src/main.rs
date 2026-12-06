@@ -668,18 +668,19 @@ fn is_batchable(args: &[Vec<u8>]) -> bool {
 }
 
 /// Write everything in `out` to the client and empty it, keeping its
-/// allocation for the next replies (up to [`REPLY_RETAIN_BYTES`]).
+/// allocation for the next write unless it grew past `max_retain`.
 async fn write_reply(
     engine: &Engine,
     socket: &mut TcpStream,
     out: &mut ReplyBuf,
+    max_retain: usize,
 ) -> std::io::Result<()> {
     engine
         .metrics
         .net_output_bytes_total
         .inc_by(out.len() as u64);
     socket.write_all(out.as_slice()).await?;
-    out.reset(REPLY_RETAIN_BYTES);
+    out.reset(max_retain);
     Ok(())
 }
 
@@ -690,8 +691,6 @@ async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> an
     sess.authenticated = engine.requirepass.read().is_empty();
     let mut parser = RespParser::new();
     let mut out = ReplyBuf::new(false);
-    // Pub/sub frames get their own buffer, kept across messages like `out`.
-    let mut push = ReplyBuf::new(false);
     let mut buf = vec![0u8; 64 * 1024];
 
     loop {
@@ -714,7 +713,7 @@ async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> an
                         Ok(None) => break,
                         Err(e) => {
                             out.error(&format!("ERR Protocol error: {e:?}"));
-                            write_reply(&engine, &mut socket, &mut out).await?;
+                            write_reply(&engine, &mut socket, &mut out, REPLY_RETAIN_BYTES).await?;
                             return Ok(());
                         }
                     }
@@ -729,7 +728,7 @@ async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> an
                     if !batchable {
                         engine.dispatch(&mut sess, args, &mut out).await;
                         if sess.should_close {
-                            write_reply(&engine, &mut socket, &mut out).await?;
+                            write_reply(&engine, &mut socket, &mut out, REPLY_RETAIN_BYTES).await?;
                             return Ok(());
                         }
                         continue;
@@ -772,11 +771,13 @@ async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> an
                     }
                 }
                 if !out.is_empty() {
-                    write_reply(&engine, &mut socket, &mut out).await?;
+                    write_reply(&engine, &mut socket, &mut out, REPLY_RETAIN_BYTES).await?;
                 }
             }
             Some(msg) = push_rx.recv() => {
-                push.resp3 = sess.resp3;
+                // Built per message and not retained: most connections never
+                // subscribe, and an idle one should not pin a second buffer.
+                let mut push = ReplyBuf::new(sess.resp3);
                 match &msg.pattern {
                     None => {
                         push.push(3);
@@ -792,7 +793,7 @@ async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> an
                         push.bulk(&msg.payload);
                     }
                 }
-                write_reply(&engine, &mut socket, &mut push).await?;
+                write_reply(&engine, &mut socket, &mut push, 0).await?;
             }
         }
     }

@@ -43,7 +43,7 @@ Verified per release by the benchmark plan below; regressions >10 % fail CI.
 - Replies: the shard job returns a `Reply` (a bulk reply owns its `Vec`);
   the connection serializes it into a per-connection reply buffer and
   writes the buffer once per burst of pipelined commands. The buffer keeps
-  its capacity between flushes up to 64 KiB (`REPLY_RETAIN_BYTES`) instead
+  its capacity between flushes up to 16 KiB (`REPLY_RETAIN_BYTES`) instead
   of regrowing from empty for every flush.
 - After parsing, a GET hit on a flushed, cached 100-byte value makes 7 heap
   allocations (11 before plan 06; `crates/marekvs-engine/tests/read_allocs.rs`
