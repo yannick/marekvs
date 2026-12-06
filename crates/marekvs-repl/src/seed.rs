@@ -32,8 +32,10 @@
 //! The donor's own copy is authoritative for the same reason a stream
 //! bootstrap's is.
 
-use std::collections::{BTreeMap, HashSet};
-use std::time::Instant;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use marekvs_core::envelope::Envelope;
 use marekvs_core::ikey::{self, Pid, Tag};
@@ -61,6 +63,108 @@ pub const RANGE_CHUNK_RECORDS: usize = 256;
 /// Payload bytes per `SeedRangeData` chunk, under the 8 MiB frame limit with
 /// room to spare (the same cap replication batches use).
 pub const RANGE_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Payload a seed message may carry: the frame limit less room for the
+/// envelope and postcard framing.
+pub const MAX_SEED_PAYLOAD: usize = marekvs_proto::MAX_FRAME - 64 * 1024;
+/// Bytes of range ends per `SeedDigests` message (keys can be long).
+pub const DIGEST_BATCH_BYTES: usize = 1024 * 1024;
+/// `SeedSyncAbort` reason for a record or range key no frame can carry: the
+/// joiner streams that partition instead of retrying.
+pub const OVERSIZED: &str = "oversized record";
+/// How long a donor remembers the attempt it serves per (peer, pid).
+pub const SERVED_WINDOW: Duration = Duration::from_secs(600);
+
+/// A `SeedRangeData` chunk too large for one frame (a single record, given
+/// [`range_chunk`]'s cap).
+pub fn oversized(ops: &[ReplOp]) -> bool {
+    ops.iter()
+        .map(|o| o.ikey.len() + o.value.len())
+        .sum::<usize>()
+        > MAX_SEED_PAYLOAD
+}
+
+fn range_bytes(r: &SeedRange) -> usize {
+    r.end.len() + 16
+}
+
+/// A digest range whose end key alone no frame can carry.
+pub fn range_oversized(r: &SeedRange) -> bool {
+    range_bytes(r) > MAX_SEED_PAYLOAD
+}
+
+/// A pending digest batch is due to be sent.
+pub fn batch_full(batch: &[SeedRange]) -> bool {
+    batch.len() >= DIGEST_BATCH_RANGES
+        || batch.iter().map(range_bytes).sum::<usize>() >= DIGEST_BATCH_BYTES
+}
+
+/// Donor-side dedup of seed syncs per (peer, pid). The joiner mints a new
+/// attempt id per retry; a newer attempt supersedes the one being served, so
+/// retries never pile full-partition scans onto the heavy lane.
+#[derive(Default)]
+pub struct Served {
+    map: HashMap<(NodeId, Pid), (u64, Instant)>,
+}
+
+impl Served {
+    pub fn prune(&mut self, now: Instant) {
+        self.map
+            .retain(|_, (_, t)| now.saturating_duration_since(*t) < SERVED_WINDOW);
+    }
+
+    /// Start serving attempt `id`; false when it is already being served.
+    pub fn begin(&mut self, peer: NodeId, pid: Pid, id: u64, now: Instant) -> bool {
+        self.prune(now);
+        if self.map.get(&(peer, pid)).is_some_and(|(i, _)| *i == id) {
+            return false;
+        }
+        self.map.insert((peer, pid), (id, now));
+        true
+    }
+
+    /// Attempt `id` has not been superseded (an attempt nobody remembers
+    /// any more counts as current).
+    pub fn is_current(&self, peer: NodeId, pid: Pid, id: u64) -> bool {
+        self.map.get(&(peer, pid)).is_none_or(|(i, _)| *i == id)
+    }
+}
+
+/// Joiner-side fence between the seed driver and queued shard jobs: a
+/// range's records are applied only while the attempt that requested them is
+/// still the partition's armed attempt. Demotion, rescoping and finishing
+/// disarm the partition before they touch it, and shard jobs run in order, so
+/// a `replace_range` queued behind a demotion's range delete applies nothing.
+#[derive(Clone)]
+pub struct PidFence(Arc<Vec<AtomicU64>>);
+
+impl Default for PidFence {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PidFence {
+    pub fn new() -> PidFence {
+        PidFence(Arc::new(
+            (0..marekvs_core::PARTITIONS)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        ))
+    }
+
+    pub fn arm(&self, pid: Pid, id: u64) {
+        self.0[pid as usize].store(id, Ordering::SeqCst);
+    }
+
+    pub fn disarm(&self, pid: Pid) {
+        self.0[pid as usize].store(0, Ordering::SeqCst);
+    }
+
+    pub fn admits(&self, pid: Pid, id: u64) -> bool {
+        id != 0 && self.0[pid as usize].load(Ordering::SeqCst) == id
+    }
+}
 
 /// Anti-entropy entry hash of one stored record (same as `ae`).
 pub fn record_hash(k: &[u8], v: &[u8]) -> u64 {
@@ -197,11 +301,16 @@ pub fn range_chunk(
             if is_index(k) {
                 return true;
             }
-            if ops.len() == RANGE_CHUNK_RECORDS || bytes >= RANGE_CHUNK_BYTES {
+            let size = k.len() + v.len();
+            // A record never joins a chunk it would push past the cap, so
+            // one larger than a frame comes alone (see `oversized`).
+            if ops.len() == RANGE_CHUNK_RECORDS
+                || (!ops.is_empty() && bytes + size > RANGE_CHUNK_BYTES)
+            {
                 last = false;
                 return false;
             }
-            bytes += k.len() + v.len();
+            bytes += size;
             ops.push(ReplOp {
                 ikey: k.to_vec(),
                 value: v.to_vec(),
@@ -364,6 +473,10 @@ pub enum Demotion {
     Timeout,
     /// No Active peer for `MAREKVS_SEED_PEER_WAIT_SECS`.
     PeerWait,
+    /// `MAREKVS_SEED_DEADLINE_SECS` expired.
+    Deadline,
+    /// A record or key too large for a seed message.
+    Oversized,
 }
 
 impl Demotion {
@@ -373,6 +486,8 @@ impl Demotion {
             Demotion::Retries => "retries",
             Demotion::Timeout => "timeout",
             Demotion::PeerWait => "peer_wait",
+            Demotion::Deadline => "deadline",
+            Demotion::Oversized => "oversized",
         }
     }
 }
@@ -398,7 +513,6 @@ mod tests {
     use super::*;
     use marekvs_core::envelope::{Envelope, RecordType};
     use marekvs_engine::store::{Store, StoreConfig};
-    use std::sync::Arc;
 
     fn open(dir: &std::path::Path) -> Arc<Store> {
         Store::open(&StoreConfig {
@@ -712,5 +826,105 @@ mod tests {
         assert_eq!(donors(&[(1, None), (2, Some(COUNTER_FIELD))]), Some(vec![]));
         assert_eq!(donors(&[(1, Some(0)), (2, Some(COUNTER_FIELD))]), None);
         assert_eq!(donors(&[]), Some(vec![]));
+    }
+
+    #[test]
+    fn donor_dedup_is_per_peer_and_partition_and_a_retry_supersedes() {
+        let t = Instant::now();
+        let mut s = Served::default();
+        assert!(s.begin(1, 9, 100, t), "first request is served");
+        assert!(
+            !s.begin(1, 9, 100, t),
+            "the same attempt twice is a duplicate"
+        );
+        assert!(s.is_current(1, 9, 100));
+        // A retry (new attempt id) supersedes the running serve.
+        assert!(s.begin(1, 9, 101, t));
+        assert!(!s.is_current(1, 9, 100), "the stale serve must stop");
+        assert!(s.is_current(1, 9, 101));
+        // Other peers and partitions are independent.
+        assert!(s.begin(2, 9, 100, t));
+        assert!(s.begin(1, 10, 100, t));
+        assert!(s.is_current(1, 9, 101));
+        // Entries expire after the window; an unknown attempt counts as
+        // current (range requests of an attempt whose entry expired).
+        let later = t + SERVED_WINDOW + Duration::from_secs(1);
+        s.prune(later);
+        assert!(s.is_current(1, 9, 100));
+    }
+
+    #[test]
+    fn the_fence_admits_only_the_armed_attempt() {
+        let f = PidFence::new();
+        assert!(!f.admits(9, 5), "nothing armed");
+        f.arm(9, 5);
+        assert!(f.admits(9, 5));
+        assert!(!f.admits(9, 6), "another attempt");
+        assert!(!f.admits(10, 5), "another partition");
+        f.disarm(9);
+        assert!(
+            !f.admits(9, 5),
+            "a demoted or dropped attempt applies nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_record_comes_alone_and_is_flagged() {
+        let d = tempfile::tempdir().unwrap();
+        let s = open(d.path());
+        let big = vec![b'x'; MAX_SEED_PAYLOAD + 1];
+        for i in 0..3u32 {
+            let v = if i == 1 { big.clone() } else { b"v".to_vec() };
+            s.run(PID, move |ctx| store::put_raw(ctx, &key(i), &value(1, &v)))
+                .await;
+        }
+        let (ops, last) = s
+            .run(PID, move |ctx| range_chunk(ctx, PID, &key(0), &[]))
+            .await
+            .unwrap();
+        assert!(!last);
+        assert_eq!(
+            ops.len(),
+            1,
+            "an oversized record is never batched with others"
+        );
+        assert!(oversized(&ops));
+        let (ops, _) = s
+            .run(PID, move |ctx| range_chunk(ctx, PID, &[], &key(0)))
+            .await
+            .unwrap();
+        assert!(!oversized(&ops));
+        // A small record is not batched with a following oversized one.
+        let (ops, last) = s
+            .run(PID, move |ctx| range_chunk(ctx, PID, &[], &[]))
+            .await
+            .unwrap();
+        assert!(!last);
+        assert_eq!(ops.len(), 1);
+        assert!(!oversized(&ops));
+    }
+
+    #[test]
+    fn digest_batches_are_bounded_by_bytes() {
+        let small = SeedRange {
+            end: vec![0; 20],
+            count: 32,
+            digest: 1,
+        };
+        let large = SeedRange {
+            end: vec![0; DIGEST_BATCH_BYTES],
+            count: 1,
+            digest: 1,
+        };
+        assert!(!batch_full(&vec![small.clone(); 10]));
+        assert!(batch_full(&vec![small.clone(); DIGEST_BATCH_RANGES]));
+        assert!(batch_full(std::slice::from_ref(&large)));
+        assert!(!range_oversized(&small));
+        let huge = SeedRange {
+            end: vec![0; MAX_SEED_PAYLOAD + 1],
+            count: 1,
+            digest: 1,
+        };
+        assert!(range_oversized(&huge));
     }
 }

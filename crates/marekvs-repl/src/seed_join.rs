@@ -21,7 +21,7 @@
 //!    the node will not own is range-deleted, `seed:state` is removed and the
 //!    gate may open.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -45,8 +45,6 @@ const SEED_SYNC_IDLE: Duration = Duration::from_secs(120);
 const PER_DONOR_INFLIGHT: usize = 2;
 /// Verified-partition bitmap persisted at most this often.
 const PERSIST_EVERY: Duration = Duration::from_secs(5);
-/// How long the donor remembers an attempt id it served (dedup window).
-const SERVED_WINDOW: Duration = Duration::from_secs(600);
 
 fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -73,6 +71,16 @@ fn peer_wait() -> Duration {
     *V.get_or_init(|| Duration::from_secs(env_u64("MAREKVS_SEED_PEER_WAIT_SECS", 0)))
 }
 
+/// `MAREKVS_SEED_DEADLINE_SECS` (default 7200, 0 = none): how long seed mode
+/// may hold the join gate. On expiry every unverified partition is dropped
+/// and streamed, so a seed that cannot finish (no donor, a stuck peer) turns
+/// into an ordinary join instead of holding the node forever: the startup
+/// probe is `/alive` and would never restart it.
+fn deadline() -> Duration {
+    static V: OnceLock<Duration> = OnceLock::new();
+    *V.get_or_init(|| Duration::from_secs(env_u64("MAREKVS_SEED_DEADLINE_SECS", 7200)))
+}
+
 /// Donor side: `MAREKVS_SEED_SYNC_RATE_MB` (default 256 MiB/s, 0 =
 /// unlimited) over bytes read by seed scans.
 pub(crate) fn seed_sync_rate_bytes_per_sec() -> u64 {
@@ -96,11 +104,22 @@ pub(crate) struct SeedRun {
     pub active: bool,
     /// Source, cut and restore time (its `verified` field is unused here).
     pub info: SeedState,
-    /// Partitions that held checkpoint data at start and were not demoted.
+    /// Partitions holding data that is not known to be in sync: checkpoint
+    /// data, or a partition whose sync went stale. Removed by demotion.
     pub data_pids: BTreeSet<Pid>,
-    pub verified: BTreeSet<Pid>,
+    /// Partitions in sync with a live co-owner, with the Unix ms of that sync
+    /// (verification or stream completion). Seed mode applies no
+    /// replication, so a sync older than [`max_sync_age_ms`] is stale.
+    pub verified: BTreeMap<Pid, u64>,
+    /// The subset of `verified` that was streamed rather than verified. In
+    /// this process it is treated like any streamed partition of an ordinary
+    /// join (not re-checked for age); after a restart its age counts.
+    pub streamed: BTreeSet<Pid>,
     pub inflight: HashMap<Pid, Attempt>,
     pub failures: HashMap<Pid, u32>,
+    /// Partitions whose demotion (range delete) failed: still held, retried
+    /// every round, never synced or streamed until it succeeds.
+    pub demote_retry: BTreeMap<Pid, Demotion>,
     /// Last computed scope: future-owned, checkpoint data, not verified.
     pub pending: BTreeSet<Pid>,
     /// A scope was computed against a view with an Active other member.
@@ -108,6 +127,20 @@ pub(crate) struct SeedRun {
     pub dirty: bool,
     pub last_persist: Instant,
     pub no_peer_since: Option<Instant>,
+    pub started: Instant,
+    /// Unowned partitions a forced finish could not purge. Outlives seed mode:
+    /// they are never pushed by anti-entropy nor served, and the purge is
+    /// retried until it succeeds.
+    pub unpurged: BTreeSet<Pid>,
+    pub fence: seed::PidFence,
+}
+
+/// A partition synced longer ago than this is synced again before the node
+/// serves it: half of gc_grace, so a delete the node missed after the sync
+/// (seed mode drops replication) still has a live tombstone on the owners for
+/// at least gc_grace/2 after the node goes Active, for anti-entropy to bring.
+pub(crate) fn max_sync_age_ms() -> u64 {
+    store::gc_grace().as_millis() as u64 / 2
 }
 
 impl SeedRun {
@@ -122,51 +155,154 @@ impl SeedRun {
                 verified: Vec::new(),
             },
             data_pids: BTreeSet::new(),
-            verified: BTreeSet::new(),
+            verified: BTreeMap::new(),
+            streamed: BTreeSet::new(),
             inflight: HashMap::new(),
             failures: HashMap::new(),
+            demote_retry: BTreeMap::new(),
             pending: BTreeSet::new(),
             scoped: false,
             dirty: false,
             last_persist: Instant::now(),
             no_peer_since: None,
+            started: Instant::now(),
+            unpurged: BTreeSet::new(),
+            fence: seed::PidFence::new(),
         }
     }
 
     /// Seed mode for `state`, with `data_pids` the partitions holding data.
-    pub fn load(state: SeedState, data_pids: BTreeSet<Pid>) -> SeedRun {
+    /// Partitions synced too long ago (a crash left the node down) are
+    /// unverified again.
+    pub fn load(state: SeedState, data_pids: BTreeSet<Pid>, now_ms: u64) -> SeedRun {
         let verified = state.verified.iter().copied().collect();
-        SeedRun {
+        let mut run = SeedRun {
             active: true,
             info: state,
             data_pids,
             verified,
             ..SeedRun::inactive()
-        }
+        };
+        run.evict_stale(now_ms, max_sync_age_ms(), true);
+        run
     }
 
-    /// `pid` still holds unverified checkpoint data: it must be neither
+    /// `pid` holds data not known to be in sync: it must be neither
     /// bootstrapped by stream nor served.
     pub fn holds(&self, pid: Pid) -> bool {
-        self.active && self.data_pids.contains(&pid) && !self.verified.contains(&pid)
+        self.active && self.data_pids.contains(&pid) && !self.verified.contains_key(&pid)
+    }
+
+    /// Syncs older than `max_age_ms` are stale: their partitions hold data
+    /// again that must be verified. Streamed partitions count only with
+    /// `streamed_too` (at load: the node was down). Returns how many went
+    /// stale.
+    pub fn evict_stale(&mut self, now_ms: u64, max_age_ms: u64, streamed_too: bool) -> usize {
+        let stale: Vec<Pid> = self
+            .verified
+            .iter()
+            .filter(|(p, _)| streamed_too || !self.streamed.contains(p))
+            .filter(|(_, t)| now_ms.saturating_sub(**t) > max_age_ms)
+            .map(|(p, _)| *p)
+            .collect();
+        for pid in &stale {
+            self.verified.remove(pid);
+            self.streamed.remove(pid);
+            self.data_pids.insert(*pid);
+        }
+        if !stale.is_empty() {
+            self.dirty = true;
+        }
+        stale.len()
     }
 
     /// Recompute the scope against the future-owned set.
-    pub fn rescope(&mut self, future: &HashSet<Pid>) {
+    pub fn rescope(&mut self, future: &HashSet<Pid>, now_ms: u64, max_age_ms: u64) {
+        let stale = self.evict_stale(now_ms, max_age_ms, false);
+        if stale > 0 {
+            tracing::debug!(
+                partitions = stale,
+                "seed: partitions verified more than gc_grace/2 ago are verified again"
+            );
+        }
         self.pending = self
             .data_pids
             .iter()
-            .filter(|p| future.contains(p) && !self.verified.contains(p))
+            .filter(|p| {
+                future.contains(p)
+                    && !self.verified.contains_key(p)
+                    && !self.demote_retry.contains_key(p)
+            })
             .copied()
             .collect();
-        let pending = &self.pending;
-        self.inflight.retain(|p, _| pending.contains(p));
+        let dropped: Vec<Pid> = self
+            .inflight
+            .keys()
+            .filter(|p| !self.pending.contains(p))
+            .copied()
+            .collect();
+        for pid in dropped {
+            self.end_attempt(pid);
+        }
         self.scoped = true;
+    }
+
+    pub fn start_attempt(&mut self, pid: Pid, a: Attempt) {
+        self.fence.arm(pid, a.id);
+        self.inflight.insert(pid, a);
+    }
+
+    /// Every path that ends an attempt goes through here, so its queued
+    /// range data can no longer apply.
+    pub fn end_attempt(&mut self, pid: Pid) -> Option<Attempt> {
+        self.fence.disarm(pid);
+        self.inflight.remove(&pid)
+    }
+
+    pub fn end_all_attempts(&mut self) {
+        let pids: Vec<Pid> = self.inflight.keys().copied().collect();
+        for pid in pids {
+            self.end_attempt(pid);
+        }
+    }
+
+    /// Future-owned partitions that still hold unsynced data, or whose
+    /// demotion is still being retried: seed mode cannot end.
+    pub fn blocking(&self, future: &HashSet<Pid>) -> Vec<Pid> {
+        let mut out: Vec<Pid> = future.iter().filter(|p| self.holds(**p)).copied().collect();
+        out.extend(self.demote_retry.keys().copied());
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The time the node's future-owned data is in sync as of: the oldest
+    /// sync among them (`now_ms` when there is none). Written to
+    /// `alive:last` when seed mode ends, so a crash before the first
+    /// heartbeat is measured against it by the gc_grace rejoin rule.
+    pub fn in_sync_since(&self, future: &HashSet<Pid>, now_ms: u64) -> u64 {
+        self.verified
+            .iter()
+            .filter(|(p, _)| future.contains(p))
+            .map(|(_, t)| *t)
+            .min()
+            .unwrap_or(now_ms)
+            .min(now_ms)
+    }
+
+    /// A partition finished streaming while seed mode is active: it is in
+    /// sync as of now, like a verified one.
+    pub fn mark_streamed(&mut self, pid: Pid, now_ms: u64) {
+        if self.active && !self.data_pids.contains(&pid) {
+            self.verified.insert(pid, now_ms);
+            self.streamed.insert(pid);
+            self.dirty = true;
+        }
     }
 
     fn state_bytes(&self) -> Vec<u8> {
         SeedState {
-            verified: self.verified.iter().copied().collect(),
+            verified: self.verified.iter().map(|(p, t)| (*p, *t)).collect(),
             ..self.info.clone()
         }
         .encode()
@@ -231,10 +367,17 @@ impl ReplEngine {
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                     _ = self.seed_kick.notified() => {}
                 }
-                if !self.seed.lock().active {
-                    return;
-                }
-                if self.seed_round().await {
+                let (active, unpurged) = {
+                    let s = self.seed.lock();
+                    (s.active, !s.unpurged.is_empty())
+                };
+                if active {
+                    self.seed_round().await;
+                } else if unpurged {
+                    // A forced finish left unowned partitions behind.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    self.retry_unpurged().await;
+                } else {
                     return;
                 }
             }
@@ -245,6 +388,27 @@ impl ReplEngine {
     async fn seed_round(&self) -> bool {
         let view = self.cluster.view();
         let self_id = self.store.node_id;
+        let limit = deadline();
+        if !limit.is_zero() && self.seed.lock().started.elapsed() >= limit {
+            tracing::error!(
+                deadline_secs = limit.as_secs(),
+                "seed: MAREKVS_SEED_DEADLINE_SECS expired; dropping every unverified \
+                 partition and streaming it instead"
+            );
+            return self.abandon_seed(Demotion::Deadline).await;
+        }
+        // Demotions whose range delete failed: retry before anything else.
+        let retry: Vec<(Pid, Demotion)> = self
+            .seed
+            .lock()
+            .demote_retry
+            .iter()
+            .map(|(p, w)| (*p, *w))
+            .collect();
+        let mut demoted = false;
+        for (pid, why) in retry {
+            demoted |= self.demote_seed_pid(pid, why).await;
+        }
         let active_others = view
             .members
             .iter()
@@ -257,13 +421,14 @@ impl ReplEngine {
                 .get_or_insert_with(Instant::now);
             let wait = peer_wait();
             if !wait.is_zero() && since.elapsed() >= wait {
-                tracing::warn!(
+                tracing::error!(
                     waited_secs = wait.as_secs(),
-                    "seed: no Active peer within MAREKVS_SEED_PEER_WAIT_SECS; dropping the \
-                     unverified seed and starting empty"
+                    "seed: no Active member within MAREKVS_SEED_PEER_WAIT_SECS: a seed is \
+                     only verified against a live cluster, so it is DROPPED and this node \
+                     starts empty. To recover a whole cluster from backups, restore it in \
+                     cluster mode (MAREKVS_RESTORE_MODE=cluster) instead"
                 );
-                self.abandon_seed(Demotion::PeerWait).await;
-                return true;
+                return self.abandon_seed(Demotion::PeerWait).await;
             }
             return false;
         }
@@ -286,7 +451,7 @@ impl ReplEngine {
         let (pending, mut per_donor, mut inflight) = {
             let mut s = self.seed.lock();
             let first = !s.scoped;
-            s.rescope(&future);
+            s.rescope(&future, store::now_ms(), max_sync_age_ms());
             if first {
                 tracing::info!(
                     pending = s.pending.len(),
@@ -313,19 +478,23 @@ impl ReplEngine {
             .set(self.seed_pending_count() as i64);
 
         let connected: HashSet<NodeId> = self.mesh.connected_peers().into_iter().collect();
-        let mut demoted = false;
         for pid in pending {
             if inflight >= parallel() {
                 break;
             }
-            let co: Vec<(NodeId, Option<u32>)> = self
-                .cluster
-                .future_co_owners(pid)
+            // Donors are the partition's CURRENT Active owners: they hold
+            // the authoritative copy now (with replicas_n = 1 the joiner's
+            // future co-owner set is empty, and the current owner is the
+            // only copy), and a donor refuses a partition it does not own.
+            let co: Vec<(NodeId, Option<u32>)> = view
+                .owners(pid, self.cluster.replicas_n)
                 .into_iter()
                 .filter(|o| {
-                    view.members
-                        .iter()
-                        .any(|m| m.node == *o && m.phase == NodePhase::Active)
+                    *o != self_id
+                        && view
+                            .members
+                            .iter()
+                            .any(|m| m.node == *o && m.phase == NodePhase::Active)
                 })
                 .map(|o| {
                     let f = connected
@@ -341,8 +510,7 @@ impl ReplEngine {
                         pid,
                         "seed: no co-owner supports seed sync; streaming the partition instead"
                     );
-                    self.demote_seed_pid(pid, Demotion::NoDonor).await;
-                    demoted = true;
+                    demoted |= self.demote_seed_pid(pid, Demotion::NoDonor).await;
                     continue;
                 }
                 Some(c) => c,
@@ -356,10 +524,7 @@ impl ReplEngine {
             }
             let donor = free[(self.pseudo_rand() % free.len() as u64) as usize];
             let id = self.req_id();
-            self.seed
-                .lock()
-                .inflight
-                .insert(pid, Attempt::new(id, donor));
+            self.seed.lock().start_attempt(pid, Attempt::new(id, donor));
             if self
                 .mesh
                 .send_bulk(donor, PeerMsg::SeedSyncReq { pid, id })
@@ -368,7 +533,7 @@ impl ReplEngine {
                 *per_donor.entry(donor).or_default() += 1;
                 inflight += 1;
             } else {
-                self.seed.lock().inflight.remove(&pid);
+                self.seed.lock().end_attempt(pid);
             }
         }
         if demoted {
@@ -412,37 +577,61 @@ impl ReplEngine {
             .await;
     }
 
-    /// Give up seeding `pid`: drop its checkpoint data so the stream bootstrap
-    /// treats it as an empty partition. The caller re-runs the bootstrap sweep.
-    async fn demote_seed_pid(&self, pid: Pid, why: Demotion) {
+    /// Give up seeding `pid`: drop its data so the stream bootstrap treats it
+    /// as an empty partition. True when the partition was dropped (the
+    /// caller re-runs the bootstrap sweep). When the range delete fails the
+    /// partition stays held — never streamed over, synced or served — and the
+    /// demotion is retried every round.
+    async fn demote_seed_pid(&self, pid: Pid, why: Demotion) -> bool {
         {
             let mut s = self.seed.lock();
-            s.inflight.remove(&pid);
+            // Disarm first: shard jobs run in order, so range data queued
+            // after this point applies nothing (see `PidFence`).
+            s.end_attempt(pid);
             s.failures.remove(&pid);
             s.pending.remove(&pid);
-            if !s.data_pids.remove(&pid) {
-                return;
+            if !s.data_pids.contains(&pid) {
+                s.demote_retry.remove(&pid);
+                return false;
             }
-            s.dirty = true;
         }
         let r = self
             .store
             .run(pid, move |ctx| store::delete_partition_range(ctx, pid))
             .await;
         if let Err(e) = r {
-            tracing::error!(pid, error = %e, "seed: dropping a demoted partition failed");
+            tracing::error!(
+                pid,
+                error = %e,
+                "seed: dropping a demoted partition failed; it stays out of service and \
+                 the drop is retried"
+            );
+            self.seed.lock().demote_retry.insert(pid, why);
+            return false;
         }
+        {
+            let mut s = self.seed.lock();
+            s.data_pids.remove(&pid);
+            s.verified.remove(&pid);
+            s.streamed.remove(&pid);
+            s.demote_retry.remove(&pid);
+            s.dirty = true;
+        }
+        // A partition streamed earlier and then gone stale was marked done;
+        // it must be streamed again.
+        self.gate.lock().bootstrap_done.remove(&pid);
         self.engine
             .metrics
             .seed_demoted_pids_total
             .with_label_values(&[why.as_str()])
             .inc();
+        true
     }
 
     async fn seed_attempt_failed(&self, pid: Pid, why: &str) {
         let (demote, attempts) = {
             let mut s = self.seed.lock();
-            let Some(a) = s.inflight.remove(&pid) else {
+            let Some(a) = s.end_attempt(pid) else {
                 return;
             };
             let n = s.failures.entry(pid).or_insert(0);
@@ -463,9 +652,10 @@ impl ReplEngine {
                 attempts,
                 "seed: giving up on the seed for this partition"
             );
-            self.demote_seed_pid(pid, Demotion::Retries).await;
-            let view = self.cluster.view();
-            self.request_bootstraps(&view).await;
+            if self.demote_seed_pid(pid, Demotion::Retries).await {
+                let view = self.cluster.view();
+                self.request_bootstraps(&view).await;
+            }
         }
     }
 
@@ -478,9 +668,9 @@ impl ReplEngine {
         {
             return;
         }
-        let a = s.inflight.remove(&pid).unwrap();
+        let a = s.end_attempt(pid).unwrap();
         s.failures.remove(&pid);
-        s.verified.insert(pid);
+        s.verified.insert(pid, store::now_ms());
         s.pending.remove(&pid);
         s.dirty = true;
         drop(s);
@@ -494,40 +684,48 @@ impl ReplEngine {
     }
 
     /// End seed mode: purge every partition this node will not own, then
-    /// drop `seed:state`. When a purge fails: without `force`, return false
-    /// (seed mode continues and the driver retries next round); with `force`,
-    /// end seed mode anyway but keep the quarantine for this process, so the
-    /// leftover is never offered to the owners by stranded-record AE.
+    /// drop `seed:state`. One future-owned snapshot is used throughout.
+    /// Without `force`, refuse (false; the driver retries) while any
+    /// future-owned partition holds unsynced data, a sync went stale, a
+    /// demotion is pending, or a purge fails. With `force` (after
+    /// [`abandon_seed`] dropped everything unsynced) always end; unowned
+    /// partitions that could not be purged are kept out of anti-entropy and
+    /// read-through and retried in the background, and the quarantine is
+    /// lifted so the node can serve once Active.
     async fn finish_seed(&self, force: bool) -> bool {
         let future: HashSet<Pid> = self.cluster.future_owned_pids().into_iter().collect();
+        if !force {
+            let mut s = self.seed.lock();
+            if s.evict_stale(store::now_ms(), max_sync_age_ms(), false) > 0 {
+                return false;
+            }
+            let blocking = s.blocking(&future);
+            if !blocking.is_empty() {
+                tracing::debug!(
+                    partitions = blocking.len(),
+                    "seed: not finishing, future-owned partitions are not in sync"
+                );
+                return false;
+            }
+        }
         let mut purged = 0u64;
-        let mut failed = false;
+        let mut failed: BTreeSet<Pid> = BTreeSet::new();
         for pid in 0..marekvs_core::PARTITIONS as Pid {
             if future.contains(&pid) {
                 continue;
             }
-            let r = self
-                .store
-                .run(pid, move |ctx| -> anyhow::Result<bool> {
-                    if !store::partition_has_data(ctx, pid)? {
-                        return Ok(false);
-                    }
-                    store::delete_partition_range(ctx, pid)?;
-                    Ok(true)
-                })
-                .await;
-            match r {
+            self.seed.lock().end_attempt(pid);
+            match self.purge_unowned(pid).await {
                 Ok(true) => purged += 1,
                 Ok(false) => {}
                 Err(e) => {
                     // An unowned partition we could not drop may hold deleted
-                    // keys whose tombstones are gone, which stranded-record AE
-                    // would push to the owners.
+                    // keys whose tombstones are gone.
                     tracing::warn!(pid, error = %e, "seed: purge of an unowned partition failed");
                     if !force {
                         return false;
                     }
-                    failed = true;
+                    failed.insert(pid);
                 }
             }
         }
@@ -540,8 +738,19 @@ impl ReplEngine {
             let data = self.store.data.clone();
             let _ = tokio::task::spawn_blocking(move || db.excise_covered(&data)).await;
         }
+        // `alive:last` (only written while Active) is set to when the data is
+        // in sync as of, BEFORE `seed:state` goes: a crash after this point
+        // restarts as a returning member, and the gc_grace rejoin rule then
+        // measures the downtime from the oldest sync, not from now.
+        let since = self.seed.lock().in_sync_since(&future, store::now_ms());
         self.store
-            .run(0, |ctx| {
+            .run(0, move |ctx| {
+                let _ = ctx.db.put(
+                    &ctx.meta,
+                    crate::ALIVE_LAST_KEY,
+                    &since.to_be_bytes(),
+                    Duration::ZERO,
+                );
                 let _ = ctx.db.delete(&ctx.meta, SEED_STATE_KEY);
             })
             .await;
@@ -550,20 +759,24 @@ impl ReplEngine {
         let (verified, source) = {
             let mut s = self.seed.lock();
             s.active = false;
-            s.inflight.clear();
+            s.end_all_attempts();
             s.pending.clear();
+            s.unpurged = failed.clone();
             (s.verified.len(), s.info.source_node)
         };
-        if failed {
-            tracing::error!(
-                "seed: ended with an unowned partition not purged; stranded-record \
-                 anti-entropy and cold purge stay off until this process restarts"
-            );
-        } else {
+        {
             let mut r = self.rejoin.lock();
             if r.mode == crate::RejoinMode::Seed {
                 r.active = false;
             }
+        }
+        if !failed.is_empty() {
+            tracing::error!(
+                partitions = failed.len(),
+                "seed: ended with unowned partitions not purged; they are never pushed or \
+                 served, and the purge is retried"
+            );
+            self.seed_kick.notify_one();
         }
         let m = &self.engine.metrics;
         m.seed_active.set(0);
@@ -577,28 +790,77 @@ impl ReplEngine {
         true
     }
 
-    /// Drop every unverified seed partition and end seed mode. Used when the
-    /// join times out (`MAREKVS_JOIN_TIMEOUT_SECS`) and when no peer appears
-    /// (`MAREKVS_SEED_PEER_WAIT_SECS`): the node may then go Active with
-    /// empty partitions, never with unverified ones.
-    pub async fn abandon_seed(&self, why: Demotion) {
-        let pids: Vec<Pid> = {
-            let s = self.seed.lock();
-            if !s.active {
-                return;
+    async fn purge_unowned(&self, pid: Pid) -> anyhow::Result<bool> {
+        self.store
+            .run(pid, move |ctx| -> anyhow::Result<bool> {
+                if !store::partition_has_data(ctx, pid)? {
+                    return Ok(false);
+                }
+                store::delete_partition_range(ctx, pid)?;
+                Ok(true)
+            })
+            .await
+    }
+
+    async fn retry_unpurged(&self) {
+        let pids: Vec<Pid> = self.seed.lock().unpurged.iter().copied().collect();
+        for pid in pids {
+            match self.purge_unowned(pid).await {
+                Ok(_) => {
+                    self.seed.lock().unpurged.remove(&pid);
+                    tracing::info!(pid, "seed: leftover unowned partition purged");
+                }
+                Err(e) => tracing::warn!(pid, error = %e, "seed: purge retry failed"),
             }
+        }
+    }
+
+    /// An unowned partition a forced seed finish could not purge: never
+    /// pushed by anti-entropy, never served.
+    pub(crate) fn seed_unpurged(&self, pid: Pid) -> bool {
+        self.seed.lock().unpurged.contains(&pid)
+    }
+
+    /// A partition finished streaming (`BootstrapDone`).
+    pub(crate) fn seed_streamed(&self, pid: Pid) {
+        self.seed.lock().mark_streamed(pid, store::now_ms());
+    }
+
+    /// Drop every partition not in sync (unverified, or synced too long ago)
+    /// and end seed mode. Used when the join times out, the seed deadline
+    /// expires, or no peer appears: the node may then go Active with empty
+    /// partitions (streamed afterwards), never with unsynced ones. False when
+    /// a drop failed: seed mode then stays on (the gate held) and the caller
+    /// must not make the node Active.
+    pub async fn abandon_seed(&self, why: Demotion) -> bool {
+        let pids: Vec<Pid> = {
+            let mut s = self.seed.lock();
+            if !s.active {
+                return true;
+            }
+            s.evict_stale(store::now_ms(), max_sync_age_ms(), false);
             s.data_pids
                 .iter()
-                .filter(|p| !s.verified.contains(p))
+                .filter(|p| !s.verified.contains_key(p))
                 .copied()
                 .collect()
         };
         for pid in pids {
             self.demote_seed_pid(pid, why).await;
         }
-        self.finish_seed(true).await;
+        if !self.seed.lock().demote_retry.is_empty() {
+            tracing::error!(
+                "seed: could not drop every unverified partition; the node stays Joining"
+            );
+            return false;
+        }
+        // Request the streams while seed mode still holds the gate: once it
+        // ends, the gate sees only what is pending, and partitions requested
+        // after that point would let it open on empty partitions.
         let view = self.cluster.view();
         self.request_bootstraps(&view).await;
+        self.finish_seed(true).await;
+        true
     }
 
     /// The connection to `peer` went down: its attempts will never finish.
@@ -734,10 +996,13 @@ impl ReplEngine {
         ops: Vec<ReplOp>,
         last: bool,
     ) {
-        let check = {
+        let (check, fence) = {
             let mut s = self.seed.lock();
+            let fence = s.fence.clone();
             match s.inflight.get_mut(&pid) {
-                Some(a) if a.id == id && a.donor == peer => a.take_chunk(&after, &upto, last),
+                Some(a) if a.id == id && a.donor == peer => {
+                    (a.take_chunk(&after, &upto, last), fence)
+                }
                 _ => return,
             }
         };
@@ -766,11 +1031,19 @@ impl ReplEngine {
         let r = self
             .store
             .run(pid, move |ctx| {
-                seed::replace_range(ctx, pid, &after, &upto, &ops, peer)
+                // Checked on the shard thread: a demotion or rescope that
+                // ended this attempt after the check above has already
+                // disarmed it, and its range delete runs before or after
+                // this job, never interleaved.
+                if !fence.admits(pid, id) {
+                    return Ok(None);
+                }
+                seed::replace_range(ctx, pid, &after, &upto, &ops, peer).map(Some)
             })
             .await;
         match r {
-            Ok(shed) => {
+            Ok(None) => return,
+            Ok(Some(shed)) => {
                 let m = &self.engine.metrics;
                 m.seed_sync_pulled_records_total.inc_by(records);
                 m.seed_sync_pulled_bytes_total.inc_by(bytes);
@@ -792,10 +1065,24 @@ impl ReplEngine {
             .inflight
             .get(&pid)
             .is_some_and(|a| a.id == id && a.donor == peer);
-        if ours {
-            self.seed_attempt_failed(pid, &format!("donor refused: {reason}"))
-                .await;
+        if !ours {
+            return;
         }
+        if reason == seed::OVERSIZED {
+            // No retry can carry it: stream the partition instead.
+            tracing::warn!(
+                pid,
+                peer,
+                "seed: a record is too large for seed sync; streaming"
+            );
+            if self.demote_seed_pid(pid, Demotion::Oversized).await {
+                let view = self.cluster.view();
+                self.request_bootstraps(&view).await;
+            }
+            return;
+        }
+        self.seed_attempt_failed(pid, &format!("donor refused: {reason}"))
+            .await;
     }
 
     // ---- donor handlers ---------------------------------------------------
@@ -831,14 +1118,8 @@ impl ReplEngine {
             self.seed_abort(peer, pid, id, why).await;
             return;
         }
-        {
-            let now = Instant::now();
-            let mut served = self.seed_served.lock();
-            served.retain(|_, (_, t)| now.duration_since(*t) < SERVED_WINDOW);
-            if served.get(&(peer, pid)).is_some_and(|(i, _)| *i == id) {
-                return; // duplicate
-            }
-            served.insert((peer, pid), (id, now));
+        if !self.seed_served.lock().begin(peer, pid, id, Instant::now()) {
+            return; // duplicate
         }
         let rate = seed_sync_rate_bytes_per_sec();
         let started = Instant::now();
@@ -848,6 +1129,10 @@ impl ReplEngine {
         let mut batch: Vec<SeedRange> = Vec::new();
         let mut total_ranges = 0usize;
         loop {
+            if !self.seed_served.lock().is_current(peer, pid, id) {
+                tracing::debug!(pid, peer, "seed digests superseded by a newer attempt");
+                return;
+            }
             let from = after.clone();
             let r = self
                 .store
@@ -866,10 +1151,14 @@ impl ReplEngine {
                 .metrics
                 .seed_sync_scanned_bytes_total
                 .inc_by(bytes);
+            if ranges.iter().any(seed::range_oversized) {
+                self.seed_abort(peer, pid, id, seed::OVERSIZED).await;
+                return;
+            }
             after = ranges.last().map(|r| r.end.clone()).unwrap_or_default();
             total_ranges += ranges.len();
             batch.extend(ranges);
-            if done || batch.len() >= seed::DIGEST_BATCH_RANGES {
+            if done || seed::batch_full(&batch) {
                 let msg = PeerMsg::SeedDigests {
                     pid,
                     id,
@@ -913,6 +1202,9 @@ impl ReplEngine {
         let mut read = 0u64;
         let mut cursor = after;
         loop {
+            if !self.seed_served.lock().is_current(peer, pid, id) {
+                return; // superseded by a newer attempt
+            }
             let (from, to) = (cursor.clone(), upto.clone());
             let r = self
                 .store
@@ -923,6 +1215,10 @@ impl ReplEngine {
                 self.seed_abort(peer, pid, id, "scan incomplete").await;
                 return;
             };
+            if seed::oversized(&ops) {
+                self.seed_abort(peer, pid, id, seed::OVERSIZED).await;
+                return;
+            }
             let bytes: u64 = ops
                 .iter()
                 .map(|o| (o.ikey.len() + o.value.len()) as u64)
@@ -950,5 +1246,113 @@ impl ReplEngine {
             }
             pace(rate, read, started).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIN: u64 = 60_000;
+
+    fn state(verified: Vec<(u16, u64)>) -> SeedState {
+        SeedState {
+            source_node: Some(1),
+            cut_unix_ms: 0,
+            restored_unix_ms: 0,
+            restored_bytes: 0,
+            verified,
+        }
+    }
+
+    fn future(p: &[Pid]) -> HashSet<Pid> {
+        p.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_stale_verification_is_verified_again() {
+        // Partition 1 verified 10 min ago, partition 2 an hour ago, with a
+        // 30-minute bound: 2 holds data again and is pending.
+        let now = 100 * MIN;
+        let mut r = SeedRun::load(
+            state(vec![(1, now - 10 * MIN), (2, now - 60 * MIN)]),
+            [1, 2, 3].into(),
+            0, // load-time eviction is covered below
+        );
+        r.verified.insert(2, now - 60 * MIN);
+        r.rescope(&future(&[1, 2, 3]), now, 30 * MIN);
+        assert!(!r.holds(1));
+        assert!(r.holds(2), "a stale sync is not trusted");
+        assert_eq!(r.pending, [2, 3].into());
+        assert!(r.dirty);
+    }
+
+    #[test]
+    fn load_unverifies_syncs_that_aged_while_the_node_was_down() {
+        let now = store::now_ms();
+        let old = now - max_sync_age_ms() - 1;
+        let r = SeedRun::load(state(vec![(1, now), (2, old)]), [1].into(), now);
+        assert!(!r.holds(1));
+        assert!(
+            r.holds(2),
+            "partition 2 was synced, then the node stayed down"
+        );
+    }
+
+    #[test]
+    fn seed_mode_cannot_end_while_a_future_partition_is_unsynced() {
+        let mut r = SeedRun::load(state(vec![(1, 0)]), [1, 2].into(), 0);
+        // Scope computed against a view where 2 was not future-owned...
+        r.rescope(&future(&[1]), 0, u64::MAX);
+        assert!(r.pending.is_empty());
+        // ...then the view changed: 2 is future-owned and unverified.
+        assert_eq!(r.blocking(&future(&[1, 2])), vec![2]);
+        assert!(r.blocking(&future(&[1])).is_empty());
+        r.demote_retry.insert(5, Demotion::Retries);
+        assert_eq!(r.blocking(&future(&[1])), vec![5]);
+    }
+
+    #[test]
+    fn a_demotion_being_retried_is_held_but_not_synced() {
+        let mut r = SeedRun::load(state(vec![]), [4].into(), 0);
+        r.demote_retry.insert(4, Demotion::NoDonor);
+        r.rescope(&future(&[4]), 0, u64::MAX);
+        assert!(r.pending.is_empty());
+        assert!(r.holds(4));
+    }
+
+    #[test]
+    fn in_sync_since_is_the_oldest_future_sync() {
+        let mut r = SeedRun::load(state(vec![(1, 500), (2, 300), (9, 100)]), [].into(), 0);
+        assert_eq!(r.in_sync_since(&future(&[1, 2]), 1000), 300);
+        assert_eq!(r.in_sync_since(&future(&[]), 1000), 1000);
+        r.mark_streamed(3, 200);
+        assert_eq!(r.in_sync_since(&future(&[1, 2, 3]), 1000), 200);
+        // A streamed partition is not re-checked in this process (it is an
+        // ordinary join's partition) but is after a restart.
+        assert_eq!(
+            r.evict_stale(10_000, 1000, false),
+            3,
+            "1, 2 and 9 went stale"
+        );
+        assert!(r.verified.contains_key(&3));
+        assert_eq!(r.evict_stale(10_000, 1000, true), 1);
+        assert!(r.holds(3));
+    }
+
+    #[test]
+    fn ending_an_attempt_disarms_its_fence() {
+        let mut r = SeedRun::load(state(vec![]), [7].into(), 0);
+        r.start_attempt(7, Attempt::new(42, 1));
+        assert!(r.fence.admits(7, 42));
+        r.rescope(&future(&[]), 0, u64::MAX);
+        assert!(r.inflight.is_empty());
+        assert!(
+            !r.fence.admits(7, 42),
+            "a rescoped-away attempt applies nothing"
+        );
+        r.start_attempt(7, Attempt::new(43, 1));
+        r.end_all_attempts();
+        assert!(!r.fence.admits(7, 43));
     }
 }

@@ -510,9 +510,18 @@ async fn run(scratch: Option<std::path::PathBuf>) -> anyhow::Result<()> {
             engine.metrics.join_gate_timeouts_total.inc();
             // Never go Active as an authority for unverified checkpoint data:
             // drop it first (empty partitions are what a timeout means).
-            if repl.seed_active() {
-                repl.abandon_seed(marekvs_repl::seed::Demotion::Timeout)
-                    .await;
+            if repl.seed_active()
+                && !repl
+                    .abandon_seed(marekvs_repl::seed::Demotion::Timeout)
+                    .await
+            {
+                // Unverified seed data could not be dropped: going Active
+                // would serve it. Exit instead (the restart resumes seed
+                // mode and retries the drop).
+                anyhow::bail!(
+                    "join gate timeout in seed mode: unverified partitions could not be \
+                     dropped; refusing to go Active"
+                );
             }
         }
         cluster.set_phase(NodePhase::Active).await;

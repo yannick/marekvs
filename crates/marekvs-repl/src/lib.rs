@@ -714,8 +714,8 @@ pub struct ReplEngine {
     seed: Mutex<seed_join::SeedRun>,
     /// Wakes the seed driver early (an attempt finished or failed).
     seed_kick: tokio::sync::Notify,
-    /// Donor: seed-sync attempt last served per (peer, pid), for dedup.
-    seed_served: Mutex<HashMap<(NodeId, Pid), (u64, Instant)>>,
+    /// Donor: seed-sync attempt being served per (peer, pid), for dedup.
+    seed_served: Mutex<seed::Served>,
     /// AE root cache: pid → (root, computed_at). Entries are invalidated by
     /// the commit hook's dirty set; quiescent partitions cost NO scan per
     /// round (previously the whole keyspace was re-hashed every ~5 s —
@@ -825,7 +825,16 @@ impl ReplEngine {
                         "seed mode: holding the join gate until every partition this node \
                          will own is verified against a live co-owner"
                     );
-                    seed_join::SeedRun::load(state, data)
+                    let persisted = state.verified.len();
+                    let run = seed_join::SeedRun::load(state, data, store::now_ms());
+                    if run.verified.len() < persisted {
+                        tracing::warn!(
+                            stale = persisted - run.verified.len(),
+                            "seed: partitions synced more than gc_grace/2 ago (the node was \
+                             down) are verified again"
+                        );
+                    }
+                    run
                 }
             }
         };
@@ -939,7 +948,7 @@ impl ReplEngine {
             streams_served: Mutex::new(HashMap::new()),
             seed: Mutex::new(seed_run),
             seed_kick: tokio::sync::Notify::new(),
-            seed_served: Mutex::new(HashMap::new()),
+            seed_served: Mutex::new(seed::Served::default()),
             ae_roots: Mutex::new(HashMap::new()),
             cold_evidence: Arc::new(Mutex::new(HashMap::new())),
             cold_requests: Arc::new(Mutex::new(ColdProofRequests::new())),
@@ -2516,8 +2525,14 @@ impl ReplEngine {
                 // in-flight accounting from the dead connection is void.
                 self.flows.lock().insert(peer, PeerFlow::at(seq));
             }
-            PeerMsg::Fetch { .. } | PeerMsg::FetchCollection { .. } | PeerMsg::Check { .. }
-                if self.quarantined() =>
+            PeerMsg::Fetch { ikey, .. } | PeerMsg::Check { ikey, .. }
+                if self.quarantined()
+                    || ikey::parse(&ikey).is_some_and(|p| self.seed_unpurged(p.pid)) =>
+            {
+                tracing::debug!(peer, "quarantined: read-through request ignored");
+            }
+            PeerMsg::FetchCollection { userkey, .. }
+                if self.quarantined() || self.seed_unpurged(marekvs_core::pid_of(&userkey)) =>
             {
                 // A quarantined node (gc_grace rejoin, seed mode) serves
                 // nothing it holds: a peer still holding a view from this
@@ -2725,9 +2740,10 @@ impl ReplEngine {
                     self.engine.metrics.ae_scan_failures_total.inc();
                     return;
                 };
-                if self.quarantined() {
+                if self.quarantined() || self.seed_unpurged(pid) {
                     // Never push what a quarantined node holds (see
-                    // `quarantined`): only pull what it lacks.
+                    // `quarantined`), nor a partition a forced seed finish
+                    // could not purge: only pull what it lacks.
                     push.clear();
                 }
                 if no_backfill {
@@ -2897,6 +2913,7 @@ impl ReplEngine {
                     g.chunks_applied += 1;
                 }
                 self.engine.metrics.bootstraps_completed_total.inc();
+                self.seed_streamed(pid);
                 self.persist_join_pending().await;
             }
             PeerMsg::SeedSyncReq { pid, id } => self.serve_seed_sync(peer, pid, id).await,
