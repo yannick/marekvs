@@ -614,26 +614,31 @@ async fn close_storage(engine: &Arc<Engine>) {
     // Refuse client writes first so the flush this close is about is not racing
     // a fresh stream of commits. Peers, AE and bootstrap are already handled by
     // the Leaving phase and the ring drain above.
+    // `shutting_down`, not `write_stopped`: the disk guard owns the latter
+    // and clears it within 2 s whenever the disk is below low water.
     engine
-        .write_stopped
+        .shutting_down
         .store(true, std::sync::atomic::Ordering::Relaxed);
 
-    let secs = env_or("MAREKVS_CLOSE_TIMEOUT_SECS", "30")
-        .parse::<u64>()
-        .unwrap_or(30);
+    let budget = marekvs_engine::store::close_timeout();
+    let secs = budget.as_secs();
     let store = engine.store.clone();
     let started = std::time::Instant::now();
-    // spawn_blocking: DB::close parks on the flush queue and joins the ondaDB
-    // worker threads, which must not happen on a runtime worker.
-    let close = tokio::task::spawn_blocking(move || store.db.close());
-    match tokio::time::timeout(Duration::from_secs(secs), close).await {
+    // spawn_blocking: Store::close waits for an in-flight reclaim call (a
+    // compact_range ondaDB's close would not wait for), then DB::close parks
+    // on the flush queue and joins the ondaDB worker threads — none of which
+    // may happen on a runtime worker. The outer timeout bounds the two
+    // together; a reclaim call still running at the deadline means the
+    // database is left open and the WAL replays at the next start.
+    let close = tokio::task::spawn_blocking(move || store.close(budget));
+    match tokio::time::timeout(budget, close).await {
         Ok(Ok(Ok(()))) => {
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "storage closed"
             )
         }
-        Ok(Ok(Err(e))) => tracing::error!(?e, "storage close failed; exiting anyway"),
+        Ok(Ok(Err(e))) => tracing::error!(%e, "storage close failed; exiting anyway"),
         Ok(Err(e)) => tracing::error!(%e, "storage close task panicked; exiting anyway"),
         Err(_) => tracing::warn!(
             timeout_secs = secs,
