@@ -123,6 +123,28 @@ pub struct BackupSpec {
     /// MAREKVS_BACKUP_RETAIN_GENERATIONS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retain_generations: Option<i32>,
+    /// Join from a backup instead of streaming every partition from the
+    /// peers: a pod that starts on an empty volume first downloads the best
+    /// matching backup in an init container, then verifies every partition it
+    /// will own against a live co-owner before it serves (docs/backup.md,
+    /// "Seeding a node"). Ignored while `restore` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<SeedSpec>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SeedSpec {
+    /// Off unless true.
+    #[serde(default)]
+    pub enabled: bool,
+    /// MAREKVS_SEED_MAX_AGE_SECS: older backups are not used (default 86400).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_seconds: Option<i64>,
+    /// MAREKVS_SEED_MIN_COVERAGE_PCT: below this estimated share of the
+    /// node's future partitions the pod starts empty (default 50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_coverage_percent: Option<i32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -143,9 +165,9 @@ pub struct BackupS3Spec {
 pub struct RestoreSpec {
     /// `latest` or a generation name (`gen-20261206T120000Z`).
     pub from: String,
-    /// `cluster`: every node restored together. Restoring one node into a
-    /// live cluster (`node`) is not supported yet and is refused by the
-    /// nodes; a replaced node bootstraps from its peers instead.
+    /// `cluster`: every node restored together. To restore one node into a
+    /// live cluster use `backup.seed` instead (a node replaced on an empty
+    /// volume then seeds from its own backup or a peer's and verifies it).
     pub mode: String,
     /// Names this recovery (1-64 of `[A-Za-z0-9._-]`, e.g. the date). Each
     /// node runs a given id once; use a new id for a new recovery.

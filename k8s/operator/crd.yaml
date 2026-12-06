@@ -121,6 +121,32 @@ spec:
                         nullable: true
                         type: string
                     type: object
+                  seed:
+                    description: |-
+                      Join from a backup instead of streaming every partition from the
+                      peers: a pod that starts on an empty volume first downloads the best
+                      matching backup in an init container, then verifies every partition it
+                      will own against a live co-owner before it serves (docs/backup.md,
+                      "Seeding a node"). Ignored while `restore` is set.
+                    nullable: true
+                    properties:
+                      enabled:
+                        default: false
+                        description: Off unless true.
+                        type: boolean
+                      maxAgeSeconds:
+                        description: 'MAREKVS_SEED_MAX_AGE_SECS: older backups are not used (default 86400).'
+                        format: int64
+                        nullable: true
+                        type: integer
+                      minCoveragePercent:
+                        description: |-
+                          MAREKVS_SEED_MIN_COVERAGE_PCT: below this estimated share of the
+                          node's future partitions the pod starts empty (default 50).
+                        format: int32
+                        nullable: true
+                        type: integer
+                    type: object
                 required:
                 - destination
                 type: object
@@ -210,9 +236,9 @@ spec:
                     type: string
                   mode:
                     description: |-
-                      `cluster`: every node restored together. Restoring one node into a
-                      live cluster (`node`) is not supported yet and is refused by the
-                      nodes; a replaced node bootstraps from its peers instead.
+                      `cluster`: every node restored together. To restore one node into a
+                      live cluster use `backup.seed` instead (a node replaced on an empty
+                      volume then seeds from its own backup or a peer's and verifies it).
                     type: string
                 required:
                 - from

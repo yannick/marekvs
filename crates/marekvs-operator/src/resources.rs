@@ -62,6 +62,38 @@ pub fn statefulset(cr: &MarekvsCluster, replicas: i32, partition: i32) -> Statef
         .clone()
         .unwrap_or_else(|| "1Gi".into());
     let cpu = spec.resources.cpu.clone().unwrap_or_else(|| "500m".into());
+    // Seeding (plan 02): the download runs in an init container, without
+    // probes, and leaves `restore.pending` (mode seed) for the server, whose
+    // `Store::open` scrubs the node state the checkpoint carries. A cluster
+    // restore takes precedence.
+    let seed_init = spec
+        .backup
+        .as_ref()
+        .and_then(|b| b.seed.as_ref().filter(|s| s.enabled))
+        .filter(|_| spec.restore.is_none())
+        .map(|s| {
+            let mut init_env = env.clone();
+            let mut push = |k: &str, v: String| init_env.push(json!({"name": k, "value": v}));
+            push("MAREKVS_RESTORE_FROM", "latest".into());
+            push("MAREKVS_RESTORE_MODE", "seed".into());
+            push("MAREKVS_RESTORE_ONLY", "true".into());
+            if let Some(v) = s.max_age_seconds {
+                push("MAREKVS_SEED_MAX_AGE_SECS", v.max(0).to_string());
+            }
+            if let Some(v) = s.min_coverage_percent {
+                push("MAREKVS_SEED_MIN_COVERAGE_PCT", v.clamp(0, 100).to_string());
+            }
+            json!({
+                "name": "marekvs-seed",
+                "image": spec.image,
+                "env": init_env,
+                "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+                "resources": {
+                    "requests": {"cpu": cpu, "memory": memory},
+                    "limits": {"memory": memory},
+                },
+            })
+        });
     let mut pvc_spec = json!({
         "accessModes": ["ReadWriteOnce"],
         "resources": {"requests": {"storage": spec.storage.size}},
@@ -132,8 +164,12 @@ pub fn statefulset(cr: &MarekvsCluster, replicas: i32, partition: i32) -> Statef
                             "limits": {"memory": memory},
                         },
                         "lifecycle": {"preStop": {"httpGet": {"port": "metrics", "path": "/drain"}}},
+                        // Startup gates liveness only. On `/alive`, a join that
+                        // takes longer than the probe budget (a large
+                        // bootstrap, a seed sync) is no longer restarted;
+                        // readiness still holds traffic until it is done.
                         "startupProbe": {
-                            "httpGet": {"port": "metrics", "path": "/ready"},
+                            "httpGet": {"port": "metrics", "path": "/alive"},
                             "failureThreshold": 180, "periodSeconds": 2,
                         },
                         "readinessProbe": {
@@ -160,6 +196,12 @@ pub fn statefulset(cr: &MarekvsCluster, replicas: i32, partition: i32) -> Statef
         .and_then(|b| b.credentials_secret.as_ref())
     {
         pod["containers"][0]["envFrom"] = json!([{"secretRef": {"name": secret}}]);
+    }
+    if let Some(mut init) = seed_init {
+        if let Some(from) = pod["containers"][0].get("envFrom").cloned() {
+            init["envFrom"] = from;
+        }
+        pod["initContainers"] = json!([init]);
     }
     if let Some(sa) = &spec.service_account_name {
         pod["serviceAccountName"] = json!(sa);
@@ -343,6 +385,7 @@ mod tests {
             interval_seconds: Some(3600),
             full_interval_seconds: Some(86400),
             retain_generations: Some(3),
+            seed: None,
         });
         c.spec.restore = Some(crate::types::RestoreSpec {
             from: "latest".into(),
@@ -382,6 +425,109 @@ mod tests {
             allow_expired_tombstones: None,
         });
         assert!(!env_of(&statefulset(&c, 3, 0)).contains_key("MAREKVS_RESTORE_FROM"));
+    }
+
+    #[test]
+    fn statefulset_renders_a_seed_init_container() {
+        let mut c = cr();
+        c.spec.backup = Some(BackupSpec {
+            destination: "s3://bkt".into(),
+            credentials_secret: Some("mkv-backup".into()),
+            seed: Some(crate::types::SeedSpec {
+                enabled: true,
+                max_age_seconds: Some(3600),
+                min_coverage_percent: Some(30),
+            }),
+            ..Default::default()
+        });
+        let sts = statefulset(&c, 3, 0);
+        let pod = sts.spec.unwrap().template.spec.unwrap();
+        let init = &pod.init_containers.as_ref().unwrap()[0];
+        assert_eq!(init.name, "marekvs-seed");
+        assert_eq!(init.image.as_deref(), Some("marekvs:test"));
+        let env: std::collections::BTreeMap<String, String> = init
+            .env
+            .clone()
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.value.unwrap_or_default()))
+            .collect();
+        let get = |k: &str| env.get(k).map(String::as_str);
+        assert_eq!(get("MAREKVS_RESTORE_MODE"), Some("seed"));
+        assert_eq!(get("MAREKVS_RESTORE_FROM"), Some("latest"));
+        assert_eq!(get("MAREKVS_RESTORE_ONLY"), Some("true"));
+        assert_eq!(get("MAREKVS_SEED_MAX_AGE_SECS"), Some("3600"));
+        assert_eq!(get("MAREKVS_SEED_MIN_COVERAGE_PCT"), Some("30"));
+        assert_eq!(get("MAREKVS_BACKUP_URL"), Some("s3://bkt/ns1/demo"));
+        assert_eq!(get("MAREKVS_DATA_DIR"), Some("/data"));
+        assert_eq!(
+            init.env_from.as_ref().unwrap()[0]
+                .secret_ref
+                .as_ref()
+                .unwrap()
+                .name,
+            "mkv-backup"
+        );
+        // The server finds the seed through the marker the init container
+        // leaves; it does not download again.
+        let main: std::collections::BTreeMap<String, String> = pod.containers[0]
+            .env
+            .clone()
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.value.unwrap_or_default()))
+            .collect();
+        assert!(!main.contains_key("MAREKVS_RESTORE_FROM"));
+
+        // Disabled, or overridden by a cluster restore: no init container.
+        let mut off = c.clone();
+        off.spec
+            .backup
+            .as_mut()
+            .unwrap()
+            .seed
+            .as_mut()
+            .unwrap()
+            .enabled = false;
+        let pod = statefulset(&off, 3, 0).spec.unwrap().template.spec.unwrap();
+        assert!(pod.init_containers.is_none());
+        let mut restoring = c.clone();
+        restoring.spec.restore = Some(crate::types::RestoreSpec {
+            from: "latest".into(),
+            mode: "cluster".into(),
+            id: "dr-1".into(),
+            allow_expired_tombstones: None,
+        });
+        let pod = statefulset(&restoring, 3, 0)
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap();
+        assert!(pod.init_containers.is_none());
+    }
+
+    #[test]
+    fn startup_probe_does_not_restart_long_joins() {
+        let pod = statefulset(&cr(), 3, 0)
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap();
+        let c = &pod.containers[0];
+        let path = |p: &Option<k8s_openapi::api::core::v1::Probe>| {
+            p.as_ref()
+                .unwrap()
+                .http_get
+                .as_ref()
+                .unwrap()
+                .path
+                .clone()
+                .unwrap()
+        };
+        assert_eq!(path(&c.startup_probe), "/alive");
+        assert_eq!(path(&c.readiness_probe), "/ready");
     }
 
     #[test]

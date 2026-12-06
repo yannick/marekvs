@@ -122,11 +122,14 @@ spec:
               httpGet:
                 port: metrics
                 path: /drain # phase → Leaving before SIGTERM lands
+          # Startup gates liveness only, so it probes /alive: a join longer
+          # than its budget (a large bootstrap or seed sync) must not be
+          # restarted. Readiness keeps traffic away until the node is Active.
           startupProbe:
             httpGet:
               port: metrics
-              path: /ready
-            failureThreshold: 180 # up to 6 min for long bootstraps
+              path: /alive
+            failureThreshold: 180 # up to 6 min to open the database
             periodSeconds: 2
           readinessProbe:
             httpGet:
