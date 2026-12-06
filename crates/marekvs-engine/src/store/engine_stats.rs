@@ -31,6 +31,22 @@ pub fn publish_engine_stats(store: &Store, m: &Metrics) -> EngineStatsSample {
     // incremented from shard threads, which hold no Metrics handle); mirror
     // the delta into the registry.
     mirror_counter(&m.scan_errors_total, super::scan_errors_total());
+    mirror_counter(
+        &m.storage_read_errors_total,
+        super::fault::read_errors_total(),
+    );
+    mirror_counter(
+        &m.storage_write_errors_total,
+        super::fault::write_errors_total(),
+    );
+    mirror_counter(
+        &m.storage_writes_fenced_total,
+        super::fault::writes_fenced_total(),
+    );
+    mirror_counter(
+        &m.storage_fault_replies_total,
+        super::fault::fault_replies_total(),
+    );
 
     // Resident reader memory is the number that grew to dominate while being
     // invisible before ondaDB 0.7, and bloom_skips/sst_probes is how an

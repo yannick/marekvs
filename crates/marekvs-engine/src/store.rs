@@ -9,6 +9,7 @@ pub mod cf_config;
 pub mod compression;
 pub mod engine_stats;
 pub mod expiry;
+pub mod fault;
 pub mod format_upgrade;
 pub mod layout;
 pub mod read_profile;
@@ -229,6 +230,9 @@ pub struct ShardCtx {
     /// Registry of bounded read snapshots ([`read_view`]), shared by all
     /// shards and the [`Store`].
     pub views: Arc<read_view::ViewRegistry>,
+    /// Read-fault injection for tests ([`fault::Injector`]), shared by all
+    /// shards and the [`Store`].
+    pub faults: Arc<fault::Injector>,
 }
 
 /// Pop-front cursor state for one collection prefix.
@@ -252,12 +256,23 @@ pub fn get_pop_hint(ctx: &ShardCtx, prefix: &[u8]) -> Option<PopHint> {
 }
 
 pub fn set_pop_hint(ctx: &ShardCtx, prefix: &[u8], last_key: &[u8]) {
+    // A cursor derived from a read that failed is not knowledge: drop the
+    // hint instead, so the next pop rescans ([`fault`]).
+    if fault::job_failed() {
+        clear_pop_hint(ctx, prefix);
+        return;
+    }
     ctx.pop_hints
         .borrow_mut()
         .insert(prefix.to_vec(), last_key.to_vec());
 }
 
 pub fn set_pop_hint_empty(ctx: &ShardCtx, prefix: &[u8]) {
+    // Above all, a failed scan must not mark the collection drained.
+    if fault::job_failed() {
+        clear_pop_hint(ctx, prefix);
+        return;
+    }
     ctx.pop_hints
         .borrow_mut()
         .insert(prefix.to_vec(), Vec::new());
@@ -335,7 +350,11 @@ fn scan_outcome(it: &ondadb::Iterator) -> Result<(), ScanIncomplete> {
 /// anti-entropy, replication, bootstrap and startup all must handle the error
 /// themselves.
 pub fn scan_prefix_cmd(ctx: &ShardCtx, prefix: &[u8], f: impl FnMut(&[u8], &[u8]) -> bool) {
-    let _ = scan_prefix(ctx, prefix, f);
+    if let Err(e) = scan_prefix(ctx, prefix, f) {
+        // Also fence the command's writes: a read-modify-write over a short
+        // collection must not write back what it computed from it.
+        fault::record("scan", &e);
+    }
 }
 
 /// [`scan_from`] for command handlers — see [`scan_prefix_cmd`].
@@ -345,7 +364,9 @@ pub fn scan_from_cmd(
     prefix: &[u8],
     f: impl FnMut(&[u8], &[u8]) -> bool,
 ) {
-    let _ = scan_from(ctx, start, prefix, f);
+    if let Err(e) = scan_from(ctx, start, prefix, f) {
+        fault::record("scan", &e);
+    }
 }
 
 /// Exclusive upper bound for a prefix scan: the first key sorting after every
@@ -459,6 +480,8 @@ pub struct Store {
     pub format_upgrade: Option<format_upgrade::FormatUpgradeInfo>,
     /// Read-profiling switch and Prometheus mirror state ([`read_profile`]).
     pub read_profile: read_profile::ReadProfile,
+    /// Read-fault injection for tests ([`fault::Injector`]).
+    pub faults: Arc<fault::Injector>,
     replication_observer: Arc<parking_lot::RwLock<Option<ondadb::CommitHookFn>>>,
     shards: Vec<Sender<Job>>,
     shard_handles: Vec<std::thread::JoinHandle<()>>,
@@ -936,6 +959,7 @@ impl Store {
         let mut shard_handles = Vec::with_capacity(cfg.shard_threads);
         let maintenance = Arc::new(expiry::MaintenanceState::new());
         let views = read_view::ViewRegistry::new(read_view::ViewConfig::from_env());
+        let faults = Arc::new(fault::Injector::default());
         let replication_observer = Arc::new(parking_lot::RwLock::new(None::<ondadb::CommitHookFn>));
         let observed = maintenance.clone();
         let replication = replication_observer.clone();
@@ -973,6 +997,7 @@ impl Store {
                 pop_hints: std::cell::RefCell::new(std::collections::HashMap::new()),
                 scratch: std::cell::RefCell::new(Vec::new()),
                 views: views.clone(),
+                faults: faults.clone(),
             };
             let handle = std::thread::Builder::new()
                 .name(format!("mkv-shard-{shard}"))
@@ -1008,6 +1033,7 @@ impl Store {
             block_cache_capacity,
             format_upgrade,
             read_profile: read_profile::ReadProfile::default(),
+            faults,
             replication_observer,
             shards,
             shard_handles,
@@ -1068,19 +1094,40 @@ impl Store {
         // Inline fast-path: already on the owning shard thread → execute
         // directly (same serialization guarantee, no queue round-trip).
         let shard = self.shard_of(pid);
+        // Each job runs in its own fault scope, which starts failed (writes
+        // fenced) when the dispatching command already is, and whose fault
+        // is reported back to the command when the job ends (see [`fault`]).
+        // An inline job outside any command (none today) stays in the
+        // enclosing job's scope instead, so its fault is not dropped.
+        let in_command = fault::in_command();
+        let prior = fault::command_fault();
         let mut f = Some(f);
-        if let Some(out) = with_inline_ctx(shard, |ctx| (f.take().unwrap())(ctx)) {
+        if let Some((out, job_fault)) = with_inline_ctx(shard, |ctx| {
+            // Inline means nested in a job on this shard thread (a Lua
+            // script's redis.call inside its EVAL job): the nested job also
+            // starts fenced when the ENCLOSING job already failed, though the
+            // nested call runs in a command scope of its own.
+            let prior = prior.clone().or_else(fault::job_fault);
+            let _g = in_command.then(|| fault::enter_job_with(prior.as_deref()));
+            let out = (f.take().unwrap())(ctx);
+            (out, if in_command { fault::job_fault() } else { None })
+        }) {
+            fault::report(job_fault);
             return out;
         }
         let f = f.take().unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let job: Job = Box::new(move |ctx| {
-            let _ = tx.send(f(ctx));
+            let _g = fault::enter_job_with(prior.as_deref());
+            let out = f(ctx);
+            let _ = tx.send((out, fault::job_fault()));
         });
         self.shards[self.shard_of(pid)]
             .send(job)
             .expect("shard thread died");
-        rx.await.expect("shard job dropped")
+        let (out, job_fault) = rx.await.expect("shard job dropped");
+        fault::report(job_fault);
+        out
     }
 
     /// Same, keyed by user key.
@@ -1141,11 +1188,15 @@ fn shard_loop(ctx: ShardCtx, rx: Receiver<Job>) {
     let mut next_poll = std::time::Instant::now() + scheduler.next_wait(now_ms());
     loop {
         match rx.recv_timeout(next_poll.saturating_duration_since(std::time::Instant::now())) {
-            Ok(job) => job(&ctx),
+            Ok(job) => {
+                let _scope = fault::enter_job();
+                job(&ctx)
+            }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
         }
         if std::time::Instant::now() >= next_poll {
+            let _scope = fault::enter_job();
             if let Err(e) = scheduler.poll(&ctx, now_ms(), 128, 8, Duration::from_millis(2)) {
                 tracing::warn!(shard = ctx.shard, error = %e, "expiry discovery incomplete");
             }
@@ -1230,14 +1281,26 @@ impl Drop for SuppressHookGuard {
     }
 }
 
-/// Raw point read; NotFound → None.
+/// Raw point read; NotFound → None. A storage error is recorded in the
+/// current fault scope (see [`fault`]) and returned as `None`, which the
+/// scope then keeps from being acted on. Code outside the command layer that
+/// must react to the error itself uses [`try_get_raw`].
 pub fn get_raw(ctx: &ShardCtx, ikey: &[u8]) -> Option<Vec<u8>> {
-    match ctx.db.get(&ctx.data, ikey) {
-        Ok(v) => Some(v),
-        Err(ondadb::OndaError::NotFound) => None,
+    fault_on_error(try_get_raw(ctx, ikey))
+}
+
+/// Raw point read that returns a storage error instead of recording it.
+pub fn try_get_raw(ctx: &ShardCtx, ikey: &[u8]) -> Result<Option<Vec<u8>>, ondadb::OndaError> {
+    let r = ctx
+        .faults
+        .check(ikey)
+        .and_then(|()| ctx.db.get(&ctx.data, ikey));
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(ondadb::OndaError::NotFound) => Ok(None),
         Err(e) => {
-            tracing::error!(?e, "ondadb get failed");
-            None
+            fault::count_read_error();
+            Err(e)
         }
     }
 }
@@ -1269,13 +1332,20 @@ pub fn with_raw<T>(
     buf.clear();
     // `get_into` appends at `buf.len()` and truncates back on a miss or an
     // error, so on success the buffer holds exactly this record.
-    let out = match ctx.db.get_into(&ctx.data, ikey, &mut buf) {
+    let r = ctx
+        .faults
+        .check(ikey)
+        .and_then(|()| ctx.db.get_into(&ctx.data, ikey, &mut buf));
+    let out = match r {
         Ok(n) => {
             debug_assert_eq!(n, buf.len());
             Ok(f(Some(&buf)))
         }
         Err(ondadb::OndaError::NotFound) => Ok(f(None)),
-        Err(e) => Err(e),
+        Err(e) => {
+            fault::count_read_error();
+            Err(e)
+        }
     };
     buf.clear();
     if buf.capacity() > SCRATCH_RETAIN_BYTES {
@@ -1285,31 +1355,30 @@ pub fn with_raw<T>(
     out
 }
 
-/// Today's point-read error policy: log a storage error and report a miss
-/// (`T::default()`: `None`, `false`). The `with_*` and `try_*` helpers
-/// propagate the error; callers that must keep the old behaviour wrap them in
-/// this, which keeps every such site greppable.
-pub fn miss_on_error<T: Default>(r: Result<T, ondadb::OndaError>) -> T {
-    r.unwrap_or_else(|e| {
-        tracing::error!(?e, "ondadb get failed");
-        T::default()
-    })
-}
+pub use fault::fault_on_error;
 
-/// Raw put with the ondaDB TTL backstop derived from the record.
+/// Raw put with the ondaDB TTL backstop derived from the record. Skipped when
+/// the current fault scope has seen a storage fault ([`fault`]).
 pub fn put_raw(ctx: &ShardCtx, ikey: &[u8], value: &[u8]) {
+    if fault::writes_fenced() {
+        return;
+    }
     let onda_ttl = onda_ttl_for_keyed(ikey, value);
     if let Err(e) = ctx.db.put(&ctx.data, ikey, value, onda_ttl) {
-        tracing::error!(?e, "ondadb put failed");
+        fault::record_write_error("put", &e);
     }
 }
 
 /// Physical delete — ONLY for node-local derived data (zset score index).
 /// User records are never physically deleted outside GC; they get tombstones.
+/// Skipped when the current fault scope has seen a storage fault.
 pub fn del_raw(ctx: &ShardCtx, ikey: &[u8]) {
+    if fault::writes_fenced() {
+        return;
+    }
     if let Err(e) = ctx.db.delete(&ctx.data, ikey) {
         if !matches!(e, ondadb::OndaError::NotFound) {
-            tracing::error!(?e, "ondadb delete failed");
+            fault::record_write_error("delete", &e);
         }
     }
 }
@@ -1414,31 +1483,64 @@ pub(crate) fn onda_ttl_for_keyed(ikey_bytes: &[u8], value: &[u8]) -> Duration {
 /// anyway and the read is pure waste. NEVER use for OR-element records
 /// (their merge is not last-write-wins).
 pub fn put_many_lww(ctx: &ShardCtx, items: &[(Vec<u8>, Vec<u8>)]) {
+    if fault::writes_fenced() {
+        return;
+    }
     let mut txn = ctx.db.begin();
     for (ikey, value) in items {
         let ttl = onda_ttl_for_keyed(ikey, value);
         if let Err(e) = txn.put(&ctx.data, ikey, value, ttl) {
-            tracing::error!(?e, "batched put failed");
+            // Do not commit half a batch the client is told failed.
+            fault::record_write_error("batched put", &e);
+            return;
         }
     }
     if let Err(e) = txn.commit() {
-        tracing::error!(?e, "batched commit failed");
+        fault::record_write_error("batched commit", &e);
     }
 }
 
 /// Merge `incoming` into whatever is stored under `ikey`.
-/// Returns true when the stored bytes changed.
+/// Returns true when the stored bytes changed. A storage error, on the read
+/// or the write, is recorded in the current fault scope ([`fault`]) and
+/// returns false; a scope that has already seen a fault writes nothing.
 pub fn write_merged(ctx: &ShardCtx, ikey: &[u8], incoming: &[u8]) -> bool {
-    match write_merged_checked(ctx, ikey, incoming) {
+    if fault::writes_fenced() {
+        return false;
+    }
+    match try_write_merged(ctx, ikey, incoming) {
         Ok(changed) => changed,
         Err(e) => {
-            tracing::error!(?e, "merged write failed");
+            // The put already counted itself in the write-error counter.
+            let kind = if e.downcast_ref::<MergePutFailed>().is_some() {
+                "write"
+            } else {
+                "read"
+            };
+            fault::record_kind(kind, "merged write", &e);
             false
         }
     }
 }
 
-fn write_merged_checked(ctx: &ShardCtx, ikey: &[u8], incoming: &[u8]) -> anyhow::Result<bool> {
+/// Context marking a [`try_write_merged`] error as the put failing (rather
+/// than the read before it).
+#[derive(Debug)]
+struct MergePutFailed;
+
+impl std::fmt::Display for MergePutFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("merged put failed")
+    }
+}
+
+/// [`write_merged`] that returns the error instead of recording it, for
+/// callers that handle it themselves (replication apply, seed, expiry). Still
+/// refuses to write in a scope that has already seen a fault.
+pub fn try_write_merged(ctx: &ShardCtx, ikey: &[u8], incoming: &[u8]) -> anyhow::Result<bool> {
+    if fault::writes_fenced() {
+        anyhow::bail!("write fenced: this job already saw a storage fault");
+    }
     // The local record is read into the scratch buffer and the merge winner
     // may borrow from it, so the put happens inside the closure (ondaDB copies
     // the value before `put` returns). A read error fails the write.
@@ -1461,7 +1563,7 @@ fn write_merged_checked(ctx: &ShardCtx, ikey: &[u8], incoming: &[u8]) -> anyhow:
     Ok(changed)
 }
 
-/// The write half of [`write_merged_checked`]: merge `incoming` into the
+/// The write half of [`try_write_merged`]: merge `incoming` into the
 /// stored record `local` (None when absent) and put the winner if it changed.
 fn merge_put(
     ctx: &ShardCtx,
@@ -1469,14 +1571,17 @@ fn merge_put(
     local: Option<&[u8]>,
     incoming: &[u8],
 ) -> anyhow::Result<bool> {
+    let put = |value: &[u8]| -> anyhow::Result<()> {
+        ctx.db
+            .put(&ctx.data, ikey, value, onda_ttl_for_keyed(ikey, value))
+            .map_err(|e| {
+                fault::count_write_error();
+                anyhow::Error::from(e).context(MergePutFailed)
+            })
+    };
     Ok(match local {
         None => {
-            ctx.db.put(
-                &ctx.data,
-                ikey,
-                incoming,
-                onda_ttl_for_keyed(ikey, incoming),
-            )?;
+            put(incoming)?;
             true
         }
         Some(local) => {
@@ -1494,8 +1599,7 @@ fn merge_put(
                 MergeOutcome::KeepLocal => false,
                 _ => {
                     let winner = resolve(local, incoming, &outcome);
-                    ctx.db
-                        .put(&ctx.data, ikey, winner, onda_ttl_for_keyed(ikey, winner))?;
+                    put(winner)?;
                     true
                 }
             }
@@ -1505,7 +1609,7 @@ fn merge_put(
 
 /// Collection head lookup: (envelope, ctype, del_hlc).
 pub fn get_head(ctx: &ShardCtx, userkey: &[u8]) -> Option<(Envelope, u8, u64)> {
-    miss_on_error(try_get_head(ctx, userkey))
+    fault_on_error(try_get_head(ctx, userkey))
 }
 
 /// [`get_head`] that returns a storage error instead of a miss. Reads the
@@ -1568,9 +1672,10 @@ pub fn read_envelope(
 /// Read a visible LWW record (string / list / head-managed blob).
 ///
 /// One exact-size allocation, for the payload: the record is read into the
-/// shard's scratch buffer. A storage error is logged and reported as a miss.
+/// shard's scratch buffer. A storage error is recorded in the current fault
+/// scope ([`fault`]): the command fails and writes nothing more.
 pub fn read_lww(ctx: &ShardCtx, ikey_bytes: &[u8], del_hlc: u64) -> Option<(Envelope, Vec<u8>)> {
-    miss_on_error(with_lww(ctx, ikey_bytes, del_hlc, |env, pay| {
+    fault_on_error(with_lww(ctx, ikey_bytes, del_hlc, |env, pay| {
         (env, pay.to_vec())
     }))
 }
@@ -1601,15 +1706,16 @@ pub fn read_lww_batch(
     ctx.db
         .multi_get(&ctx.data, &refs)
         .into_iter()
-        .map(|r| {
-            let mut raw = match r {
+        .zip(&refs)
+        .map(|(r, ikey)| {
+            let mut raw = match ctx.faults.check(ikey).and(r) {
                 Ok(v) => v,
                 // NotFound is an ordinary miss; anything else is a storage
-                // fault, and a batched read must not report it as a miss any
-                // more quietly than `get_raw` does.
+                // fault and fails the command exactly as `get_raw` does.
                 Err(ondadb::OndaError::NotFound) => return None,
                 Err(e) => {
-                    tracing::error!(?e, "ondadb multi_get failed");
+                    fault::count_read_error();
+                    fault::record("batched point read", &e);
                     return None;
                 }
             };
@@ -1629,11 +1735,12 @@ pub fn read_lww_batch(
 /// Read a visible OR-element's current value.
 ///
 /// The record is read into the shard's scratch buffer; the only allocation
-/// is the value returned. A storage error is logged and reported as a miss.
+/// is the value returned. A storage error is recorded in the current fault
+/// scope ([`fault`]).
 pub fn read_element(ctx: &ShardCtx, ikey_bytes: &[u8], del_hlc: u64) -> Option<Vec<u8>> {
     // display_value, not element_value: a counter-valued hash field must
     // render as the fold over every live dot, not one dot's raw state (T2-12).
-    miss_on_error(with_lww(ctx, ikey_bytes, del_hlc, |env, pay| {
+    fault_on_error(with_lww(ctx, ikey_bytes, del_hlc, |env, pay| {
         marekvs_core::merge::element_display_value(env.rtype(), pay)
     }))
     .flatten()
@@ -1669,7 +1776,7 @@ pub fn scan_prefix(
 /// a head ctype (design/02 §What a TYPE check reads). None = key absent.
 pub fn key_type(ctx: &ShardCtx, userkey: &[u8]) -> Option<u8> {
     let now = now_ms();
-    if miss_on_error(with_lww_at(
+    if fault_on_error(with_lww_at(
         ctx,
         &ikey::string_key(userkey),
         0,
@@ -1688,7 +1795,7 @@ pub fn key_type(ctx: &ShardCtx, userkey: &[u8]) -> Option<u8> {
             return Some(ctype);
         }
     }
-    if miss_on_error(with_lww_at(
+    if fault_on_error(with_lww_at(
         ctx,
         &ikey::list_key(userkey),
         0,
@@ -1769,7 +1876,7 @@ pub fn ensure_head(ctx: &ShardCtx, userkey: &[u8], ctype: u8) -> u64 {
 }
 
 fn record_live(ctx: &ShardCtx, ikey_bytes: &[u8], now: u64) -> bool {
-    miss_on_error(with_raw(ctx, ikey_bytes, |raw| {
+    fault_on_error(with_raw(ctx, ikey_bytes, |raw| {
         raw.and_then(Envelope::decode)
             .is_some_and(|(e, _)| !e.is_tombstone() && !e.is_expired(now))
     }))

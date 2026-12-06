@@ -167,6 +167,11 @@ pub fn read_graph(ctx: &ShardCtx, key: &[u8], max_bytes: usize) -> Result<Stored
     Ok(stored)
 }
 pub fn publish_event(engine: &Engine, tag: &str, event: serde_json::Value) {
+    // No event for an operation a storage fault failed (its writes were
+    // fenced and its reply becomes an error).
+    if store::fault::command_failed() {
+        return;
+    }
     engine.pubsub.publish(
         format!("diff:{{{tag}}}:events").as_bytes(),
         &serde_json::to_vec(&event).expect("event serialization"),

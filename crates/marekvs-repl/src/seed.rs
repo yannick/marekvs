@@ -380,6 +380,14 @@ pub fn replace_range(
             }
         }
     }
+    // A storage fault left a donor record unapplied (and fenced every write
+    // after it, the shed included): the range is not in sync, so report it
+    // like an incomplete scan and let the attempt retry.
+    if store::fault::job_failed() {
+        return Err(ScanIncomplete(format!(
+            "seed range apply for partition {pid} hit a storage fault"
+        )));
+    }
     let sent: HashSet<&[u8]> = ops.iter().map(|o| o.ikey.as_slice()).collect();
     let mut extra: Vec<Vec<u8>> = Vec::new();
     store::scan_from(
@@ -736,6 +744,47 @@ mod tests {
             after - before,
             2,
             "k2 and k3 changed; the delete stayed local"
+        );
+    }
+
+    /// A donor record that fails to merge (its local read fails) must not be
+    /// passed over as applied: the range reports an error and nothing is
+    /// shed, so the attempt retries instead of marking the range in sync.
+    #[tokio::test]
+    async fn replace_range_with_a_failed_read_sheds_nothing() {
+        let (da, dj) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (donor, joiner) = (open(da.path()), open(dj.path()));
+        donor
+            .run(PID, |ctx| {
+                store::put_raw(ctx, &key(1), &value(10, b"donor"));
+                store::put_raw(ctx, &key(2), &value(10, b"donor"));
+            })
+            .await;
+        joiner
+            .run(PID, |ctx| {
+                store::put_raw(ctx, &key(2), &value(5, b"joiner-old"));
+                store::put_raw(ctx, &key(4), &value(50, b"only-in-seed"));
+            })
+            .await;
+        let (ops, _) = donor
+            .run(PID, |ctx| range_chunk(ctx, PID, &[], &[]))
+            .await
+            .unwrap();
+        let before = dump(&joiner).await;
+        joiner.faults.fail_reads_matching(&key(2));
+        let r = joiner
+            .run(PID, move |ctx| replace_range(ctx, PID, &[], &[], &ops, 2))
+            .await;
+        joiner.faults.clear();
+        assert!(r.is_err(), "a failed merge must fail the range");
+        let after = dump(&joiner).await;
+        assert!(
+            after.iter().any(|(k, _)| *k == key(4)),
+            "the extra was shed after a failed merge"
+        );
+        assert!(
+            after.len() <= before.len() + 1,
+            "writes after the fault landed: {after:?}"
         );
     }
 

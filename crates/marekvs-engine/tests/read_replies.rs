@@ -406,8 +406,14 @@ async fn scratch_read_errors_propagate() {
         assert!(ctx.scratch.borrow().is_empty());
         assert!(store::read_envelope(ctx, &k, 0).is_err());
         assert!(store::with_lww(ctx, &k, 0, |_, p| p.len()).is_err());
-        // The compatibility wrappers keep today's error-to-miss behaviour.
-        assert_eq!(store::miss_on_error(store::read_envelope(ctx, &k, 0)), None);
+        // The value-returning helpers record the fault in the job's scope
+        // (plan 10: an error is never a miss), which fences its writes.
+        assert!(!store::fault::job_failed());
+        assert_eq!(
+            store::fault_on_error(store::read_envelope(ctx, &k, 0)),
+            None
+        );
+        assert!(store::fault::job_failed());
         assert!(store::read_lww(ctx, &k, 0).is_none());
     })
     .await;

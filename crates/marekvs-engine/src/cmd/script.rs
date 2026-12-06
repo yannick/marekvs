@@ -489,6 +489,11 @@ async fn eval_source(
     for k in &keys {
         engine.ensure_local(k).await;
     }
+    // A prefetch that hit a storage fault fails the script before it runs:
+    // its redis.call writes would otherwise build on a failed read.
+    if crate::store::fault::command_failed() {
+        return Reply::Null; // replaced by the IOERR reply in cmd::dispatch
+    }
     let engine2 = engine.clone();
     engine
         .store

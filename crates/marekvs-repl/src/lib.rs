@@ -2516,7 +2516,8 @@ impl ReplEngine {
                     );
                 }
                 for op in batch.ops.iter().filter(|_| !skip) {
-                    self.apply_op_from(op.clone(), Some(batch.origin)).await;
+                    // A fault is logged by the apply; AE repairs it.
+                    let _ = self.apply_op_from(op.clone(), Some(batch.origin)).await;
                 }
                 if batch.implicit_sub && !skip {
                     self.register_interest_ops(peer, &batch.ops);
@@ -2563,12 +2564,19 @@ impl ReplEngine {
             }
             PeerMsg::Fetch { id, ikey } => {
                 let k = ikey.clone();
-                let value = self
+                let read = self
                     .store
                     .run(ikey::parse(&ikey).map(|p| p.pid).unwrap_or(0), move |ctx| {
-                        store::get_raw(ctx, &k)
+                        store::try_get_raw(ctx, &k)
                     })
                     .await;
+                // A failed read is not "absent": the requester would cache
+                // that under a lease and serve nil. Stay silent so it times
+                // out and tries the next owner.
+                let Ok(value) = read else {
+                    tracing::warn!(peer, "read-through fetch: local read failed; not answering");
+                    return;
+                };
                 self.mesh.send_ctl(
                     peer,
                     PeerMsg::FetchResp {
@@ -2600,13 +2608,18 @@ impl ReplEngine {
             }
             PeerMsg::Check { id, ikey, hlc } => {
                 let k = ikey.clone();
-                let newer = self
+                let read = self
                     .store
                     .run(ikey::parse(&ikey).map(|p| p.pid).unwrap_or(0), move |ctx| {
-                        store::get_raw(ctx, &k)
-                            .filter(|v| Envelope::decode(v).is_some_and(|(e, _)| e.hlc > hlc))
+                        store::try_get_raw(ctx, &k)
                     })
                     .await;
+                // As for Fetch: "nothing newer" is an answer, an error is not.
+                let Ok(local) = read else {
+                    tracing::warn!(peer, "read-through check: local read failed; not answering");
+                    return;
+                };
+                let newer = local.filter(|v| Envelope::decode(v).is_some_and(|(e, _)| e.hlc > hlc));
                 self.mesh.send_ctl(
                     peer,
                     PeerMsg::CheckResp {
@@ -2861,16 +2874,19 @@ impl ReplEngine {
                     let mut dropped = 0u64;
                     for op in ops {
                         let ik = op.ikey;
-                        self.store
+                        let shed = self
+                            .store
                             .run(pid, move |ctx| {
                                 let _g = store::suppress_commit_hook();
                                 // With the record's node-local derived state:
                                 // a plain delete left a zset member's score
                                 // index entry behind for good.
                                 seed::shed_record(ctx, &ik);
+                                // A failed read fenced the delete.
+                                !store::fault::job_failed()
                             })
                             .await;
-                        dropped += 1;
+                        dropped += u64::from(shed);
                     }
                     if dropped > 0 {
                         self.engine
@@ -3011,19 +3027,24 @@ impl ReplEngine {
     /// Merge a remote record into local storage on its shard thread.
     /// Zset member records also rebuild the local score index.
     pub async fn apply_op(&self, op: ReplOp) {
-        self.apply_op_from(op, None).await
+        self.apply_op_from(op, None).await;
     }
 
     /// Apply a replicated record, attributing the resulting commit to
     /// `origin` (the node whose seq space delivered it) for ring
     /// echo-suppression. None = unknown source (counts as remote: u16::MAX
     /// suppresses the origin==self home push without claiming a peer).
-    pub async fn apply_op_from(&self, op: ReplOp, origin: Option<NodeId>) {
+    ///
+    /// Returns false when a storage fault left the record unapplied. The
+    /// apply runs in a fault scope of its own, so a fault of the command a
+    /// read-through fetch serves does not fence it; its own fault is
+    /// reported to that command, which then fails.
+    pub async fn apply_op_from(&self, op: ReplOp, origin: Option<NodeId>) -> bool {
         let Some(p) = ikey::parse(&op.ikey) else {
-            return;
+            return true;
         };
         if p.pid as usize >= marekvs_core::PARTITIONS as usize {
-            return;
+            return true;
         }
         // HLC receive rule (Kulkarni): observe every ingested record's
         // timestamp so our next local write sorts after everything we have
@@ -3040,24 +3061,31 @@ impl ReplEngine {
         let pid = p.pid;
         let (userkey, suffix, tag) = (p.userkey.to_vec(), p.suffix.to_vec(), p.tag);
         let attr = origin.unwrap_or(u16::MAX);
-        self.store
-            .run(pid, move |ctx| {
-                let _guard = store::set_apply_origin(attr);
-                if tag == b'z' {
-                    marekvs_engine::cmd::zset::apply_member_record(
-                        ctx, &userkey, &suffix, &op.value,
-                    );
-                } else {
-                    store::write_merged(ctx, &op.ikey, &op.value);
-                    // List elements carry a node-local head/tail position hint
-                    // that write_merged does not maintain; drop it so the next
-                    // local list op re-derives the range including this record.
-                    if tag == b'q' {
-                        marekvs_engine::cmd::list::invalidate_hint(ctx, &userkey);
-                    }
+        let (applied, fault) = store::fault::scoped(self.store.run(pid, move |ctx| {
+            let _guard = store::set_apply_origin(attr);
+            if tag == b'z' {
+                marekvs_engine::cmd::zset::apply_member_record(ctx, &userkey, &suffix, &op.value);
+            } else {
+                store::write_merged(ctx, &op.ikey, &op.value);
+                // List elements carry a node-local head/tail position hint
+                // that write_merged does not maintain; drop it so the next
+                // local list op re-derives the range including this record.
+                if tag == b'q' {
+                    marekvs_engine::cmd::list::invalidate_hint(ctx, &userkey);
                 }
-            })
-            .await;
+            }
+            // A storage fault left the record unapplied (never applied
+            // against a false "absent": the fault scope fenced the
+            // write). Anti-entropy repairs it once storage recovers.
+            if store::fault::job_failed() {
+                tracing::warn!(pid, "replicated record not applied: storage fault");
+                return false;
+            }
+            true
+        }))
+        .await;
+        store::fault::report(fault);
+        applied
     }
 
     /// Apply a same-partition batch of records in ONE shard-thread closure.
@@ -3083,7 +3111,12 @@ impl ReplEngine {
         self.store
             .run(pid, move |ctx| {
                 let _guard = store::set_apply_origin(attr);
+                let mut failed = 0usize;
                 for op in &ops {
+                    // Each record in its own fault scope: a storage fault
+                    // fences the rest of THAT record's writes (a zset member's
+                    // index update after a failed read), not the batch's.
+                    let _scope = store::fault::enter_job();
                     let Some(p) = ikey::parse(&op.ikey) else {
                         continue;
                     };
@@ -3104,6 +3137,16 @@ impl ReplEngine {
                             marekvs_engine::cmd::list::invalidate_hint(ctx, p.userkey);
                         }
                     }
+                    if store::fault::job_failed() {
+                        failed += 1;
+                    }
+                }
+                if failed > 0 {
+                    tracing::warn!(
+                        pid,
+                        failed,
+                        "replicated records not applied: storage fault (anti-entropy repairs)"
+                    );
                 }
             })
             .await;
@@ -3124,7 +3167,11 @@ impl ReplEngine {
                     ikey::list_key(&uk),
                     ikey::head_key(&uk),
                 ] {
-                    if let Some(v) = store::get_raw(ctx, &k) {
+                    // A failed read must not leave the record out of a
+                    // response the requester treats as complete.
+                    let read = store::try_get_raw(ctx, &k)
+                        .map_err(|e| store::ScanIncomplete(format!("point read failed: {e:?}")))?;
+                    if let Some(v) = read {
                         ops.push(ReplOp { ikey: k, value: v });
                     }
                 }
@@ -3422,10 +3469,13 @@ impl BudgetPeer for ReplEngine {
                 if let Some(PeerMsg::FetchCollectionResp { ops, .. }) =
                     self.request(target, id, msg).await
                 {
+                    // A record left unapplied by a storage fault means the
+                    // local state is not what the owner holds.
+                    let mut all = true;
                     for op in &ops {
-                        self.apply_op_from(op.clone(), Some(target)).await;
+                        all &= self.apply_op_from(op.clone(), Some(target)).await;
                     }
-                    return true;
+                    return all;
                 }
             }
             false
@@ -3472,13 +3522,20 @@ impl ReadThrough for ReplEngine {
                 if let Some(PeerMsg::FetchCollectionResp { ops, lease_ms, .. }) =
                     self.request(target, id, msg).await
                 {
+                    let mut all = true;
                     for op in &ops {
-                        self.apply_op_from(op.clone(), Some(target)).await;
+                        all &= self.apply_op_from(op.clone(), Some(target)).await;
                     }
-                    self.leases.lock().insert(
-                        userkey.to_vec(),
-                        Instant::now() + Duration::from_millis(lease_ms),
-                    );
+                    // A lease promises the local copy is the owner's: never
+                    // grant one over a record a storage fault left unapplied,
+                    // or the stale local value is served (and overwritten by
+                    // read-modify-writes) for the whole lease.
+                    if all {
+                        self.leases.lock().insert(
+                            userkey.to_vec(),
+                            Instant::now() + Duration::from_millis(lease_ms),
+                        );
+                    }
                     return !ops.is_empty();
                 }
             }

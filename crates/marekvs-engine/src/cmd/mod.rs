@@ -32,9 +32,20 @@ pub async fn dispatch(
     out: &mut ReplyBuf,
 ) -> Reply {
     let started = std::time::Instant::now();
-    let reply = diff::keys::INTERNAL
-        .scope(sess.internal, dispatch_inner(engine, sess, name, args, out))
-        .await;
+    // Every command runs in its own storage-fault scope (store::fault): a
+    // point read or scan that failed while serving it has already fenced its
+    // remaining writes, and here its reply becomes an error instead of an
+    // answer computed from a read that never happened. Covers the EXEC loop
+    // (each queued command is its own scope) and Lua (each redis.call is).
+    let internal = sess.internal;
+    let (reply, faults) = crate::store::fault::scoped(
+        diff::keys::INTERNAL.scope(internal, dispatch_inner(engine, sess, name, args, out)),
+    )
+    .await;
+    let reply = match faults {
+        Some(detail) => Reply::err(crate::store::fault::ioerr_reply_text(&detail)),
+        None => reply,
+    };
     if name.starts_with("DIFF.") && command_docs::find(name).is_some() {
         let result = if matches!(reply, Reply::Err(_)) {
             "error"

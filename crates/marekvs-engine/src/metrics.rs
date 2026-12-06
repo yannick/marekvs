@@ -75,6 +75,18 @@ pub struct Metrics {
     /// Storage scans that ended incomplete, process-wide (mirrors
     /// `store::scan_errors_total`). The alert signal for silently-short reads.
     pub scan_errors_total: IntCounter,
+    /// Point reads that failed with a storage error (mirrors
+    /// `store::fault::read_errors_total`). Each one failed a command or an
+    /// internal job instead of reading as "absent".
+    pub storage_read_errors_total: IntCounter,
+    /// Writes ondaDB refused (mirrors `store::fault::write_errors_total`).
+    pub storage_write_errors_total: IntCounter,
+    /// Writes skipped because their command or job had already hit a storage
+    /// fault (mirrors `store::fault::writes_fenced_total`).
+    pub storage_writes_fenced_total: IntCounter,
+    /// Command replies replaced by an `IOERR` storage-fault error (mirrors
+    /// `store::fault::fault_replies_total`).
+    pub storage_fault_replies_total: IntCounter,
 
     // --- ondaDB engine internals (design/09 §Storage floor) ---
     /// Resident bytes held by SSTable readers the table cache has open — index
@@ -550,6 +562,26 @@ impl Metrics {
                 registry,
                 "marekvs_scan_errors_total",
                 "Storage scans that ended incomplete (a reply or digest would have been short)"
+            ),
+            storage_read_errors_total: counter!(
+                registry,
+                "marekvs_storage_read_errors_total",
+                "Point reads that failed with a storage error (never reported as a miss)"
+            ),
+            storage_write_errors_total: counter!(
+                registry,
+                "marekvs_storage_write_errors_total",
+                "Writes the storage engine refused"
+            ),
+            storage_writes_fenced_total: counter!(
+                registry,
+                "marekvs_storage_writes_fenced_total",
+                "Writes skipped because their command or job had already hit a storage fault"
+            ),
+            storage_fault_replies_total: counter!(
+                registry,
+                "marekvs_storage_fault_replies_total",
+                "Command replies replaced by an IOERR storage-fault error"
             ),
             db_reader_resident_bytes: gauge!(
                 registry,
