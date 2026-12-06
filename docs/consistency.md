@@ -161,7 +161,8 @@ restart requires fresh discovery. Wall-clock changes are rechecked within one
 second. This preserves expiry while eliminating repeated scans of persistent data.
 
 Cold data remains available for stranded-record anti-entropy after ownership
-loss. Cleanup requires the configured retention delay (15 minutes by default),
+loss. Cleanup requires the node itself to be Active (not joining or leaving),
+the configured retention delay (15 minutes by default),
 a healthy full owner set, no active rejoin, and clean proof exchanges (three by default, configured with
 `MAREKVS_COLD_PURGE_CLEAN_ROUNDS`) for
 the current data generation and membership epoch. A feature-negotiated request

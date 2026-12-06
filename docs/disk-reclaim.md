@@ -45,6 +45,13 @@ delete. The tombstone was still in the memtable, so the call always returned
 zero and the space came back only when unrelated compactions got to it, which
 on an idle node is never.
 
+Releases before this one also never purged at all in a running cluster. The
+cleanup proofs are a feature-gated exchange, and only the accepting side of a
+mesh connection learned the other node's feature bits, so a proof request was
+never sent or never answered. The accepting side now answers with its own
+Hello. A local three-node scale-out (`tests/reclaim_cluster.sh`) purged every
+partition the old nodes gave up and returned a third of their `data` bytes.
+
 ## Modes
 
 `MAREKVS_RECLAIM_MODE`:
@@ -183,8 +190,11 @@ anti-entropy proofs per partition), and then until the space is reclaimed.
 
 1. **Is the purge done?** `marekvs_cold_purged_partitions_total` should have
    grown by roughly the number of partitions the node gave up. If it has not,
-   the cold-purge conditions are not met yet (a degraded owner set, a rejoin
-   in progress, missing proofs); see [consistency](../consistency/). Reclaim
+   the cold-purge conditions are not met yet (the node not Active, a degraded
+   owner set, a rejoin in progress, missing proofs); see
+   [consistency](../consistency/). `marekvs_cold_purge_stale_proofs_total`
+   climbing while nothing is purged means proofs are not arriving: check that
+   every node runs a release with the mesh Hello fix. Reclaim
    cannot free what has not been purged.
 2. **Did excise run?** `DEBUG RECLAIM STATUS`: `cycles_total` > 0 and
    `last_kind` `cycle:purge`. `marekvs_db_excised_bytes` shows what excise
