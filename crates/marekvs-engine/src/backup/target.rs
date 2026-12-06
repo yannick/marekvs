@@ -28,7 +28,7 @@ pub const MANIFEST: &str = "MANIFEST";
 pub const GEN_PREFIX: &str = "gen-";
 
 /// Where backups go.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Target {
     /// A local (or network-mounted) filesystem directory.
     File { root: PathBuf },
@@ -140,6 +140,7 @@ impl Target {
                 endpoint,
                 ..
             } => {
+                let endpoint = redact_userinfo(endpoint);
                 if base.is_empty() {
                     format!("s3://{bucket} @ {endpoint}")
                 } else {
@@ -216,6 +217,29 @@ impl Target {
         if let Target::File { .. } = self {
             let _ = std::fs::remove_dir(prefix);
         }
+    }
+}
+
+impl std::fmt::Debug for Target {
+    /// The redacted description: a derived `Debug` would print an endpoint's
+    /// embedded credentials.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Target({})", self.describe())
+    }
+}
+
+/// `scheme://user:pass@host/...` with the userinfo replaced by `***`, so an
+/// endpoint that embeds credentials never reaches a log, `INFO` or the local
+/// backup state.
+pub fn redact_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{}***@{}", &url[..scheme_end + 3], &rest[at + 1..]),
+        None => url.to_string(),
     }
 }
 
@@ -523,5 +547,24 @@ mod tests {
         assert_eq!(leaf("gen-x"), "gen-x");
         assert_eq!(join("a/b/", "c"), "a/b/c");
         assert_eq!(join("", "c"), "c");
+    }
+
+    #[test]
+    fn endpoint_credentials_are_redacted() {
+        assert_eq!(
+            redact_userinfo("https://AKIA:secret@minio.local:9000/x"),
+            "https://***@minio.local:9000/x"
+        );
+        assert_eq!(redact_userinfo("http://minio:9000"), "http://minio:9000");
+        assert_eq!(redact_userinfo("http://h/p@q"), "http://h/p@q");
+        let t = Target::S3 {
+            bucket: "b".into(),
+            base: String::new(),
+            endpoint: "http://u:pw@minio:9000".into(),
+            region: "r".into(),
+            path_style: true,
+        };
+        assert_eq!(t.describe(), "s3://b @ http://***@minio:9000");
+        assert!(!format!("{t:?}").contains("pw"));
     }
 }

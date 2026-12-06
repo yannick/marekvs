@@ -17,7 +17,9 @@
 //!   transport errors, a few times within ~200 ms, so a single 503 SlowDown
 //!   would otherwise fail a whole backup.
 //!
-//! Everything else delegates to the wrapped store.
+//! Reads (`open_read`, and `size` / `read_exact_at` on the handle it returns)
+//! get the same retry, so a restore survives a 503 or a dropped connection
+//! too. Everything else delegates to the wrapped store.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -84,10 +86,77 @@ impl Pacer {
 #[derive(Debug)]
 pub struct BackupSink {
     inner: Arc<dyn Storage>,
+    retrier: Arc<Retrier>,
+    pacer: Option<Pacer>,
+}
+
+/// Cancellation and retry, shared by the sink and the read handles it hands
+/// out.
+#[derive(Debug)]
+struct Retrier {
     cancel: Arc<AtomicBool>,
     progress: Arc<Progress>,
-    pacer: Option<Pacer>,
     retry: RetryPolicy,
+}
+
+impl Retrier {
+    fn check_cancel(&self) -> ondadb::Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            Err(cancelled_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Sleep until `until`, waking every 100 ms to honour cancellation.
+    fn sleep_until(&self, until: Instant) -> ondadb::Result<()> {
+        loop {
+            self.check_cancel()?;
+            let now = Instant::now();
+            if now >= until {
+                return Ok(());
+            }
+            std::thread::sleep((until - now).min(Duration::from_millis(100)));
+        }
+    }
+
+    /// Run `op` under the retry policy. Cancellation is checked before every
+    /// attempt and during every backoff sleep.
+    fn run<T>(&self, what: &str, mut op: impl FnMut() -> ondadb::Result<T>) -> ondadb::Result<T> {
+        let mut attempt = 0u32;
+        loop {
+            self.check_cancel()?;
+            attempt += 1;
+            match op() {
+                Ok(v) => return Ok(v),
+                Err(e) if attempt < self.retry.attempts && is_retryable(&e) => {
+                    self.progress.retries.fetch_add(1, Ordering::Relaxed);
+                    let delay = self.retry.base_delay * (1u32 << (attempt - 1).min(6));
+                    tracing::warn!(attempt, ?delay, error = ?e, what, "object store request failed; retrying");
+                    self.sleep_until(Instant::now() + delay)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// A read handle whose requests retry like the sink's.
+struct RetryHandle {
+    inner: Arc<dyn ReadHandle>,
+    path: String,
+    retrier: Arc<Retrier>,
+}
+
+impl ReadHandle for RetryHandle {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> ondadb::Result<()> {
+        self.retrier
+            .run(&self.path, || self.inner.read_exact_at(buf, offset))
+    }
+
+    fn size(&self) -> ondadb::Result<u64> {
+        self.retrier.run(&self.path, || self.inner.size())
+    }
 }
 
 /// The error a cancelled upload fails with. Recognised by [`is_cancelled`].
@@ -116,60 +185,38 @@ impl BackupSink {
     ) -> BackupSink {
         BackupSink {
             inner,
-            cancel,
-            progress,
+            retrier: Arc::new(Retrier {
+                cancel,
+                progress,
+                retry,
+            }),
             pacer: (bytes_per_second > 0).then(|| Pacer {
                 bps: bytes_per_second,
                 next_free: parking_lot::Mutex::new(Instant::now()),
             }),
-            retry,
         }
     }
 
     fn check_cancel(&self) -> ondadb::Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
-            Err(cancelled_error())
-        } else {
-            Ok(())
-        }
+        self.retrier.check_cancel()
     }
 
-    /// Sleep until `until`, waking every 100 ms to honour cancellation.
     fn sleep_until(&self, until: Instant) -> ondadb::Result<()> {
-        loop {
-            self.check_cancel()?;
-            let now = Instant::now();
-            if now >= until {
-                return Ok(());
-            }
-            std::thread::sleep((until - now).min(Duration::from_millis(100)));
-        }
+        self.retrier.sleep_until(until)
     }
 
-    /// Run `op` under the retry policy.
-    fn with_retry<T>(&self, mut op: impl FnMut() -> ondadb::Result<T>) -> ondadb::Result<T> {
-        let mut attempt = 0u32;
-        loop {
-            self.check_cancel()?;
-            attempt += 1;
-            match op() {
-                Ok(v) => return Ok(v),
-                Err(e) if attempt < self.retry.attempts && is_retryable(&e) => {
-                    self.progress.retries.fetch_add(1, Ordering::Relaxed);
-                    let delay = self.retry.base_delay * (1u32 << (attempt - 1).min(6));
-                    tracing::warn!(attempt, ?delay, error = ?e, "backup upload failed; retrying");
-                    self.sleep_until(Instant::now() + delay)?;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+    fn with_retry<T>(
+        &self,
+        what: &str,
+        op: impl FnMut() -> ondadb::Result<T>,
+    ) -> ondadb::Result<T> {
+        self.retrier.run(what, op)
     }
 
     fn uploaded(&self, len: usize) {
-        self.progress.objects_done.fetch_add(1, Ordering::Relaxed);
-        self.progress
-            .bytes_done
-            .fetch_add(len as u64, Ordering::Relaxed);
+        let p = &self.retrier.progress;
+        p.objects_done.fetch_add(1, Ordering::Relaxed);
+        p.bytes_done.fetch_add(len as u64, Ordering::Relaxed);
     }
 }
 
@@ -212,7 +259,12 @@ fn http_status(msg: &str) -> Option<u16> {
 
 impl Storage for BackupSink {
     fn open_read(&self, path: &str) -> ondadb::Result<Arc<dyn ReadHandle>> {
-        self.inner.open_read(path)
+        let inner = self.with_retry(path, || self.inner.open_read(path))?;
+        Ok(Arc::new(RetryHandle {
+            inner,
+            path: path.to_string(),
+            retrier: self.retrier.clone(),
+        }))
     }
 
     fn create(&self, path: &str) -> ondadb::Result<Box<dyn StorageWriter>> {
@@ -228,7 +280,7 @@ impl Storage for BackupSink {
     }
 
     fn delete(&self, path: &str) -> ondadb::Result<()> {
-        self.with_retry(|| self.inner.delete(path))
+        self.with_retry(path, || self.inner.delete(path))
     }
 
     fn rename(&self, from: &str, to: &str) -> ondadb::Result<()> {
@@ -236,7 +288,7 @@ impl Storage for BackupSink {
     }
 
     fn list(&self, dir: &str) -> ondadb::Result<Vec<String>> {
-        self.with_retry(|| self.inner.list(dir))
+        self.with_retry(dir, || self.inner.list(dir))
     }
 
     fn supports_mmap(&self) -> bool {
@@ -253,14 +305,14 @@ impl Storage for BackupSink {
             let start = p.reserve(data.len() as u64);
             self.sleep_until(start)?;
         }
-        let info = self.with_retry(|| self.inner.put_object(path, data))?;
+        let info = self.with_retry(path, || self.inner.put_object(path, data))?;
         self.uploaded(data.len());
         Ok(info)
     }
 
     fn create_if_absent(&self, path: &str, data: &[u8]) -> ondadb::Result<CreateOutcome> {
         self.check_cancel()?;
-        let out = self.with_retry(|| self.inner.create_if_absent(path, data))?;
+        let out = self.with_retry(path, || self.inner.create_if_absent(path, data))?;
         self.uploaded(data.len());
         Ok(out)
     }
@@ -271,7 +323,7 @@ impl Storage for BackupSink {
         token: Option<&str>,
         limit: usize,
     ) -> ondadb::Result<PrefixPage> {
-        self.with_retry(|| self.inner.list_prefixes(prefix, token, limit))
+        self.with_retry(prefix, || self.inner.list_prefixes(prefix, token, limit))
     }
 
     fn is_read_only(&self) -> bool {
@@ -291,6 +343,119 @@ mod tests {
         fail_next: AtomicU32,
         error: fn() -> OndaError,
         puts: AtomicU32,
+    }
+
+    impl Flaky {
+        fn trip(&self) -> ondadb::Result<()> {
+            if self
+                .fail_next
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err((self.error)());
+            }
+            Ok(())
+        }
+    }
+
+    /// A handle whose reads fail while its store's `fail_next` lasts.
+    struct FlakyHandle {
+        inner: Arc<dyn ReadHandle>,
+        store: Arc<Flaky>,
+    }
+
+    impl ReadHandle for FlakyHandle {
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> ondadb::Result<()> {
+            self.store.trip()?;
+            self.inner.read_exact_at(buf, offset)
+        }
+        fn size(&self) -> ondadb::Result<u64> {
+            self.store.trip()?;
+            self.inner.size()
+        }
+    }
+
+    /// Reads through a [`Flaky`] (the trait's `open_read` cannot hand out an
+    /// `Arc` of the store itself).
+    #[derive(Debug)]
+    struct FlakyReads(Arc<Flaky>);
+
+    impl Storage for FlakyReads {
+        fn open_read(&self, p: &str) -> ondadb::Result<Arc<dyn ReadHandle>> {
+            self.0.trip()?;
+            Ok(Arc::new(FlakyHandle {
+                inner: self.0.inner.open_read(p)?,
+                store: self.0.clone(),
+            }))
+        }
+        fn create(&self, p: &str) -> ondadb::Result<Box<dyn StorageWriter>> {
+            self.0.create(p)
+        }
+        fn ensure_dir(&self, d: &str) -> ondadb::Result<()> {
+            self.0.ensure_dir(d)
+        }
+        fn delete(&self, p: &str) -> ondadb::Result<()> {
+            self.0.delete(p)
+        }
+        fn rename(&self, a: &str, b: &str) -> ondadb::Result<()> {
+            self.0.rename(a, b)
+        }
+        fn list(&self, d: &str) -> ondadb::Result<Vec<String>> {
+            self.0.list(d)
+        }
+        fn supports_mmap(&self) -> bool {
+            false
+        }
+        fn release(&self, p: &str) {
+            self.0.release(p)
+        }
+    }
+
+    #[test]
+    fn reads_retry_like_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("obj").to_string_lossy().into_owned();
+        local().put_object(&path, b"hello world").unwrap();
+        let flaky = Arc::new(Flaky {
+            inner: local(),
+            fail_next: AtomicU32::new(0),
+            error: slow_down,
+            puts: AtomicU32::new(0),
+        });
+        let progress = Arc::new(Progress::default());
+        let sink = BackupSink::new(
+            Arc::new(FlakyReads(flaky.clone())),
+            Arc::new(AtomicBool::new(false)),
+            progress.clone(),
+            0,
+            fast_retry(),
+        );
+        // open, size and read each fail once before succeeding.
+        flaky.fail_next.store(1, Ordering::SeqCst);
+        let h = sink.open_read(&path).unwrap();
+        flaky.fail_next.store(1, Ordering::SeqCst);
+        assert_eq!(h.size().unwrap(), 11);
+        flaky.fail_next.store(1, Ordering::SeqCst);
+        let mut buf = [0u8; 5];
+        h.read_exact_at(&mut buf, 6).unwrap();
+        assert_eq!(&buf, b"world");
+        assert_eq!(progress.retries.load(Ordering::SeqCst), 3);
+        // Fatal errors are not retried.
+        flaky.fail_next.store(1, Ordering::SeqCst);
+        let flaky2 = Arc::new(Flaky {
+            inner: local(),
+            fail_next: AtomicU32::new(1),
+            error: forbidden,
+            puts: AtomicU32::new(0),
+        });
+        let sink2 = BackupSink::new(
+            Arc::new(FlakyReads(flaky2)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Progress::default()),
+            0,
+            fast_retry(),
+        );
+        assert!(sink2.open_read(&path).is_err());
     }
 
     impl Storage for Flaky {
