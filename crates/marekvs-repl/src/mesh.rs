@@ -105,6 +105,11 @@ fn is_heavy_lane(msg: &PeerMsg) -> bool {
             | PeerMsg::BootstrapReq { .. }
             | PeerMsg::BootstrapChunk { .. }
             | PeerMsg::BootstrapDone { .. }
+            | PeerMsg::SeedSyncReq { .. }
+            | PeerMsg::SeedDigests { .. }
+            | PeerMsg::SeedRangeReq { .. }
+            | PeerMsg::SeedRangeData { .. }
+            | PeerMsg::SeedSyncAbort { .. }
     )
 }
 
