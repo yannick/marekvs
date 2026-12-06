@@ -86,7 +86,8 @@ fn config_defaults() {
     assert_eq!(c.bytes_per_second, 0);
     assert_eq!(c.abort_disk_pct, store::disk_water_marks().0 - 3);
     assert_eq!(c.prune_grace, DAY);
-    assert_eq!(c.max_object_bytes, S3_MAX_PUT_BYTES);
+    assert_eq!(c.max_object_bytes, DEFAULT_MAX_OBJECT_BYTES);
+    assert_eq!(c.memory_bytes, DEFAULT_MEMORY_BYTES);
     assert!(c.restore.is_none());
     // The prune grace never undercuts the backup interval.
     let mut long = c.clone();
@@ -109,6 +110,7 @@ fn config_parses_every_knob() {
             ("MAREKVS_BACKUP_PRUNE_GRACE_SECS", "60"),
             ("MAREKVS_RESTORE_FROM", "gen-20261206T000000Z"),
             ("MAREKVS_RESTORE_MODE", "cluster"),
+            ("MAREKVS_RESTORE_ID", "r1"),
             ("MAREKVS_RESTORE_ONLY", "true"),
         ]),
         0,
@@ -152,6 +154,8 @@ fn config_rejects_garbage() {
     let e = env(&[
         ("MAREKVS_BACKUP_URL", "file:///b"),
         ("MAREKVS_RESTORE_FROM", "latest"),
+        ("MAREKVS_RESTORE_MODE", "cluster"),
+        ("MAREKVS_RESTORE_ID", "r1"),
         ("MAREKVS_RESTORE_ONLY", "perhaps"),
     ]);
     assert!(BackupConfig::from_env_with(&e, 0).is_err());
@@ -324,5 +328,52 @@ fn table_keys_follow_ondadb_layout() {
     assert_eq!(
         table_keys("p/gen-x", &t),
         vec!["p/gen-x/cf-data/12.klog", "p/gen-x/cf-data/12.vlog"]
+    );
+}
+
+#[test]
+fn concurrency_fits_the_memory_budget() {
+    let mib = 1u64 << 20;
+    assert_eq!(effective_concurrency(4, 512 * mib, 64 * mib), 4);
+    assert_eq!(effective_concurrency(4, 512 * mib, 200 * mib), 2);
+    assert_eq!(
+        effective_concurrency(4, 512 * mib, 900 * mib),
+        1,
+        "never below one"
+    );
+    assert_eq!(effective_concurrency(4, 512 * mib, 0), 4);
+}
+
+#[test]
+fn restore_needs_an_id() {
+    let base = [
+        ("MAREKVS_BACKUP_URL", "file:///b"),
+        ("MAREKVS_RESTORE_FROM", "latest"),
+        ("MAREKVS_RESTORE_MODE", "cluster"),
+    ];
+    let err = BackupConfig::from_env_with(&env(&base), 0)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("MAREKVS_RESTORE_ID"), "{err}");
+    let mut with_id = base.to_vec();
+    with_id.push(("MAREKVS_RESTORE_ID", "2026-12-06"));
+    let c = BackupConfig::from_env_with(&env(&with_id), 0)
+        .unwrap()
+        .unwrap();
+    let r = c.restore.unwrap();
+    assert_eq!(r.id, "2026-12-06");
+    assert!(!r.allow_expired_tombstones);
+    let mut bad = base.to_vec();
+    bad.push(("MAREKVS_RESTORE_ID", "a/b"));
+    assert!(BackupConfig::from_env_with(&env(&bad), 0).is_err());
+    let mut allow = with_id.clone();
+    allow.push(("MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES", "true"));
+    assert!(
+        BackupConfig::from_env_with(&env(&allow), 0)
+            .unwrap()
+            .unwrap()
+            .restore
+            .unwrap()
+            .allow_expired_tombstones
     );
 }

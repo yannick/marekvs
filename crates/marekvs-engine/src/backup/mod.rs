@@ -45,11 +45,20 @@ use restore::{RestoreFrom, RestoreMode, RestoreRequest};
 use sink::{BackupSink, Progress, RetryPolicy};
 use target::{Env, ProcessEnv, Target};
 
-/// Largest object a single S3 PUT accepts.
-const S3_MAX_PUT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// Default refusal threshold for a single table file. ondaDB uploads (and
+/// restores) every object as one whole in-memory buffer, so this bounds the
+/// memory one object can take. S3 itself takes up to 5 GiB per PUT.
+const DEFAULT_MAX_OBJECT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Default memory budget for the upload buffers of one backup.
+const DEFAULT_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// ondaDB's default memtable size: the largest table a checkpoint's own flush
+/// can produce.
+const WRITE_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
 
 /// How often the disk watchdog samples `statvfs` during a backup.
-const DISK_POLL: Duration = Duration::from_secs(5);
+const DISK_POLL: Duration = Duration::from_secs(1);
 
 /// Backup configuration, read once at start-up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +90,9 @@ pub struct BackupConfig {
     /// Refuse to start a backup when a table file is larger than this (the
     /// upload is a single whole-object PUT).
     pub max_object_bytes: u64,
+    /// Budget for the upload buffers: the upload concurrency is lowered so
+    /// that `concurrency × largest table` stays within it (never below 1).
+    pub memory_bytes: u64,
     pub restore: Option<RestoreRequest>,
 }
 
@@ -92,6 +104,21 @@ fn parse_num<T: std::str::FromStr>(env: &dyn Env, name: &str, default: T) -> any
             .parse()
             .map_err(|_| anyhow::anyhow!("{name} must be a non-negative integer (got {v:?})")),
     }
+}
+
+fn parse_bool(env: &dyn Env, name: &str) -> anyhow::Result<bool> {
+    match env.var(name).as_deref().map(str::trim) {
+        None | Some("0") | Some("false") | Some("no") | Some("off") => Ok(false),
+        Some("1") | Some("true") | Some("yes") | Some("on") => Ok(true),
+        Some(v) => anyhow::bail!("{name} must be true or false (got {v:?})"),
+    }
+}
+
+/// Upload concurrency for tables whose largest object is `largest` bytes:
+/// `configured`, lowered so the in-memory buffers stay within `budget`.
+pub fn effective_concurrency(configured: usize, budget: u64, largest: u64) -> usize {
+    let fit = budget.checked_div(largest).unwrap_or(u64::MAX);
+    (configured as u64).min(fit).max(1) as usize
 }
 
 impl BackupConfig {
@@ -140,13 +167,24 @@ impl BackupConfig {
             Some(from) => Some(RestoreRequest {
                 from: RestoreFrom::parse(&from)?,
                 mode: RestoreMode::parse(&env.var("MAREKVS_RESTORE_MODE").unwrap_or_default())?,
-                only: match env.var("MAREKVS_RESTORE_ONLY").as_deref().map(str::trim) {
-                    None | Some("0") | Some("false") | Some("no") | Some("off") => false,
-                    Some("1") | Some("true") | Some("yes") | Some("on") => true,
-                    Some(v) => {
-                        anyhow::bail!("MAREKVS_RESTORE_ONLY must be true or false (got {v:?})")
-                    }
+                id: {
+                    let id = env.var("MAREKVS_RESTORE_ID").unwrap_or_default();
+                    let id = id.trim();
+                    anyhow::ensure!(
+                        !id.is_empty(),
+                        "MAREKVS_RESTORE_FROM is set but MAREKVS_RESTORE_ID is not: name this \
+                         recovery (e.g. the date). Each node restores at most once per id, so a \
+                         pod replaced later with the same configuration starts empty instead of \
+                         restoring into the live cluster"
+                    );
+                    restore::check_restore_id(id)?;
+                    id.to_string()
                 },
+                allow_expired_tombstones: parse_bool(
+                    env,
+                    "MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES",
+                )?,
+                only: parse_bool(env, "MAREKVS_RESTORE_ONLY")?,
             }),
         };
         Ok(Some(BackupConfig {
@@ -167,7 +205,12 @@ impl BackupConfig {
                 "MAREKVS_BACKUP_PRUNE_GRACE_SECS",
                 86_400u64,
             )?),
-            max_object_bytes: parse_num(env, "MAREKVS_BACKUP_MAX_OBJECT_BYTES", S3_MAX_PUT_BYTES)?,
+            max_object_bytes: parse_num(
+                env,
+                "MAREKVS_BACKUP_MAX_OBJECT_BYTES",
+                DEFAULT_MAX_OBJECT_BYTES,
+            )?,
+            memory_bytes: parse_num(env, "MAREKVS_BACKUP_MEMORY_BYTES", DEFAULT_MEMORY_BYTES)?,
             restore,
         }))
     }
@@ -377,20 +420,9 @@ pub struct GenInputs<'a> {
 /// after a restore the database re-issues table ids the parent already used,
 /// for different contents.
 pub fn plan_generation(i: &GenInputs<'_>) -> GenPlan {
-    let new = |reason: &'static str| {
-        let mut name = target::generation_name(i.now_ms);
-        // Generation names must strictly increase (retention and `latest`
-        // order by name): a FULL within the same second, or a clock that
-        // stepped back, takes the successor of the previous name.
-        if let Some(prev) = i
-            .state
-            .and_then(|s| target::parse_generation_secs(&s.generation))
-        {
-            if target::parse_generation_secs(&name).is_none_or(|s| s <= prev) {
-                name = target::generation_name((prev + 1) * 1000);
-            }
-        }
-        GenPlan::New { name, reason }
+    let new = |reason: &'static str| GenPlan::New {
+        name: new_generation_name(i.state, i.now_ms),
+        reason,
     };
     let Some(st) = i.state else {
         return new("no local backup state");
@@ -432,6 +464,54 @@ pub fn plan_generation(i: &GenInputs<'_>) -> GenPlan {
         sequence: st.sequence + 1,
         parent: st.parent.clone(),
     }
+}
+
+/// The name of a new generation started at `now_ms`. Generation names must
+/// strictly increase (retention and `latest` order by name): a FULL within the
+/// same second, or a clock that stepped back, takes the successor of the
+/// previous name.
+fn new_generation_name(state: Option<&LocalState>, now_ms: u64) -> String {
+    let name = target::generation_name(now_ms);
+    if let Some(prev) = state.and_then(|s| target::parse_generation_secs(&s.generation)) {
+        if target::parse_generation_secs(&name).is_none_or(|s| s <= prev) {
+            return target::generation_name((prev + 1) * 1000);
+        }
+    }
+    name
+}
+
+/// The first object an incremental into `gen_prefix` would build on that is
+/// missing from the destination: its MANIFEST or a parent table. Something
+/// other than this node changed the generation (a second writer on the prefix,
+/// a bucket lifecycle rule, a local state restored from a volume snapshot), so
+/// an incremental would commit a MANIFEST naming objects that are gone.
+pub fn missing_generation_object(
+    store: &dyn Storage,
+    gen_prefix: &str,
+    parent: &ParentRec,
+) -> anyhow::Result<Option<String>> {
+    if !list_objects(store, gen_prefix)?
+        .iter()
+        .any(|o| o == target::MANIFEST)
+    {
+        return Ok(Some(target::join(gen_prefix, target::MANIFEST)));
+    }
+    let mut listed: std::collections::HashMap<String, HashSet<String>> =
+        std::collections::HashMap::new();
+    for t in &parent.tables {
+        let dir = target::join(gen_prefix, &ondadb::format::cf_dir_name(&t.cf));
+        if !listed.contains_key(&dir) {
+            let names = list_objects(store, &dir)?.into_iter().collect();
+            listed.insert(dir.clone(), names);
+        }
+        let names = &listed[&dir];
+        for key in table_keys(gen_prefix, t) {
+            if !names.contains(target::leaf(&key)) {
+                return Ok(Some(key));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Bytes of `tables` (klog + vlog).
@@ -647,6 +727,9 @@ pub struct BackupManager {
     cluster: parking_lot::RwLock<Option<ClusterSnapshotFn>>,
     parent: parking_lot::Mutex<Option<CachedParent>>,
     last_gauge_refresh: parking_lot::Mutex<Option<Instant>>,
+    /// Set by [`BackupManager::shutdown`]: no new backup may start against a
+    /// database that is about to close.
+    closing: AtomicBool,
     pub metrics: BackupMetrics,
 }
 
@@ -664,6 +747,7 @@ impl BackupManager {
             cluster: parking_lot::RwLock::new(None),
             parent: parking_lot::Mutex::new(None),
             last_gauge_refresh: parking_lot::Mutex::new(None),
+            closing: AtomicBool::new(false),
             metrics: BackupMetrics::new(registry),
         }
     }
@@ -725,6 +809,9 @@ impl BackupManager {
     /// Cancel any running backup and wait (bounded) for it to stop. Called
     /// before the database is closed.
     pub async fn shutdown(&self, timeout: Duration) {
+        // Before abort() takes the run lock: a start() that already holds it
+        // is then either seen as running (and cancelled) or sees `closing`.
+        self.closing.store(true, Ordering::SeqCst);
         if !self.abort("shutdown") {
             return;
         }
@@ -829,6 +916,9 @@ struct Job {
 /// A finished run.
 struct Done {
     state: LocalState,
+    /// The plan actually run (an incremental becomes a full when its
+    /// generation turned out to be damaged).
+    kind: &'static str,
     uploaded_objects: u64,
     uploaded_bytes: u64,
     warnings: Vec<String>,
@@ -872,6 +962,11 @@ pub fn start(engine: &Arc<Engine>, force_full: bool) -> Result<String, StartErro
         }
     }
     let mut run = mgr.run.lock();
+    if mgr.closing.load(Ordering::SeqCst) {
+        return Err(StartError::Other(
+            "ERR the server is shutting down; no new backup is started".into(),
+        ));
+    }
     if run.running {
         return Err(StartError::InProgress);
     }
@@ -1003,6 +1098,8 @@ fn finish(engine: &Arc<Engine>, result: Result<Done, Failure>, elapsed: Duration
             m.last_uploaded_bytes.set(done.uploaded_bytes as i64);
             m.last_uploaded_objects.set(done.uploaded_objects as i64);
             run.failed = false;
+            run.id = format!("{}/{}", done.state.generation, done.state.sequence);
+            run.kind = done.kind;
             run.last_success_ms = done.state.last_success_ms;
             run.last_error = done.warnings.join("; ");
             *mgr.parent.lock() = Some(CachedParent {
@@ -1067,19 +1164,62 @@ fn run_blocking(job: Job) -> Result<Done, Failure> {
         RetryPolicy::default(),
     );
     let node_prefix = cfg.node_prefix();
-    let generation = job.plan.name().to_string();
+    let mut plan = job.plan.clone();
+    if let GenPlan::Continue { name, parent, .. } = &plan {
+        let prefix = target::join(&node_prefix, name);
+        let missing = missing_generation_object(&sink, &prefix, parent).map_err(|e| Failure {
+            aborted: job.cancel.load(Ordering::SeqCst),
+            message: format!("checking generation {name} before an incremental: {e:#}"),
+        })?;
+        if let Some(key) = missing {
+            tracing::warn!(
+                generation = name,
+                missing = key,
+                "the generation lost objects this node wrote (another writer on the prefix, \
+                 a bucket lifecycle rule, or a restored backup-state.json?): starting a new \
+                 full generation instead of an incremental"
+            );
+            plan = GenPlan::New {
+                name: new_generation_name(job.previous.as_ref(), now_ms()),
+                reason: "generation objects missing in the destination",
+            };
+        }
+    }
+    let generation = plan.name().to_string();
     let gen_prefix = target::join(&node_prefix, &generation);
+
+    // Every object is uploaded from one whole in-memory buffer: bound the
+    // buffers by lowering the concurrency. A checkpoint also seals the
+    // memtables into new tables, up to the write buffer size.
+    let largest = job
+        .db
+        .live_sstables()
+        .iter()
+        .map(|t| t.klog_size.max(t.vlog_size))
+        .max()
+        .unwrap_or(0)
+        .max(WRITE_BUFFER_BYTES);
+    let concurrency = effective_concurrency(cfg.upload_concurrency, cfg.memory_bytes, largest);
+    if concurrency < cfg.upload_concurrency {
+        tracing::info!(
+            concurrency,
+            configured = cfg.upload_concurrency,
+            largest_object = largest,
+            memory_budget = cfg.memory_bytes,
+            "backup upload concurrency lowered to fit MAREKVS_BACKUP_MEMORY_BYTES"
+        );
+    }
 
     let cut_unix_ms = now_ms();
     let cut_hlc = job.hlc.now();
-    let parent = match &job.plan {
+    let parent = match &plan {
         GenPlan::Continue { parent, .. } => Some(parent.clone()),
         GenPlan::New { .. } => None,
     };
     let opts = ObjectCheckpointOptions {
         parent: parent.as_ref().map(ParentRec::to_checkpoint),
         receipts: false,
-        upload_concurrency: cfg.upload_concurrency,
+        upload_concurrency: concurrency,
     };
     let ckpt = job
         .db
@@ -1115,7 +1255,7 @@ fn run_blocking(job: Job) -> Result<Done, Failure> {
             }
         }
     }
-    let started_ms = match &job.plan {
+    let started_ms = match &plan {
         GenPlan::Continue { started_ms, .. } => *started_ms,
         GenPlan::New { .. } => cut_unix_ms,
     };
@@ -1127,7 +1267,7 @@ fn run_blocking(job: Job) -> Result<Done, Failure> {
         store_epoch: job.store_epoch,
         generation: generation.clone(),
         generation_started_ms: started_ms,
-        sequence: job.plan.sequence(),
+        sequence: plan.sequence(),
         last_success_ms: now,
         parent: new_parent,
         pending_prune: pending,
@@ -1153,8 +1293,8 @@ fn run_blocking(job: Job) -> Result<Done, Failure> {
         store_epoch: job.store_epoch,
         marekvs_version: env!("CARGO_PKG_VERSION").to_string(),
         generation: generation.clone(),
-        sequence: job.plan.sequence(),
-        kind: job.plan.kind().to_string(),
+        sequence: plan.sequence(),
+        kind: plan.kind().to_string(),
         cut_unix_ms,
         cut_hlc,
         completed_unix_ms: now,
@@ -1241,6 +1381,7 @@ fn run_blocking(job: Job) -> Result<Done, Failure> {
     // `storage` (and with it the S3 client and its runtime) drops here, on
     // this blocking thread.
     Ok(Done {
+        kind: plan.kind(),
         state,
         uploaded_objects,
         uploaded_bytes,
