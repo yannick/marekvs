@@ -7,7 +7,7 @@
 //! observe per command, one atomic add per socket read/write.
 
 use prometheus::{
-    Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
+    Encoder, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
     IntGaugeVec, Opts, Registry, TextEncoder,
 };
 
@@ -138,6 +138,22 @@ pub struct Metrics {
     /// has stopped being written; a flat zero here on an idle node means they
     /// are accumulating.
     pub db_periodic_compactions: IntGauge,
+    /// Engine point tombstones (`db.delete`) resident in `data` tables, and
+    /// the entries they are a fraction of. marekvs writes DEL, expiry and CRDT
+    /// tombstones as puts, so this is almost entirely sorted-set score-index
+    /// churn; `tombstones / entries` near zero means the density trigger has
+    /// nothing to do on this workload.
+    pub db_tombstones: IntGauge,
+    pub db_entries: IntGauge,
+    /// Compaction jobs completed in `data` (all triggers), and the subset the
+    /// tombstone-density trigger picked. Reset at open, like the others.
+    pub db_compactions: IntGauge,
+    pub db_tombstone_density_compactions: IntGauge,
+    /// Create-only column-family settings as PERSISTED (the values in force),
+    /// `{family, field}`; and 1 where the environment asks for something
+    /// else, which ondaDB cannot apply to an existing family.
+    pub db_cf_config: GaugeVec,
+    pub db_cf_config_mismatch: IntGaugeVec,
     /// SSTable probes skipped by a bloom-filter negative, and probes actually
     /// issued. The ratio is the direct check that ondaDB 0.7.1's bloom-sizing
     /// fix is live — before it, compacted tables measured **zero** skips.
@@ -257,8 +273,32 @@ impl Metrics {
         info.with_label_values(&[env!("CARGO_PKG_VERSION"), &node_id.to_string()])
             .set(1);
 
+        let db_cf_config = GaugeVec::new(
+            Opts::new(
+                "marekvs_db_cf_config",
+                "Create-only column-family settings as persisted (the values in effect)",
+            ),
+            &["family", "field"],
+        )
+        .unwrap();
+        registry.register(Box::new(db_cf_config.clone())).unwrap();
+        let db_cf_config_mismatch = IntGaugeVec::new(
+            Opts::new(
+                "marekvs_db_cf_config_mismatch",
+                "1 where the environment requests a column-family setting other than the \
+                 persisted one (ondaDB cannot change it on an existing family)",
+            ),
+            &["family", "field"],
+        )
+        .unwrap();
+        registry
+            .register(Box::new(db_cf_config_mismatch.clone()))
+            .unwrap();
+
         Metrics {
             commands_total,
+            db_cf_config,
+            db_cf_config_mismatch,
             command_errors_total,
             command_duration_seconds,
 
@@ -461,6 +501,26 @@ impl Metrics {
                 registry,
                 "marekvs_db_periodic_compactions",
                 "Compactions picked by the age trigger rather than a capacity trigger"
+            ),
+            db_tombstones: gauge!(
+                registry,
+                "marekvs_db_tombstones",
+                "Engine point tombstones resident in data-family tables"
+            ),
+            db_entries: gauge!(
+                registry,
+                "marekvs_db_entries",
+                "Entries in data-family tables, shadowed versions included"
+            ),
+            db_compactions: gauge!(
+                registry,
+                "marekvs_db_compactions",
+                "Compaction jobs completed in the data family since open"
+            ),
+            db_tombstone_density_compactions: gauge!(
+                registry,
+                "marekvs_db_tombstone_density_compactions",
+                "Compactions picked by the tombstone-density trigger since open"
             ),
             db_bloom_skips_total: gauge!(
                 registry,

@@ -5,6 +5,8 @@
 //! atomic read-modify-write without locks. The tokio side submits closures
 //! and awaits a oneshot.
 
+pub mod cf_config;
+pub mod engine_stats;
 pub mod expiry;
 pub mod layout;
 
@@ -72,6 +74,45 @@ fn env_u64(var: &str, default: u64) -> u64 {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(default)
+}
+
+/// Non-negative `f64` knob. Unlike the integer helpers above it refuses to
+/// start on a value it cannot use (`abc`, `nan`, `inf`, `-1`) instead of
+/// falling back: it is read into a column-family config that is persisted at
+/// creation and cannot be changed afterwards, so a silent fallback would be
+/// permanent for that data directory.
+pub(crate) fn env_f64(var: &str, default: f64) -> anyhow::Result<f64> {
+    match std::env::var(var).ok().as_deref().map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(raw) => match raw.parse::<f64>() {
+            Ok(v) if v.is_finite() && v >= 0.0 => Ok(v),
+            _ => anyhow::bail!("{var} must be a finite, non-negative number (got {raw:?})"),
+        },
+    }
+}
+
+/// Strict `u64` knob: like [`env_f64`], an unparsable value refuses to start.
+fn env_u64_strict(var: &str, default: u64) -> anyhow::Result<u64> {
+    match std::env::var(var).ok().as_deref().map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("{var} must be a non-negative integer (got {raw:?})")),
+    }
+}
+
+/// `MAREKVS_TOMBSTONE_DENSITY_TRIGGER` and `_MIN_ENTRIES`, as
+/// `(trigger, min_entries)`. A zero trigger (the default, off) yields
+/// `(0.0, 0)` — ondaDB's own defaults — so a family created with the trigger
+/// off persists no density fields at all. The minimum is only read when the
+/// trigger is on.
+pub(crate) fn tombstone_density_from_env() -> anyhow::Result<(f64, u64)> {
+    let trigger = env_f64("MAREKVS_TOMBSTONE_DENSITY_TRIGGER", 0.0)?;
+    if trigger == 0.0 {
+        return Ok((0.0, 0));
+    }
+    let min_entries = env_u64_strict("MAREKVS_TOMBSTONE_DENSITY_MIN_ENTRIES", 4096)?;
+    Ok((trigger, min_entries))
 }
 
 /// Boolean knob. Accepts the usual spellings; anything else keeps `default`
@@ -384,6 +425,9 @@ pub struct Store {
     /// restored store like a fresh one for the whole boot.
     pub restored: Option<crate::backup::restore::RestoreMarker>,
     pub maintenance: Arc<expiry::MaintenanceState>,
+    /// Create-only column-family fields, requested versus persisted, for both
+    /// families (see [`cf_config`]). Fixed for the life of the open.
+    pub cf_config: Vec<cf_config::FieldReport>,
     replication_observer: Arc<parking_lot::RwLock<Option<ondadb::CommitHookFn>>>,
     shards: Vec<Sender<Job>>,
     shard_handles: Vec<std::thread::JoinHandle<()>>,
@@ -672,11 +716,13 @@ impl Store {
         // offset can no longer alias) is unconditional and arrived with the
         // 0.9.0 upgrade itself, not with this knob.
         let vlog_cache = env_bytes("MAREKVS_VLOG_VALUE_CACHE_BYTES", 0);
-        tracing::info!(
-            periodic_compaction_secs = periodic.as_secs(),
-            "ondaDB column-family options"
-        );
-        let cf_config = move || ColumnFamilyConfig {
+        // Tombstone-density compaction (ondaDB 0.10+), `data` only. ondaDB
+        // counts only engine point deletes, and marekvs writes DEL, expiry and
+        // CRDT tombstones as puts with an engine TTL, so in practice only the
+        // sorted-set score index (`cmd/zset.rs`) feeds it. Default off; see
+        // design/09-performance.md and the benchmark in docs/investigations/.
+        let (density_trigger, density_min_entries) = tombstone_density_from_env()?;
+        let base_config = ColumnFamilyConfig {
             sync_mode: cfg.sync_mode,
             compression: Compression::Lz4,
             // ondaDB 0.10 defaults new families to graduated codecs (L0 raw,
@@ -689,14 +735,28 @@ impl Store {
             max_cached_vlog_value_bytes: vlog_cache,
             ..ColumnFamilyConfig::default()
         };
+        // `meta` holds a few bookkeeping deletes and is too small for the
+        // density trigger to matter; it stays at ondaDB's default.
+        let data_config = ColumnFamilyConfig {
+            tombstone_density_trigger: density_trigger,
+            tombstone_density_min_entries: density_min_entries,
+            ..base_config.clone()
+        };
+        let meta_config = base_config;
+        // Both configs are applied ONLY when the family is created: ondaDB
+        // persists them and restores the persisted copy on every later open.
+        // `cf_config::reconcile` logs what is actually in force and warns per
+        // field where the environment asks for something else.
         let data = match db.get_column_family("data") {
             Some(cf) => cf,
-            None => db.create_column_family("data", cf_config())?,
+            None => db.create_column_family("data", data_config.clone())?,
         };
         let meta = match db.get_column_family("meta") {
             Some(cf) => cf,
-            None => db.create_column_family("meta", cf_config())?,
+            None => db.create_column_family("meta", meta_config.clone())?,
         };
+        let mut cf_report = cf_config::reconcile(&db, "data", &data_config)?;
+        cf_report.extend(cf_config::reconcile(&db, "meta", &meta_config)?);
         let hlc = Arc::new(Hlc::new());
 
         // Seed scrub: every `meta` key describes the node that wrote it (the
@@ -826,6 +886,7 @@ impl Store {
             data_dir: std::path::PathBuf::from(&cfg.data_dir),
             restored,
             maintenance,
+            cf_config: cf_report,
             replication_observer,
             shards,
             shard_handles,
