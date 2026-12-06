@@ -26,6 +26,7 @@ Kubernetes-native, built for performance.
 | [17-protobuf.md](17-protobuf.md) | `PROTO.*` schema registry, prefix bindings, validated typed values, dot-path field access |
 | [18-proto-field-crdt.md](18-proto-field-crdt.md) | `PROTO.*` field-level CRDT: one record per field-number path, fmt=2 upgrade-on-write, oneof/skip rules |
 | [19-diff.md](19-diff.md) | `DIFF.*` structured comparison, immutable snapshots/graphs, replicated decisions, merge/apply/import |
+| [20-backup-restore.md](20-backup-restore.md) | Online per-node backups to an object store: generations, incrementals, restore and the replication repairs a rollback needs |
 
 Reading order for newcomers: 00 → 01 → 02 → 04 → 05. The single source of
 truth for all tunables is the defaults table in

@@ -216,6 +216,29 @@ and they move with ondaDB releases. Defaults below are ondaDB 0.8.0's.
 | `MAREKVS_FORMAT_UPGRADE_VERIFY` | `scan` | how the conversion is checked before it is swapped in: `scan` compares every entry, `counts` only entry counts and the highest sequence |
 | `MAREKVS_FORMAT_UPGRADE_KEEP_BACKUP` | `1` | keep the old database as `<data_dir>/.db.pre-yolo-<nonce>` after the conversion; `0` deletes it once the new one has opened |
 
+### Backup and restore
+
+Online per-node backups to S3 or a filesystem path; see
+[docs/backup.md](docs/backup.md) for commands, runbooks and metrics.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MAREKVS_BACKUP_URL` | unset (off) | `s3://bucket[/prefix]` or `file:///abs/path`; credentials from the standard `AWS_*` chain |
+| `MAREKVS_BACKUP_S3_ENDPOINT` | `https://s3.<region>.amazonaws.com` | full endpoint URL |
+| `MAREKVS_BACKUP_S3_REGION` | `us-east-1` | |
+| `MAREKVS_BACKUP_S3_PATH_STYLE` | `false` | required by MinIO |
+| `MAREKVS_BACKUP_INTERVAL_SECS` | `0` (no schedule) | scheduled backups, aligned to wall-clock multiples across nodes |
+| `MAREKVS_BACKUP_FULL_INTERVAL_SECS` | `604800` (7 d) | age at which a new generation (full backup) starts |
+| `MAREKVS_BACKUP_RETAIN_GENERATIONS` | `2` | generations kept per node; `0` keeps all |
+| `MAREKVS_BACKUP_UPLOAD_CONCURRENCY` | `4` | parallel uploads, each buffering one table file |
+| `MAREKVS_BACKUP_BPS` | `0` (unlimited) | upload byte-rate limit |
+| `MAREKVS_BACKUP_ABORT_DISK_PCT` | high-water − 3 | cancel a running backup at this disk usage (it pauses obsolete-file deletion) |
+| `MAREKVS_BACKUP_PRUNE_GRACE_SECS` | `86400` | keep objects an incremental dropped this long (at least one interval) |
+| `MAREKVS_BACKUP_MAX_OBJECT_BYTES` | `5368709120` | refuse when a table file is larger (single-PUT uploads) |
+| `MAREKVS_RESTORE_FROM` | unset | `latest` or a generation name; restores only into an empty data directory |
+| `MAREKVS_RESTORE_MODE` | `node` | `node` (one node into a live cluster) or `cluster` (every node together) |
+| `MAREKVS_RESTORE_ONLY` | `false` | exit after restoring, without serving |
+
 Reader memory is the one to watch: before ondaDB 0.7 it was unbounded and grew
 with *total stored bytes* rather than working set. `marekvs_db_reader_resident_bytes`
 against `marekvs_db_reader_budget_bytes` shows the headroom, and

@@ -30,6 +30,7 @@ nodes can briefly observe different values. See [Consistency](../consistency/).
 | `TIME` | Server time. |
 | `REPLICAOF` / `SLAVEOF` | Follow a real Redis master (live migration). |
 | `SHUTDOWN` `DEBUG` | Lifecycle / debug helpers. |
+| `BACKUP` | marekvs extension: start (`BACKUP [FULL]`), inspect (`STATUS`, `LIST`) or `ABORT` this node's online backup — see [Backup & restore](../backup/). |
 | `CLUSTER INFO/MYID/KEYSLOT/SLOTS/SHARDS/NODES` | Read-only topology for cluster-aware client routing. See [Cluster protocol](../cluster-protocol/). |
 
 A few settings are live-reconfigurable via `CONFIG SET`: `requirepass`,

@@ -61,7 +61,7 @@ compiles once and copies both binaries into a scratch image:
 ```dockerfile
 # ---- build stage ----------------------------------------------------------
 FROM rust:1-alpine AS build
-RUN apk add --no-cache musl-dev build-base
+RUN apk add --no-cache musl-dev build-base ca-certificates
 WORKDIR /src
 COPY ondadb/ ondadb/
 COPY marekvs/ marekvs/
@@ -74,6 +74,7 @@ RUN cargo build --release -p marekvs-server -p marekvs-operator \
 FROM scratch
 COPY --from=build /marekvs /marekvs
 COPY --from=build /marekvs-operator /marekvs-operator
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 EXPOSE 6379 7373 7946/udp 9121
 ENTRYPOINT ["/marekvs"]
 ```
@@ -84,9 +85,14 @@ Notes on the shape:
   `/marekvs` (the server); operator Deployments set
   `command: ["/marekvs-operator"]`.
 - **`FROM scratch`, not distroless.** distroless still ships a filesystem tree
-  (ca-certs, tzdata, `/etc`); marekvs needs neither TLS roots (no encryption)
-  nor tzdata (all times are UTC ms). Expected image size after strip is
-  **8–15 MiB** — essentially the binary and nothing else.
+  (tzdata, `/etc`); marekvs needs no tzdata (all times are UTC ms). The one
+  file added is the Alpine CA bundle, which [backups](../backup/) need to reach
+  `https://` object stores; the peer mesh itself is unencrypted. Expected image
+  size after strip is **8–15 MiB** plus the binary's S3 client.
+- **The `s3` cargo feature** (default-on in `marekvs-server`) carries that S3
+  client (rust-s3, hyper, rustls). `cargo build -p marekvs-server
+  --no-default-features` leaves it out; such a build accepts only `file://`
+  backup destinations.
 - **No `USER` is baked in.** Docker named volumes mount root-owned and scratch
   has no way to `chown`; Kubernetes sets `runAsUser` / `fsGroup` via
   `securityContext` instead (see [Kubernetes](../kubernetes/)).
@@ -154,6 +160,7 @@ default:
 | `MAREKVS_SHARDS` | auto (`available_parallelism`) | Shard-thread count; defaults to the number of CPU cores. |
 | `MAREKVS_SCRIPT_TIME_LIMIT_MS` | `20` | `EVAL`/`EVALSHA` wall-clock budget in ms. Live-settable via `CONFIG SET lua-time-limit`. |
 | `MAREKVS_REPLICAOF` | *(unset)* | `host:port` of an upstream Redis to replicate from at boot (the `REPLICAOF` live-migration path). |
+| `MAREKVS_BACKUP_URL` | *(unset — backups off)* | Backup destination, `s3://bucket[/prefix]` or `file:///abs/path`. The other `MAREKVS_BACKUP_*` and `MAREKVS_RESTORE_*` variables are listed on [Backup & restore](../backup/). |
 
 ```note
 A few settings are **live-reconfigurable** at runtime via `CONFIG SET`, without
