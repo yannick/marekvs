@@ -245,6 +245,11 @@ fn parse_int(s: &[u8]) -> Result<i64, RespError> {
     Ok(if neg { -val } else { val })
 }
 
+/// Reply buffer capacity a connection keeps between flushes: the size of the
+/// per-connection read buffer. A larger reply grows the buffer for that flush
+/// only; see [`ReplyBuf::reset`].
+pub const REPLY_RETAIN_BYTES: usize = 64 * 1024;
+
 /// Reply serializer. RESP3-aware with automatic RESP2 downgrades.
 ///
 /// Set [`resp3`](Self::resp3) from the connection's negotiated protocol
@@ -406,6 +411,19 @@ impl ReplyBuf {
         std::mem::take(&mut self.buf)
     }
 
+    /// Empty the buffer after its bytes were written out, keeping the
+    /// allocation for the next replies unless it grew past `max_retain`
+    /// bytes, in which case it is freed. A server that writes
+    /// [`as_slice`](Self::as_slice) and then calls this does not regrow the
+    /// buffer from empty for every flush.
+    pub fn reset(&mut self, max_retain: usize) {
+        if self.buf.capacity() > max_retain {
+            self.buf = Vec::new();
+        } else {
+            self.buf.clear();
+        }
+    }
+
     /// Append pre-serialized RESP bytes (e.g. replies produced by a
     /// concurrent dispatcher) verbatim.
     pub fn extend_raw(&mut self, bytes: &[u8]) {
@@ -487,6 +505,25 @@ fn fmt_double(f: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reset_keeps_small_buffers_and_frees_large_ones() {
+        let mut out = ReplyBuf::new(false);
+        out.bulk(b"hello");
+        let cap = out.buf.capacity();
+        out.reset(REPLY_RETAIN_BYTES);
+        assert!(out.is_empty());
+        assert_eq!(out.buf.capacity(), cap);
+        out.bulk(b"hi");
+        assert_eq!(out.as_slice(), b"$2\r\nhi\r\n");
+
+        out.bulk(&vec![b'x'; REPLY_RETAIN_BYTES + 1]);
+        out.reset(REPLY_RETAIN_BYTES);
+        assert!(out.is_empty());
+        assert_eq!(out.buf.capacity(), 0);
+        out.int(7);
+        assert_eq!(out.as_slice(), b":7\r\n");
+    }
+
     use super::*;
 
     // ---- ReplyBuf goldens: RESP2 vs RESP3 ----

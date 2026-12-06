@@ -15,7 +15,7 @@ use marekvs_engine::backup::BackupConfig;
 use marekvs_engine::store::{Store, StoreConfig};
 use marekvs_engine::{Engine, Session};
 use marekvs_repl::ReplEngine;
-use marekvs_resp::{ReplyBuf, RespParser};
+use marekvs_resp::{ReplyBuf, RespParser, REPLY_RETAIN_BYTES};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -667,6 +667,22 @@ fn is_batchable(args: &[Vec<u8>]) -> bool {
     Engine::parallel_safe(name)
 }
 
+/// Write everything in `out` to the client and empty it, keeping its
+/// allocation for the next replies (up to [`REPLY_RETAIN_BYTES`]).
+async fn write_reply(
+    engine: &Engine,
+    socket: &mut TcpStream,
+    out: &mut ReplyBuf,
+) -> std::io::Result<()> {
+    engine
+        .metrics
+        .net_output_bytes_total
+        .inc_by(out.len() as u64);
+    socket.write_all(out.as_slice()).await?;
+    out.reset(REPLY_RETAIN_BYTES);
+    Ok(())
+}
+
 async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> anyhow::Result<()> {
     socket.set_nodelay(true)?;
     let (push_tx, mut push_rx) = mpsc::unbounded_channel();
@@ -674,6 +690,8 @@ async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> an
     sess.authenticated = engine.requirepass.read().is_empty();
     let mut parser = RespParser::new();
     let mut out = ReplyBuf::new(false);
+    // Pub/sub frames get their own buffer, kept across messages like `out`.
+    let mut push = ReplyBuf::new(false);
     let mut buf = vec![0u8; 64 * 1024];
 
     loop {
@@ -696,7 +714,7 @@ async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> an
                         Ok(None) => break,
                         Err(e) => {
                             out.error(&format!("ERR Protocol error: {e:?}"));
-                            { let b = out.take(); engine.metrics.net_output_bytes_total.inc_by(b.len() as u64); socket.write_all(&b).await?; }
+                            write_reply(&engine, &mut socket, &mut out).await?;
                             return Ok(());
                         }
                     }
@@ -711,7 +729,7 @@ async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> an
                     if !batchable {
                         engine.dispatch(&mut sess, args, &mut out).await;
                         if sess.should_close {
-                            { let b = out.take(); engine.metrics.net_output_bytes_total.inc_by(b.len() as u64); socket.write_all(&b).await?; }
+                            write_reply(&engine, &mut socket, &mut out).await?;
                             return Ok(());
                         }
                         continue;
@@ -754,11 +772,11 @@ async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> an
                     }
                 }
                 if !out.is_empty() {
-                    { let b = out.take(); engine.metrics.net_output_bytes_total.inc_by(b.len() as u64); socket.write_all(&b).await?; }
+                    write_reply(&engine, &mut socket, &mut out).await?;
                 }
             }
             Some(msg) = push_rx.recv() => {
-                let mut push = ReplyBuf::new(sess.resp3);
+                push.resp3 = sess.resp3;
                 match &msg.pattern {
                     None => {
                         push.push(3);
@@ -774,7 +792,7 @@ async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> an
                         push.bulk(&msg.payload);
                     }
                 }
-                { let b = push.take(); engine.metrics.net_output_bytes_total.inc_by(b.len() as u64); socket.write_all(&b).await?; }
+                write_reply(&engine, &mut socket, &mut push).await?;
             }
         }
     }

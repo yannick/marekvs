@@ -131,7 +131,8 @@ async fn dispatch_allocs(e: &Arc<Engine>, args: &[Vec<u8>], runs: usize) -> u64 
 
 /// What `serve_client` does with the reply buffer after writing it out.
 fn flush(out: &mut ReplyBuf) {
-    std::hint::black_box(out.take());
+    std::hint::black_box(out.as_slice());
+    out.reset(marekvs_resp::REPLY_RETAIN_BYTES);
 }
 
 async fn flush_memtable(store: &Arc<Store>) {
@@ -250,6 +251,10 @@ async fn measure(e: &Arc<Engine>, tier: &'static str, max: &[u64; 14]) -> Vec<Ro
     rows
 }
 
+/// The dispatch rows drain the reply buffer the way the server does
+/// (`as_slice`, then `reset`), so they include the buffer's regrowth when the
+/// server does.
+///
 /// Upper bounds, in the order `measure` pushes its rows. The memtable counts
 /// include one allocation per memtable probe inside ondaDB (the crossbeam
 /// memtable builds an owned probe key); the 1 KiB flushed counts include the
@@ -263,9 +268,9 @@ const MEMTABLE_MAX: [u64; 14] = [
     4, 4,   // read_element 100 B, 1 KiB       was 5, 5
     2,      // key_type                        was 3
     15,     // read_lww_batch 4 keys           was 22
-    11, 11, // GET 100 B, 1 KiB                was 12, 12
-    8, 8,   // STRLEN, EXISTS                  was 10, 9
-    18,     // HGET                            was 20
+    8, 8,   // GET 100 B, 1 KiB                was 12, 12
+    7, 7,   // STRLEN, EXISTS                  was 10, 9
+    15,     // HGET                            was 20
 ];
 #[rustfmt::skip]
 const FLUSHED_MAX: [u64; 14] = [
@@ -275,9 +280,9 @@ const FLUSHED_MAX: [u64; 14] = [
     3, 6,   // was 4, 7
     1,      // was 2
     11,     // was 18
-    10, 13, // was 11, 14
-    7, 7,   // was 9, 8
-    16,     // was 18
+    7, 10,  // was 11, 14
+    6, 6,   // was 9, 8
+    13,     // was 18
 ];
 
 #[tokio::test]
