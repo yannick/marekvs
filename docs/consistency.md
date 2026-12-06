@@ -73,6 +73,9 @@ reads that should not occupy a shard thread:
   between calls**: its guarantee is Redis's (a key present for the whole
   iteration is returned at least once; keys added or removed during it may or
   may not appear).
+  `FLUSHALL` enumerates the same way, so on a walk longer than one chunk a key
+  created after the `FLUSHALL` started may still be deleted by it (Redis
+  allows this too; only keys that existed when it started are guaranteed gone).
 
 A view is consistent against writes, not against time (TTL keeps running).
 Every user falls back to the on-shard read when a pin is refused (limit, disk

@@ -76,7 +76,7 @@ Users:
   `MerkleBuckets` responder, `BucketKeys` and the serving branch of
   `RequestKeys`. Whatever the setting, `MerkleBuckets` is one read (one pass
   for the digests and the entries of every differing bucket; a second pass
-  only past 1,000,000 records) instead of a whole-partition scan per differing
+  only past 262,144 records, which bounds the buffer at 8 MiB) instead of a whole-partition scan per differing
   bucket, and `MerkleRoot` reuses the digests its root was just computed from. The
   gc_grace rejoin branch of `RequestKeys` deletes what it reads and therefore
   reads **on the shard**: evidence for a destructive action is never read
@@ -88,7 +88,8 @@ Users:
   walk always completes and is never revoked. **`SCAN` holds no snapshot
   between calls**: one view per call, dropped before the reply, so the
   guarantee stays Redis's (a key present for the whole iteration is returned at
-  least once).
+  least once). `FLUSHALL` is point-in-time per chunk too: on a long walk, a key
+  created after it started may still be deleted by it, which Redis also allows.
 
 Every user falls back to its on-shard read when a pin is refused: at
 `MAREKVS_READ_VIEW_MAX_LIVE` live views, while the disk or compaction-debt

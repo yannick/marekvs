@@ -155,6 +155,7 @@ where
 {
     let f = Arc::new(f);
     let on_shard = f.clone();
+    let retry = f.clone();
     let first = store
         .run(pid, move |ctx| {
             let generation = ctx.maintenance.generation(pid);
@@ -169,9 +170,32 @@ where
     match first {
         Pinned::Done(result) => result,
         Pinned::View(view, generation) => {
-            tokio::task::spawn_blocking(move || f(&view).map(|t| (t, generation)))
-                .await
-                .unwrap_or_else(|e| Err(ScanIncomplete(format!("off-shard AE scan: {e}"))))
+            let (result, revoked) = tokio::task::spawn_blocking(move || {
+                let r = f(&view).map(|t| (t, generation));
+                (r, view.revoked())
+            })
+            .await
+            .unwrap_or_else(|e| {
+                (
+                    Err(ScanIncomplete(format!("off-shard AE scan: {e}"))),
+                    false,
+                )
+            });
+            match result {
+                // A revoked view (held past the AE deadline, counting time
+                // queued for the blocking pool) would fail the same way next
+                // round, and the partition would never get a root. Read it on
+                // the shard instead, with a fresh generation.
+                Err(_) if revoked => {
+                    store
+                        .run(pid, move |ctx| {
+                            let generation = ctx.maintenance.generation(pid);
+                            retry(ctx).map(|t| (t, generation))
+                        })
+                        .await
+                }
+                other => other,
+            }
         }
     }
 }
@@ -230,8 +254,10 @@ pub type BucketEntry = (u64, u64, u64);
 pub type DigestsAndEntries = (Vec<u64>, Vec<(u8, Vec<BucketEntry>)>);
 
 /// Records buffered by [`digests_and_entries`] before it falls back to a
-/// second pass: 32 bytes each, so about 32 MiB.
-pub const AE_ENTRY_BUFFER_MAX: usize = 1_000_000;
+/// second pass: 32 bytes each, so at most 8 MiB. `MerkleBuckets` is handled on
+/// the single AE/bulk lane task, one message at a time, so this is also the
+/// process-wide peak.
+pub const AE_ENTRY_BUFFER_MAX: usize = 262_144;
 
 fn bucket_entry(k: &[u8], v: &[u8]) -> BucketEntry {
     (xxh3_64(k), record_hlc(v), record_vhash(v))
@@ -725,5 +751,48 @@ mod tests {
         })
         .unwrap();
         n
+    }
+
+    /// Review finding: a view revoked mid-scan must not fail the round; the
+    /// read is retried on the shard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoked_ae_view_falls_back_to_the_shard() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        const PID: Pid = 17;
+        fill(&store, PID, 900, 5).await;
+        let want = on_shard_digests(&store, PID).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (s2, c2) = (store.clone(), calls.clone());
+        let (digests, _) = read_partition(&store, PID, ReadMode::Auto, move |src| {
+            let first = c2.fetch_add(1, Ordering::SeqCst) == 0;
+            let mut d = vec![0u64; BUCKETS];
+            let mut n = 0;
+            src.scan(&ikey::partition_prefix(PID), &mut |k, v| {
+                n += 1;
+                if first && n == 10 {
+                    // The watchdog fires while the off-shard scan runs.
+                    s2.views
+                        .sweep(std::time::Instant::now() + Duration::from_secs(3600));
+                }
+                fold_record(&mut d, k, v);
+                true
+            })?;
+            Ok(d)
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "no on-shard retry");
+        assert_eq!(digests, want);
+        assert_eq!(
+            store
+                .views
+                .metrics
+                .revoked_total
+                .with_label_values(&["anti_entropy"])
+                .get(),
+            1
+        );
     }
 }
