@@ -513,6 +513,32 @@ pub enum PurgeOutcome {
     Ineligible,
 }
 
+/// Whether `node` is Active **in `view`**. Not `Cluster::phase()`: that local
+/// mirror flips the moment `set_phase` runs, while the view (and so
+/// ownership) catches up only on the next gossip rebuild. A Joining member
+/// owns no partition in the view, so in that window every partition the
+/// node is bootstrapping still looks un-owned.
+fn active_in_view(view: &marekvs_cluster::View, node: NodeId) -> bool {
+    view.members
+        .iter()
+        .any(|m| m.node == node && m.phase == NodePhase::Active)
+}
+
+/// Placement half of the cold-purge eligibility check, against one view
+/// snapshot. Only a node that is itself Active in the view purges: a
+/// Joining node owns nothing in the view (it would see every partition it
+/// is bootstrapping as cold), and a Leaving one has nothing to gain. The
+/// owners must be a full `n` set, all Active, and must not include `node`.
+fn cold_purge_eligible(view: &marekvs_cluster::View, pid: Pid, n: usize, node: NodeId) -> bool {
+    if !active_in_view(view, node) {
+        return false;
+    }
+    let owners = view.owners(pid, n);
+    !owners.contains(&node)
+        && owners.len() >= n
+        && owners.iter().all(|owner| active_in_view(view, *owner))
+}
+
 #[allow(clippy::too_many_arguments)] // one purge = one fully-specified eligibility check
 fn purge_if_eligible(
     ctx: &store::ShardCtx,
@@ -1763,6 +1789,12 @@ impl ReplEngine {
             self.store
                 .run(pid, move |ctx| {
                     cluster.with_view(|view| {
+                        // Not Active in the view: it owns nothing there, so
+                        // every partition would be stamped cold, bootstrap
+                        // targets included. Leave the markers alone.
+                        if !active_in_view(view, cluster.self_id) {
+                            return;
+                        }
                         let key = cold_marker_key(pid);
                         let marked = match ctx.db.get(&ctx.meta, &key) {
                             Ok(v) => v.len() == 8,
@@ -1812,6 +1844,7 @@ impl ReplEngine {
             .run(pid, move |ctx| {
                 cluster.with_view(|view| {
                     if view.epoch != epoch
+                        || !active_in_view(view, cluster.self_id)
                         || ctx.maintenance.generation(pid) != generation
                         || view.is_owner(pid, cluster.replicas_n, cluster.self_id)
                         || !view.owners(pid, cluster.replicas_n).contains(&peer)
@@ -1844,6 +1877,7 @@ impl ReplEngine {
         let evidence = self.cold_evidence.clone();
         self.store.run(pid, move |ctx| cluster.with_view(|view| {
             if view.epoch != view_epoch || ctx.maintenance.generation(pid) != generation
+                || !active_in_view(view, cluster.self_id)
                 || view.is_owner(pid, cluster.replicas_n, cluster.self_id)
                 || !view.owners(pid, cluster.replicas_n).contains(&peer)
                 || !view.members.iter().any(|m| m.node == peer && m.phase == marekvs_cluster::NodePhase::Active)
@@ -1935,22 +1969,13 @@ impl ReplEngine {
                 // including the visible-before-postcommit-observer window.
                 repl.cluster.with_view(|view| {
                     let rejoin = repl.rejoin.lock();
-                    let owners = view.owners(pid, repl.cluster.replicas_n);
-                    // Only an Active node purges. A joining node's
-                    // ownership is still settling while it bootstraps, and
-                    // a leaving one has nothing to gain; both used to be
-                    // fenced only by accident, because cold proofs never
-                    // completed (the dialing side of every mesh connection
-                    // never learned its peer's feature bits).
-                    let eligible = repl.cluster.phase() == NodePhase::Active
-                        && !rejoin.active
-                        && !owners.contains(&repl.store.node_id)
-                        && owners.len() >= repl.cluster.replicas_n
-                        && owners.iter().all(|owner| {
-                            view.members.iter().any(|m| {
-                                m.node == *owner && m.phase == marekvs_cluster::NodePhase::Active
-                            })
-                        });
+                    let eligible = !rejoin.active
+                        && cold_purge_eligible(
+                            view,
+                            pid,
+                            repl.cluster.replicas_n,
+                            repl.store.node_id,
+                        );
                     let mut evidence = repl.cold_evidence.lock();
                     purge_if_eligible(
                         ctx,
@@ -3624,6 +3649,94 @@ mod compaction_guard_tests {
     fn high_water_of_one_still_yields_a_usable_pair() {
         // The clamp must not underflow at the smallest legal high-water.
         assert_eq!(resolve_debt_water_marks(Some(1), None), (1, 0));
+    }
+}
+
+#[cfg(test)]
+mod cold_purge_fence_tests {
+    use super::*;
+    use marekvs_cluster::{Member, View};
+
+    fn member(node: NodeId, phase: NodePhase) -> Member {
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", 1000 + node).parse().unwrap();
+        Member {
+            node,
+            mesh_addr: addr,
+            gossip_addr: addr,
+            resp_addr: None,
+            generation: 1,
+            phase,
+            zone: None,
+        }
+    }
+
+    /// The window between `set_phase(Active)` and the next view rebuild: the
+    /// local phase already says Active, the view still lists this node as
+    /// Joining and so as owner of nothing. Every partition it bootstrapped
+    /// looks un-owned there; none may be purged, whatever the local phase.
+    #[test]
+    fn a_node_joining_in_the_view_never_purges() {
+        let joining = View::with_tables(
+            vec![
+                member(0, NodePhase::Active),
+                member(1, NodePhase::Active),
+                member(2, NodePhase::Joining),
+            ],
+            7,
+            2,
+        );
+        for pid in 0..marekvs_core::PARTITIONS as Pid {
+            assert!(
+                !joining.is_owner(pid, 2, 2),
+                "a joiner owns nothing in the view"
+            );
+            assert!(!cold_purge_eligible(&joining, pid, 2, 2), "pid {pid}");
+        }
+        assert!(!active_in_view(&joining, 2));
+
+        // Once the view says Active, only partitions it really lost qualify.
+        let active = View::with_tables(
+            vec![
+                member(0, NodePhase::Active),
+                member(1, NodePhase::Active),
+                member(2, NodePhase::Active),
+            ],
+            8,
+            2,
+        );
+        let mut eligible = 0;
+        for pid in 0..marekvs_core::PARTITIONS as Pid {
+            let e = cold_purge_eligible(&active, pid, 2, 2);
+            assert_eq!(e, !active.is_owner(pid, 2, 2), "pid {pid}");
+            eligible += usize::from(e);
+        }
+        assert!(eligible > 0 && eligible < marekvs_core::PARTITIONS as usize);
+    }
+
+    /// Owners must be a full, all-Active set; a Leaving node does not purge.
+    #[test]
+    fn degraded_owners_and_leaving_nodes_do_not_purge() {
+        let leaving = View::with_tables(
+            vec![
+                member(0, NodePhase::Active),
+                member(1, NodePhase::Active),
+                member(2, NodePhase::Leaving),
+            ],
+            9,
+            2,
+        );
+        for pid in 0..64 {
+            assert!(!cold_purge_eligible(&leaving, pid, 2, 2));
+        }
+        // Only one other node: no full set of two owners besides us.
+        let small = View::with_tables(
+            vec![member(0, NodePhase::Active), member(2, NodePhase::Active)],
+            10,
+            2,
+        );
+        for pid in 0..64 {
+            assert!(!cold_purge_eligible(&small, pid, 2, 2));
+        }
     }
 }
 
