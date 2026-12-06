@@ -158,10 +158,12 @@ for i in 0 1 2; do
   grep -q 'HINCRBY PN semantics) toggled.*enabled.*true' "$LOGS/n$i.log" \
     || { echo "FAIL: node $i never enabled counter-valued fields"; fail=1; }
 done
+jobs_=()
 for i in 0 1 2; do
   (for _ in $(seq 1 200); do printf 'HINCRBY ctr:h f 1\r\n'; done | redis-cli -p $((17500 + i)) --pipe >/dev/null) &
+  jobs_+=($!)
 done
-wait
+wait "${jobs_[@]}" # not a bare wait: the servers are children of this shell too
 for i in 0 1 2; do
   deadline=$((SECONDS + 60)); got=""
   while [ $SECONDS -lt $deadline ]; do
