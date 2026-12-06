@@ -2389,9 +2389,14 @@ impl ReplEngine {
         // Clear BEFORE scanning: writes landing mid-scan re-mark the pid,
         // so an invalidation can never be lost (worst case: one extra scan).
         self.ae_dirty.lock().remove(&pid);
-        let generation = self.store.partition_generation(pid);
-        let root = match ae::partition_root(&self.store, pid).await {
-            Ok(root) => root,
+        // The generation comes from the scan job itself, so the pair is exact
+        // however busy the partition is. (It used to be read off-shard before
+        // and after the job, and any commit in between failed the round: a
+        // partition under steady writes could go without a root for as long
+        // as the writes lasted.) A root for a generation that has since moved
+        // on is still cached; the lookup above simply will not use it.
+        let (root, generation) = match ae::bucket_digests_at_generation(&self.store, pid).await {
+            Ok((digests, generation)) => (ae::root_of(&digests), generation),
             Err(e) => {
                 // A root computed from a partial scan must never be cached: it
                 // would be trusted for AE_ROOT_CACHE_TTL and, for a scan that
@@ -2401,16 +2406,9 @@ impl ReplEngine {
                 return Err(e);
             }
         };
-        if generation == self.store.partition_generation(pid) {
-            self.ae_roots
-                .lock()
-                .insert(pid, (root, generation, Instant::now()));
-        } else {
-            self.ae_dirty.lock().insert(pid);
-            return Err(store::ScanIncomplete(format!(
-                "partition {pid} changed during root computation"
-            )));
-        }
+        self.ae_roots
+            .lock()
+            .insert(pid, (root, generation, Instant::now()));
         self.engine.metrics.ae_digest_scans_total.inc();
         Ok((root, generation))
     }

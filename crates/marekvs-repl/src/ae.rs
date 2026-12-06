@@ -52,26 +52,46 @@ fn record_vhash(value: &[u8]) -> u64 {
     xxh3_64(value)
 }
 
+/// Fold one record into a set of bucket digests (the local-only zset score
+/// index, tag 'Z', is skipped).
+fn fold_record(digests: &mut [u64], k: &[u8], v: &[u8]) {
+    if matches!(ikey::parse(k), Some(p) if p.tag == b'Z') {
+        return;
+    }
+    let bucket = (xxh3_64(k) & 0xFF) as usize;
+    digests[bucket] ^= entry_hash(k, record_hlc(v), record_vhash(v));
+}
+
 /// XOR-fold digests of all 256 buckets of a partition.
 pub async fn bucket_digests(store: &Arc<Store>, pid: Pid) -> AeResult<Vec<u64>> {
+    bucket_digests_at_generation(store, pid)
+        .await
+        .map(|(digests, _)| digests)
+}
+
+/// [`bucket_digests`], together with the partition generation read in the
+/// same shard job, before the scan. The commit hook bumps the generation on
+/// this shard thread, so no commit to `pid` can land between the read and the
+/// scan: the digests are exactly the partition at that generation.
+pub async fn bucket_digests_at_generation(
+    store: &Arc<Store>,
+    pid: Pid,
+) -> AeResult<(Vec<u64>, u64)> {
     store
         .run(pid, move |ctx| {
+            let generation = ctx.maintenance.generation(pid);
             let mut digests = vec![0u64; BUCKETS];
             store::scan_prefix(ctx, &ikey::partition_prefix(pid), |k, v| {
-                if matches!(ikey::parse(k), Some(p) if p.tag == b'Z') {
-                    return true;
-                }
-                let bucket = (xxh3_64(k) & 0xFF) as usize;
-                digests[bucket] ^= entry_hash(k, record_hlc(v), record_vhash(v));
+                fold_record(&mut digests, k, v);
                 true
             })?;
-            Ok(digests)
+            Ok((digests, generation))
         })
         .await
 }
 
-pub async fn partition_root(store: &Arc<Store>, pid: Pid) -> AeResult<u64> {
-    let digests = bucket_digests(store, pid).await?;
+/// Merkle root over 256 bucket digests.
+pub fn root_of(digests: &[u64]) -> u64 {
     // 0 is the documented "no visible records" sentinel (stranded-AE and
     // the rejoin scope rely on it). xxh3 over 256 zero digests is a NONZERO
     // constant, so without this check every empty partition looked
@@ -81,13 +101,17 @@ pub async fn partition_root(store: &Arc<Store>, pid: Pid) -> AeResult<u64> {
     // sentinel — that needs colliding entry hash pairs; the consequence is
     // a skipped offer, healed by owner-AE.)
     if digests.iter().all(|d| *d == 0) {
-        return Ok(0);
+        return 0;
     }
     let mut bytes = Vec::with_capacity(BUCKETS * 8);
     for d in digests {
         bytes.extend_from_slice(&d.to_be_bytes());
     }
-    Ok(xxh3_64(&bytes))
+    xxh3_64(&bytes)
+}
+
+pub async fn partition_root(store: &Arc<Store>, pid: Pid) -> AeResult<u64> {
+    Ok(root_of(&bucket_digests(store, pid).await?))
 }
 
 /// (ikey_hash, hlc, value_hash) for every record in one bucket.
@@ -194,4 +218,108 @@ pub async fn records_by_hash(
             Ok(ops)
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    pub(crate) fn open(dir: &std::path::Path) -> Arc<Store> {
+        Store::open(&store::StoreConfig {
+            data_dir: dir.to_string_lossy().into_owned(),
+            node_id: 1,
+            shard_threads: 2,
+            sync_mode: ondadb::SyncMode::Interval,
+        })
+        .unwrap()
+    }
+
+    pub(crate) fn key_in(pid: Pid, name: &[u8]) -> Vec<u8> {
+        let mut key = ikey::string_key(name);
+        key[..2].copy_from_slice(&pid.to_be_bytes());
+        key
+    }
+
+    pub(crate) async fn put(store: &Arc<Store>, pid: Pid, name: Vec<u8>, value: Vec<u8>) {
+        store
+            .run(pid, move |ctx| {
+                ctx.db
+                    .put(&ctx.data, &key_in(pid, &name), &value, Duration::ZERO)
+                    .unwrap();
+            })
+            .await;
+    }
+
+    /// Step 0a regression (plan 05): the generation used to be read off-shard
+    /// before and after the digest job, and any commit in between failed the
+    /// root. Under continuous writes every computation must still succeed,
+    /// and the generation returned must be exactly the one the digests
+    /// describe.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn digests_are_exact_for_their_generation_under_continuous_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        const PID: Pid = 7;
+        for i in 0..200u32 {
+            put(&store, PID, format!("k{i}").into_bytes(), vec![1; 32]).await;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (store, stop) = (store.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut i = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    put(
+                        &store,
+                        PID,
+                        format!("w{}", i % 500).into_bytes(),
+                        i.to_be_bytes().to_vec(),
+                    )
+                    .await;
+                    i += 1;
+                    tokio::task::yield_now().await;
+                }
+                i
+            })
+        };
+        let mut generations = Vec::new();
+        let mut moved_during = 0;
+        for _ in 0..50 {
+            let before = store.partition_generation(PID);
+            let (digests, generation) = bucket_digests_at_generation(&store, PID).await.unwrap();
+            if store.partition_generation(PID) != before {
+                moved_during += 1; // the old code failed exactly these rounds
+            }
+            // Exactness: if nothing committed since, a fresh scan agrees.
+            let again = store
+                .run(PID, move |ctx| {
+                    if ctx.maintenance.generation(PID) != generation {
+                        return None;
+                    }
+                    let mut d = vec![0u64; BUCKETS];
+                    store::scan_prefix(ctx, &ikey::partition_prefix(PID), |k, v| {
+                        fold_record(&mut d, k, v);
+                        true
+                    })
+                    .unwrap();
+                    Some(d)
+                })
+                .await;
+            if let Some(again) = again {
+                assert_eq!(again, digests);
+            }
+            assert_ne!(root_of(&digests), 0);
+            generations.push(generation);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let writes = writer.await.unwrap();
+        assert!(writes > 0);
+        assert!(generations.windows(2).all(|w| w[0] <= w[1]));
+        assert!(generations.first() < generations.last(), "writer never ran");
+        // Not asserted (scheduling dependent), but reported: how many rounds
+        // the old before/after comparison would have thrown away.
+        eprintln!("rounds with a concurrent commit: {moved_during}/50");
+    }
 }
