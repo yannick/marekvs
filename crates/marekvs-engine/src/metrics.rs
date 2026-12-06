@@ -149,14 +149,19 @@ pub struct Metrics {
     /// tombstone-density trigger picked. Reset at open, like the others.
     pub db_compactions: IntGauge,
     pub db_tombstone_density_compactions: IntGauge,
-    /// Create-only column-family settings as PERSISTED (the values in force),
-    /// `{family, field}`; and 1 where the environment asks for something
-    /// else, which ondaDB cannot apply to an existing family.
+    /// Column-family settings as PERSISTED (the values in force, after the
+    /// open applied what ondaDB can alter), `{family, field}`; and 1 where
+    /// the environment still asks for something else: a create-only field,
+    /// or a value ondaDB refused.
     pub db_cf_config: GaugeVec,
     pub db_cf_config_mismatch: IntGaugeVec,
     /// Info-style companion for fields without a natural number (`sync_mode`,
     /// `compression`): 1 at `{family, field, value}` with the persisted value.
     pub db_cf_config_info: IntGaugeVec,
+    /// `{family}`: how many create-only settings marekvs does not set have a
+    /// persisted value other than this build's ondaDB default. Informational:
+    /// a directory created under older ondaDB defaults keeps them.
+    pub db_cf_config_create_only_drift: IntGaugeVec,
     /// SSTable probes skipped by a bloom-filter negative, and probes actually
     /// issued. The ratio is the direct check that ondaDB 0.7.1's bloom-sizing
     /// fix is live — before it, compacted tables measured **zero** skips.
@@ -299,7 +304,7 @@ impl Metrics {
         let db_cf_config = GaugeVec::new(
             Opts::new(
                 "marekvs_db_cf_config",
-                "Create-only column-family settings as persisted (the values in effect)",
+                "Column-family settings as persisted (the values in effect)",
             ),
             &["family", "field"],
         )
@@ -309,7 +314,7 @@ impl Metrics {
             Opts::new(
                 "marekvs_db_cf_config_mismatch",
                 "1 where the environment requests a column-family setting other than the \
-                 persisted one (ondaDB cannot change it on an existing family)",
+                 persisted one and the open could not apply it (create-only, or refused)",
             ),
             &["family", "field"],
         )
@@ -320,7 +325,7 @@ impl Metrics {
         let db_cf_config_info = IntGaugeVec::new(
             Opts::new(
                 "marekvs_db_cf_config_info",
-                "1 for each non-numeric create-only column-family setting at its persisted \
+                "1 for each non-numeric column-family setting at its persisted \
                  value (the value in effect), e.g. field=\"compression\",value=\"lz4\"",
             ),
             &["family", "field", "value"],
@@ -329,12 +334,25 @@ impl Metrics {
         registry
             .register(Box::new(db_cf_config_info.clone()))
             .unwrap();
+        let db_cf_config_create_only_drift = IntGaugeVec::new(
+            Opts::new(
+                "marekvs_db_cf_config_create_only_drift",
+                "Create-only column-family settings marekvs does not set whose persisted \
+                 value differs from this build's ondaDB default (informational)",
+            ),
+            &["family"],
+        )
+        .unwrap();
+        registry
+            .register(Box::new(db_cf_config_create_only_drift.clone()))
+            .unwrap();
 
         Metrics {
             commands_total,
             db_cf_config,
             db_cf_config_mismatch,
             db_cf_config_info,
+            db_cf_config_create_only_drift,
             command_errors_total,
             command_duration_seconds,
 

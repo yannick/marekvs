@@ -434,9 +434,14 @@ pub struct Store {
     /// restored store like a fresh one for the whole boot.
     pub restored: Option<crate::backup::restore::RestoreMarker>,
     pub maintenance: Arc<expiry::MaintenanceState>,
-    /// Create-only column-family fields, requested versus persisted, for both
-    /// families (see [`cf_config`]). Fixed for the life of the open.
+    /// Column-family fields marekvs sets, requested versus in force after the
+    /// open's reconcile, for both families (see [`cf_config`]). Fixed for the
+    /// life of the open.
     pub cf_config: Vec<cf_config::FieldReport>,
+    /// Create-only settings marekvs does not set whose persisted value
+    /// differs from this build's ondaDB default (informational; see
+    /// [`cf_config::CreateOnlyDrift`]).
+    pub cf_create_only_drift: Vec<cf_config::CreateOnlyDrift>,
     /// The one thread that runs manual flush, excise and `compact_range`
     /// calls after a purge, on disk pressure, or for `DEBUG RECLAIM`
     /// (see [`reclaim`]). Stopped by [`Store::close`] before `db.close()`.
@@ -622,6 +627,7 @@ impl Store {
         // Parsed before the database opens so a bad knob refuses to start
         // without touching the data directory.
         let reclaim_cfg = reclaim::ReclaimConfig::from_env()?;
+        let reconcile_mode = cf_config::ReconcileMode::from_env()?;
         let mut opts = Options::new(db_dir);
         // Pinned, not inherited. These bound resident memory and background IO,
         // and their ondaDB defaults have moved between releases (0.7.0 added a
@@ -810,10 +816,11 @@ impl Store {
         };
         data_compression.apply(&mut data_config);
         let meta_config = base_config;
-        // Both configs are applied ONLY when the family is created: ondaDB
+        // Both configs are applied in full when the family is created; ondaDB
         // persists them and restores the persisted copy on every later open.
-        // `cf_config::reconcile` logs what is actually in force and warns per
-        // field where the environment asks for something else.
+        // `cf_config::reconcile` then alters the fields ondaDB can change on
+        // a live family (ondaDB 0.23.1) to what the environment asks for, and
+        // warns per create-only field that differs.
         let data = match db.get_column_family("data") {
             Some(cf) => cf,
             None => db.create_column_family("data", data_config.clone())?,
@@ -822,8 +829,14 @@ impl Store {
             Some(cf) => cf,
             None => db.create_column_family("meta", meta_config.clone())?,
         };
-        let mut cf_report = cf_config::reconcile(&db, "data", &data_config)?;
-        cf_report.extend(cf_config::reconcile(&db, "meta", &meta_config)?);
+        let data_rec = cf_config::reconcile(&db, &data, "data", &data_config, reconcile_mode)?;
+        let meta_rec = cf_config::reconcile(&db, &meta, "meta", &meta_config, reconcile_mode)?;
+        let cf_report: Vec<_> = data_rec.report.into_iter().chain(meta_rec.report).collect();
+        let cf_create_only_drift: Vec<_> = data_rec
+            .create_only_drift
+            .into_iter()
+            .chain(meta_rec.create_only_drift)
+            .collect();
         let hlc = Arc::new(Hlc::new());
 
         // Seed scrub: every `meta` key describes the node that wrote it (the
@@ -968,6 +981,7 @@ impl Store {
             restored,
             maintenance,
             cf_config: cf_report,
+            cf_create_only_drift,
             replication_observer,
             shards,
             shard_handles,

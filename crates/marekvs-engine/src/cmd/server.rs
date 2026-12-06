@@ -453,9 +453,10 @@ pub async fn info(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
 }
 
 /// `# Persistence`. Column-family settings are the PERSISTED values, the ones
-/// in force: ondaDB fixes them when a family is created, so the environment
-/// of this boot may ask for something else. Each such field also gets a
-/// `_requested` line, and `cf_config_mismatches` counts them.
+/// in force. The open alters the ones ondaDB can change on a live family, so
+/// only create-only fields (or a change ondaDB refused) can differ from what
+/// the environment asks for. Each such field also gets a `_requested` line,
+/// and `cf_config_mismatches` counts them.
 fn persistence_info(store: &crate::store::Store) -> String {
     let sync_mode = store
         .cf_config
@@ -476,7 +477,11 @@ fn persistence_info(store: &crate::store::Store) -> String {
             ));
         }
     }
-    out.push_str(&format!("cf_config_mismatches:{mismatches}\r\n\r\n"));
+    out.push_str(&format!("cf_config_mismatches:{mismatches}\r\n"));
+    out.push_str(&format!(
+        "cf_create_only_drift:{}\r\n\r\n",
+        store.cf_create_only_drift.len()
+    ));
     out
 }
 

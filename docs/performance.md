@@ -112,15 +112,19 @@ of a value of 512 bytes or more, unless `MAREKVS_VLOG_VALUE_CACHE_BYTES` is
 set. If p99 read latency is your constraint and your working set does not fit
 `MAREKVS_BLOCK_CACHE_BYTES`, stay on `lz4`.
 
-The layout is recorded in the data directory when it is first created.
-Changing the variable later has no effect on an existing directory: the open
-logs a warning, and `INFO persistence` shows `cf_data_compression` (in force)
-and `cf_data_compression_requested`. Metrics show the same through
-`marekvs_db_cf_config_info{field="compression"}` and
-`marekvs_db_cf_config_mismatch`. To convert a node, replace it: stop it, wipe
-its data directory, start it with the new value, and let it re-sync from its
-peers (replication factor 2 or more, one node at a time). Full measurements
-are in design/09-performance.md.
+Changing the variable and restarting applies the new layout to an existing
+data directory (unless `MAREKVS_CF_RECONCILE=report`; see the README's
+upgrade note): the open logs the change at `info`, and `INFO persistence`
+shows `cf_data_compression` (in force). Metrics show the same through
+`marekvs_db_cf_config_info{field="compression"}`. The change is reversible
+the same way. It affects tables written afterwards, so a node holds a mix of
+codecs until compaction has rewritten its older tables. That happens
+gradually: the periodic compaction interval revisits every table within a
+day by default. To convert at once, run `DEBUG RECLAIM ALL` (add `FORCE` to
+waive its backup, free-space and debt gates). It rewrites nearly the whole
+store, so check free disk against `MAREKVS_DISK_HIGH_WATER_PCT` first:
+moving to a weaker codec grows the data set. Full measurements are in
+design/09-performance.md.
 
 ### Tombstone-density compaction
 
@@ -140,12 +144,12 @@ threshold.
   run, `0.3` cut mean disk use by 73% and read p50/p99 by 33%/20%, at 9% more
   bytes written per op. Details and caveats are in
   [the investigation](investigations/2026-12-06-tombstone-density.md).
-- **When it takes effect.** Only on a **new data directory**. ondaDB persists
-  the value when the `data` family is created and cannot change it afterwards.
-  Setting the variable on an existing node logs a warning at start, and
+- **When it takes effect.** At the next start, on new and existing data
+  directories alike (ondaDB 0.23.1 alters the live family; the open logs the
+  change and schedules the family for compaction so an idle node is
+  re-evaluated). Clearing the variable switches it off the same way.
   `INFO persistence` and `marekvs_db_cf_config{field="tombstone_density_trigger"}`
-  show the value actually in force. Rolling back means rebuilding the node's
-  data directory.
+  show the value actually in force.
 - **Whether it would help.** Check `marekvs_db_tombstones / marekvs_db_entries`
   first. Near zero means it has nothing to do. Once it is on,
   `marekvs_db_tombstone_density_compactions` counts the jobs it picked.
