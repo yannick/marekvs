@@ -298,6 +298,7 @@ impl Engine {
         let metrics = metrics::Metrics::new(store.node_id);
         store.maintenance.metrics.register(&metrics.registry);
         store.views.metrics.register(&metrics.registry);
+        metrics.observe_format_upgrade(store.format_upgrade.as_ref());
         let backup = backup::BackupManager::new(&metrics.registry);
         let now = store::now_ms();
         let run_id = format!(

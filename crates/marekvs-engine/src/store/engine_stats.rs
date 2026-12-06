@@ -1,13 +1,19 @@
-//! ondaDB statistics → `marekvs_db_*` gauges.
+//! ondaDB statistics → `marekvs_db_*` series.
 //!
 //! One place that reads the engine's counters and publishes them, called by
-//! the replication layer's 2 s stats task. ondaDB's counters reset at open,
-//! so every value here is a gauge, not a Prometheus counter.
+//! the replication layer's 2 s stats task. New engine series belong here, not
+//! in the stats task.
 //!
-//! New engine gauges belong here, not in the stats task.
+//! Two conventions coexist. The series exported before ondaDB 0.23 mirror
+//! cumulative engine counters into **gauges** (`marekvs_db_bloom_skips_total`,
+//! `marekvs_db_periodic_compactions`, ...); they keep that type and name so no
+//! existing query breaks. Cumulative series added since are real
+//! **counters** named `*_total`, mirrored by delta with
+//! [`mirror_counter`]: the engine's counters and the registry both start at
+//! zero with the open, so the two stay equal.
 
 use super::Store;
-use crate::metrics::Metrics;
+use crate::metrics::{mirror_counter, Metrics};
 
 /// The values the caller still needs after publishing.
 #[derive(Debug, Clone, Copy)]
@@ -24,11 +30,7 @@ pub fn publish_engine_stats(store: &Store, m: &Metrics) -> EngineStatsSample {
     // store:: keeps the authoritative count on a plain atomic (it is
     // incremented from shard threads, which hold no Metrics handle); mirror
     // the delta into the registry.
-    let scans = super::scan_errors_total();
-    let mirrored = m.scan_errors_total.get();
-    if scans > mirrored {
-        m.scan_errors_total.inc_by(scans - mirrored);
-    }
+    mirror_counter(&m.scan_errors_total, super::scan_errors_total());
 
     // Resident reader memory is the number that grew to dominate while being
     // invisible before ondaDB 0.7, and bloom_skips/sst_probes is how an
@@ -72,6 +74,31 @@ pub fn publish_engine_stats(store: &Store, m: &Metrics) -> EngineStatsSample {
     m.db_compactions.set(cf.compaction_count as i64);
     m.db_tombstone_density_compactions
         .set(cf.tombstone_density_compactions as i64);
+
+    // Block cache: fill against capacity, foreground hit rate, and churn.
+    // Eviction pressure has to be read against bytes and misses; ondaDB does
+    // not surface an entry count.
+    m.db_block_cache_bytes.set(db.block_cache_bytes);
+    m.db_block_cache_capacity_bytes
+        .set(store.block_cache_capacity as i64);
+    mirror_counter(&m.db_block_cache_hits_total, db.block_cache_hits);
+    mirror_counter(&m.db_block_cache_misses_total, db.block_cache_misses);
+    mirror_counter(&m.db_block_cache_evictions_total, db.block_cache_evictions);
+    m.db_vlog_cache_bytes.set(db.vlog_cache_bytes);
+    mirror_counter(&m.db_vlog_cache_hits_total, db.vlog_cache_hits);
+    mirror_counter(&m.db_vlog_cache_misses_total, db.vlog_cache_misses);
+    mirror_counter(&m.db_point_reads_total, cf.point_reads);
+    mirror_counter(&m.db_table_syncs_total, store.db.table_sync_count());
+    // A failing compaction leaves every trigger counter flat, which looks the
+    // same as having nothing to do; the error text goes to the log, once per
+    // tick in which the count advanced.
+    if mirror_counter(&m.db_compaction_failures_total, cf.compaction_failures) > 0 {
+        tracing::warn!(
+            failures = cf.compaction_failures,
+            error = cf.last_compaction_error.as_deref().unwrap_or("unknown"),
+            "data-family compaction failed"
+        );
+    }
 
     // Effective (persisted) column-family config. Fixed for the life of the
     // open; republished each tick so it needs no separate init path.
@@ -141,32 +168,26 @@ fn publish_reclaim(store: &Store, m: &Metrics) {
         .set(r.dirty_tables.load(Relaxed) as i64);
     m.reclaim_pending_partitions
         .set(r.pending_partitions.load(Relaxed) as i64);
-    let mirror = |c: &prometheus::IntCounter, v: u64| {
-        let have = c.get();
-        if v > have {
-            c.inc_by(v - have);
-        }
-    };
-    mirror(&m.reclaim_cycles_total, r.cycles_total.load(Relaxed));
-    mirror(&m.reclaim_flushes_total, r.flushes_total.load(Relaxed));
-    mirror(
+    mirror_counter(&m.reclaim_cycles_total, r.cycles_total.load(Relaxed));
+    mirror_counter(&m.reclaim_flushes_total, r.flushes_total.load(Relaxed));
+    mirror_counter(
         &m.reclaim_excised_tables_total,
         r.excised_tables_total.load(Relaxed),
     );
-    mirror(&m.reclaim_chunks_total, r.chunks_total.load(Relaxed));
-    mirror(
+    mirror_counter(&m.reclaim_chunks_total, r.chunks_total.load(Relaxed));
+    mirror_counter(
         &m.reclaim_freed_bytes_total,
         r.freed_bytes_total.load(Relaxed),
     );
-    mirror(
+    mirror_counter(
         &m.reclaim_deferred_space_total,
         r.deferred_space_total.load(Relaxed),
     );
-    mirror(
+    mirror_counter(
         &m.reclaim_deferred_backup_total,
         r.deferred_backup_total.load(Relaxed),
     );
-    mirror(&m.reclaim_failures_total, r.failures_total.load(Relaxed));
+    mirror_counter(&m.reclaim_failures_total, r.failures_total.load(Relaxed));
     let mirror_secs = |c: &prometheus::Counter, micros: u64| {
         let v = micros as f64 / 1e6;
         let have = c.get();

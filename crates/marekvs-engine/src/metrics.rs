@@ -165,6 +165,12 @@ pub struct Metrics {
     /// SSTable probes skipped by a bloom-filter negative, and probes actually
     /// issued. The ratio is the direct check that ondaDB 0.7.1's bloom-sizing
     /// fix is live — before it, compacted tables measured **zero** skips.
+    ///
+    /// Since ondaDB 0.10 a point read skips tables whose `max_seq` is at or
+    /// below the version already found **before** consulting their filter, and
+    /// such tables count as neither. A read-mostly-hits workload therefore
+    /// shows a low ratio that is healthy; zero skips with rising probes on a
+    /// miss-heavy workload is still the broken-filter signal.
     pub db_bloom_skips_total: IntGauge,
     pub db_sst_probes_total: IntGauge,
     /// Successful physical WAL `sync_data()` calls. Under `SyncMode::None` this
@@ -177,6 +183,55 @@ pub struct Metrics {
     pub db_deletions_paused: IntGauge,
     /// Obsolete table files queued behind those pauses.
     pub db_deletions_queued: IntGauge,
+
+    // Engine counters added with ondaDB 0.23 (plan 09). Unlike the gauge-typed
+    // series above, these are real counters mirrored by delta
+    // ([`mirror_counter`]): the engine value and the registry both start at
+    // zero with the process, and a decrease is treated as a reset.
+    /// Bytes the block cache holds now (klog data blocks plus cached vlog
+    /// values), and the capacity it was opened with
+    /// (`MAREKVS_BLOCK_CACHE_BYTES`).
+    pub db_block_cache_bytes: IntGauge,
+    pub db_block_cache_capacity_bytes: IntGauge,
+    /// Klog data-block lookups. Foreground reads only: ondaDB's own flush and
+    /// compaction neither count nor admit. marekvs's anti-entropy, expiry and
+    /// bootstrap scans run on shard threads and do count.
+    pub db_block_cache_hits_total: IntCounter,
+    pub db_block_cache_misses_total: IntCounter,
+    /// Entries the clock hand evicted to stay under capacity.
+    pub db_block_cache_evictions_total: IntCounter,
+    /// Decoded vlog values served from or missed in the block cache, and the
+    /// share of `db_block_cache_bytes` they hold. All zero unless
+    /// `MAREKVS_VLOG_VALUE_CACHE_BYTES` > 0.
+    pub db_vlog_cache_hits_total: IntCounter,
+    pub db_vlog_cache_misses_total: IntCounter,
+    pub db_vlog_cache_bytes: IntGauge,
+    /// Point lookups served by `data`, each key of a batch counted. The
+    /// denominator for `db_sst_probes_total` per read.
+    pub db_point_reads_total: IntCounter,
+    /// `data` compaction attempts that returned an error. The message is
+    /// logged when this advances; it is not a label.
+    pub db_compaction_failures_total: IntCounter,
+    /// Tables a flush or compaction synced (klog, vlog and directory, once per
+    /// table): a durability assertion like `db_wal_syncs_total`, and the rate
+    /// of tables written.
+    pub db_table_syncs_total: IntCounter,
+
+    // Format upgrade (0.9 → epoch 1), from the report persisted in `meta` by
+    // the open that converted (see `store::format_upgrade`). Zero on a node
+    // that never converted; `_info` is absent there.
+    pub db_format_upgrade_info: IntGaugeVec, // {verify, resumed}
+    pub db_format_upgrade_duration_seconds: prometheus::Gauge,
+    pub db_format_upgrade_source_bytes: IntGauge,
+    pub db_format_upgrade_upgraded_bytes: IntGauge,
+    pub db_format_upgrade_tables: IntGauge,
+    pub db_format_upgrade_entries: IntGauge,
+    pub db_format_upgrade_timestamp_seconds: IntGauge,
+    /// Bytes under `<data_dir>/.db.pre-yolo-*`: the kept 0.9 directory, which
+    /// `marekvs_db_total_bytes` does not see. Measured by a directory walk, so
+    /// it is right on nodes converted before the report was persisted.
+    pub db_format_upgrade_backup_bytes: IntGauge,
+
     pub ring_ops: IntGauge,
     pub ring_bytes: IntGauge,
     pub join_gate_pending_pids: IntGauge,
@@ -601,6 +656,113 @@ impl Metrics {
                 "marekvs_db_deletions_queued",
                 "Obsolete table files queued behind a deletion pause"
             ),
+            db_block_cache_bytes: gauge!(
+                registry,
+                "marekvs_db_block_cache_bytes",
+                "Bytes the block cache holds (klog blocks plus cached vlog values)"
+            ),
+            db_block_cache_capacity_bytes: gauge!(
+                registry,
+                "marekvs_db_block_cache_capacity_bytes",
+                "Block cache capacity (MAREKVS_BLOCK_CACHE_BYTES)"
+            ),
+            db_block_cache_hits_total: counter!(
+                registry,
+                "marekvs_db_block_cache_hits_total",
+                "Klog data-block cache hits on foreground reads"
+            ),
+            db_block_cache_misses_total: counter!(
+                registry,
+                "marekvs_db_block_cache_misses_total",
+                "Klog data-block cache misses on foreground reads"
+            ),
+            db_block_cache_evictions_total: counter!(
+                registry,
+                "marekvs_db_block_cache_evictions_total",
+                "Block cache entries evicted to stay under capacity"
+            ),
+            db_vlog_cache_hits_total: counter!(
+                registry,
+                "marekvs_db_vlog_cache_hits_total",
+                "Decoded vlog values served from the block cache"
+            ),
+            db_vlog_cache_misses_total: counter!(
+                registry,
+                "marekvs_db_vlog_cache_misses_total",
+                "Decoded vlog values looked up in the block cache and not found"
+            ),
+            db_vlog_cache_bytes: gauge!(
+                registry,
+                "marekvs_db_vlog_cache_bytes",
+                "Bytes of the block cache held by decoded vlog values"
+            ),
+            db_point_reads_total: counter!(
+                registry,
+                "marekvs_db_point_reads_total",
+                "Point lookups served by the data family (every key of a batch)"
+            ),
+            db_compaction_failures_total: counter!(
+                registry,
+                "marekvs_db_compaction_failures_total",
+                "Data-family compaction attempts that returned an error"
+            ),
+            db_table_syncs_total: counter!(
+                registry,
+                "marekvs_db_table_syncs_total",
+                "Tables a flush or compaction synced to disk"
+            ),
+            db_format_upgrade_info: {
+                let v = IntGaugeVec::new(
+                    Opts::new(
+                        "marekvs_db_format_upgrade_info",
+                        "1 when this database was converted from the ondaDB 0.9 format; \
+                         absent otherwise",
+                    ),
+                    &["verify", "resumed"],
+                )
+                .unwrap();
+                registry.register(Box::new(v.clone())).unwrap();
+                v
+            },
+            db_format_upgrade_duration_seconds: {
+                let g = prometheus::Gauge::new(
+                    "marekvs_db_format_upgrade_duration_seconds",
+                    "Wall time of the 0.9 format conversion (0 when never converted)",
+                )
+                .unwrap();
+                registry.register(Box::new(g.clone())).unwrap();
+                g
+            },
+            db_format_upgrade_source_bytes: gauge!(
+                registry,
+                "marekvs_db_format_upgrade_source_bytes",
+                "Bytes of the 0.9 database directory before conversion"
+            ),
+            db_format_upgrade_upgraded_bytes: gauge!(
+                registry,
+                "marekvs_db_format_upgrade_upgraded_bytes",
+                "Bytes of the rebuilt database directory at the swap"
+            ),
+            db_format_upgrade_tables: gauge!(
+                registry,
+                "marekvs_db_format_upgrade_tables",
+                "Epoch-1 tables the conversion wrote"
+            ),
+            db_format_upgrade_entries: gauge!(
+                registry,
+                "marekvs_db_format_upgrade_entries",
+                "Internal entries the conversion wrote"
+            ),
+            db_format_upgrade_timestamp_seconds: gauge!(
+                registry,
+                "marekvs_db_format_upgrade_timestamp_seconds",
+                "Unix time the conversion finished (0 when never converted)"
+            ),
+            db_format_upgrade_backup_bytes: gauge!(
+                registry,
+                "marekvs_db_format_upgrade_backup_bytes",
+                "Bytes held by kept pre-conversion directories (<data_dir>/.db.pre-yolo-*)"
+            ),
             ring_ops: gauge!(
                 registry,
                 "marekvs_ring_ops",
@@ -890,6 +1052,30 @@ impl Metrics {
         String::from_utf8(buf).unwrap_or_default()
     }
 
+    /// Publish the persisted format-upgrade report, once per open. `None`
+    /// leaves the numeric gauges at 0 and the `_info` series absent.
+    pub fn observe_format_upgrade(
+        &self,
+        info: Option<&crate::store::format_upgrade::FormatUpgradeInfo>,
+    ) {
+        let Some(i) = info else {
+            return;
+        };
+        self.db_format_upgrade_info
+            .with_label_values(&[i.verify_label(), if i.resumed { "true" } else { "false" }])
+            .set(1);
+        self.db_format_upgrade_duration_seconds
+            .set(i.duration_ms as f64 / 1000.0);
+        self.db_format_upgrade_source_bytes
+            .set(i.source_bytes as i64);
+        self.db_format_upgrade_upgraded_bytes
+            .set(i.upgraded_bytes as i64);
+        self.db_format_upgrade_tables.set(i.tables as i64);
+        self.db_format_upgrade_entries.set(i.entries as i64);
+        self.db_format_upgrade_timestamp_seconds
+            .set((i.completed_unix_ms / 1000) as i64);
+    }
+
     /// Per-command instrumentation used by `Engine::dispatch`.
     pub fn observe_command(&self, cmd: &str, seconds: f64, errored: bool) {
         let cmd_lower = cmd.to_ascii_lowercase();
@@ -902,6 +1088,26 @@ impl Metrics {
         self.command_duration_seconds
             .with_label_values(&[&cmd_lower])
             .observe(seconds);
+    }
+}
+
+/// Mirror a cumulative value kept elsewhere (an engine counter, a store
+/// atomic) into a registry counter by adding the difference. Returns the
+/// amount added.
+///
+/// Comparing against the counter itself is only right while the source and
+/// the registry share a lifetime, which they do: `Metrics` is built by
+/// `Engine::new` for one opened `Store`. A source that falls below the
+/// counter is not treated as a reset (adding its whole value every tick
+/// would run away); the counter holds until the source passes it. Sources
+/// that do reset mid-process (read profiling) need an explicit last value.
+pub fn mirror_counter(c: &IntCounter, value: u64) -> u64 {
+    let have = c.get();
+    if value > have {
+        c.inc_by(value - have);
+        value - have
+    } else {
+        0
     }
 }
 
@@ -989,5 +1195,83 @@ impl DiffMetrics {
             .unwrap();
         registry.register(Box::new(m.rejections.clone())).unwrap();
         m
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_series_are_registered_once_with_their_types() {
+        let text = Metrics::new(1).render(crate::store::now_ms(), 0);
+        let counters = [
+            "marekvs_db_block_cache_hits_total",
+            "marekvs_db_block_cache_misses_total",
+            "marekvs_db_block_cache_evictions_total",
+            "marekvs_db_vlog_cache_hits_total",
+            "marekvs_db_vlog_cache_misses_total",
+            "marekvs_db_point_reads_total",
+            "marekvs_db_compaction_failures_total",
+            "marekvs_db_table_syncs_total",
+        ];
+        let gauges = [
+            "marekvs_db_block_cache_bytes",
+            "marekvs_db_block_cache_capacity_bytes",
+            "marekvs_db_vlog_cache_bytes",
+            "marekvs_db_format_upgrade_duration_seconds",
+            "marekvs_db_format_upgrade_source_bytes",
+            "marekvs_db_format_upgrade_upgraded_bytes",
+            "marekvs_db_format_upgrade_tables",
+            "marekvs_db_format_upgrade_entries",
+            "marekvs_db_format_upgrade_timestamp_seconds",
+            "marekvs_db_format_upgrade_backup_bytes",
+        ];
+        for (names, ty) in [(&counters[..], "counter"), (&gauges[..], "gauge")] {
+            for name in names {
+                let line = format!("# TYPE {name} {ty}\n");
+                assert_eq!(text.matches(&line).count(), 1, "{name}");
+            }
+        }
+        // A vector with no child yet renders nothing; it appears on use.
+        assert!(!text.contains("marekvs_db_format_upgrade_info"));
+    }
+
+    #[test]
+    fn mirror_counter_adds_only_growth() {
+        let c = IntCounter::new("c", "c").unwrap();
+        assert_eq!(mirror_counter(&c, 5), 5);
+        assert_eq!(mirror_counter(&c, 5), 0);
+        assert_eq!(mirror_counter(&c, 12), 7);
+        assert_eq!(c.get(), 12);
+        // A source below the counter holds it rather than running away.
+        assert_eq!(mirror_counter(&c, 3), 0);
+        assert_eq!(mirror_counter(&c, 4), 0);
+        assert_eq!(c.get(), 12);
+        assert_eq!(mirror_counter(&c, 13), 1);
+    }
+
+    #[test]
+    fn format_upgrade_info_is_published() {
+        let m = Metrics::new(1);
+        let info = crate::store::format_upgrade::FormatUpgradeInfo {
+            source_bytes: 1000,
+            upgraded_bytes: 900,
+            duration_ms: 2500,
+            tables: 3,
+            entries: 400,
+            column_families: 2,
+            completed_unix_ms: 1_700_000_000_123,
+            verify_scan: false,
+            resumed: true,
+        };
+        m.observe_format_upgrade(Some(&info));
+        let text = m.render(crate::store::now_ms(), 0);
+        assert!(
+            text.contains("marekvs_db_format_upgrade_info{resumed=\"true\",verify=\"counts\"} 1")
+        );
+        assert!(text.contains("marekvs_db_format_upgrade_duration_seconds 2.5"));
+        assert!(text.contains("marekvs_db_format_upgrade_timestamp_seconds 1700000000"));
+        assert_eq!(m.db_format_upgrade_upgraded_bytes.get(), 900);
     }
 }
