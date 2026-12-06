@@ -202,6 +202,31 @@ raise; measure before doing so.
 | `finish_compactions_on_close` | off, `MAREKVS_FINISH_COMPACTIONS_ON_CLOSE` | prompt shutdown inside the 60 s k8s grace, at the cost of a deeper L0 on the restarted pod |
 | debt write-stop | 6 GiB / 4 GiB | marekvs refuses client writes below ondaDB's 8 GiB hard pacing ceiling, which blocks the commit *on a shard thread* — see `Engine::compaction_stopped` |
 
+### Disk reclaim after a purge (plan 04)
+
+The purge used to call `excise_covered` right after its `delete_range`, while
+the tombstone was still in the memtable; excise only trusts durable
+fragments, so it always returned 0. A store-owned reclaim worker
+(`store/reclaim.rs`) now owns every manual flush, excise and `compact_range`:
+one flush and one excise per purge sweep (`MAREKVS_RECLAIM_MODE=excise`, the
+default), plus partition-aligned chunked `compact_range` in mode `compact`,
+gated on a running backup (deletion pause), a free-space preflight computed
+from `table_metadata()`, and compaction debt. `Store::close` waits for its
+in-flight call before `db.close()`.
+
+Measured on a 2 GiB single node with scattered purges
+(`tests/reclaim_bench.rs`; docs/disk-reclaim.md has the table): excise frees
+nothing at this size (partitions of 0.5 MiB never cover a 16 MiB table);
+`compact` frees 99% at 4.6x / 13.9x / 78x bytes written per byte freed for
+25% / 10% / 2% purges. Not enough for a default. The dominant cost is
+structural: the flush writes one table whose fragments span every purged
+partition, and ondaDB's push takes every next-level table overlapping a
+source's whole span (`gather_target`), so the first chunk rewrites nearly
+everything below it. Cutting bottom tables at partition boundaries (ondaDB's
+partitioner) would let excise free a purged partition's bottom tables with no
+rewrite; that, or a fragment-aware push in ondaDB, is the way to make
+reclamation cheap.
+
 ### Memory
 
 - No user data in process heaps beyond transient buffers — ondaDB block cache

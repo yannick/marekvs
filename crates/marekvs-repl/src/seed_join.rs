@@ -734,9 +734,14 @@ impl ReplEngine {
                 .metrics
                 .seed_purged_unowned_pids_total
                 .inc_by(purged);
-            let db = self.store.db.clone();
-            let data = self.store.data.clone();
-            let _ = tokio::task::spawn_blocking(move || db.excise_covered(&data)).await;
+            // The reclaim worker flushes the range tombstones first; an
+            // excise straight after the range deletes would see none of them.
+            let with_data = self.partitions_with_data().await;
+            self.store.reclaim.request(store::reclaim::ReclaimRequest {
+                trigger: store::reclaim::Trigger::Seed,
+                purged,
+                partitions_with_data: Some(with_data),
+            });
         }
         // `alive:last` (only written while Active) is set to when the data is
         // in sync as of, BEFORE `seed:state` goes: a crash after this point
@@ -804,14 +809,26 @@ impl ReplEngine {
 
     async fn retry_unpurged(&self) {
         let pids: Vec<Pid> = self.seed.lock().unpurged.iter().copied().collect();
+        let mut purged = 0u64;
         for pid in pids {
             match self.purge_unowned(pid).await {
-                Ok(_) => {
+                Ok(dropped) => {
+                    purged += u64::from(dropped);
                     self.seed.lock().unpurged.remove(&pid);
                     tracing::info!(pid, "seed: leftover unowned partition purged");
                 }
                 Err(e) => tracing::warn!(pid, error = %e, "seed: purge retry failed"),
             }
+        }
+        if purged > 0 {
+            // As after the first pass: the range tombstones only free disk
+            // once the reclaim worker has flushed and excised.
+            let with_data = self.partitions_with_data().await;
+            self.store.reclaim.request(store::reclaim::ReclaimRequest {
+                trigger: store::reclaim::Trigger::Seed,
+                purged,
+                partitions_with_data: Some(with_data),
+            });
         }
     }
 

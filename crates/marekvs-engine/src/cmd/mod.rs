@@ -81,6 +81,9 @@ async fn dispatch_inner(
     // apply) are exempt — refusing merges would silently diverge a follower.
     if !sess.internal && Engine::is_write_command(name) {
         use std::sync::atomic::Ordering::Relaxed;
+        if engine.shutting_down.load(Relaxed) {
+            return Reply::err("MISCONF server is shutting down; write commands are rejected");
+        }
         if engine.write_stopped.load(Relaxed) {
             return Reply::err(
                 "MISCONF disk usage above high-water mark; write commands are rejected \
@@ -139,11 +142,24 @@ async fn dispatch_inner(
             // A running backup holds ondaDB's deletion pause and uploads from
             // the database being closed: cancel it first (bounded).
             engine
+                .shutting_down
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            engine
                 .backup
                 .shutdown(std::time::Duration::from_secs(10))
                 .await;
-            if let Err(e) = engine.store.db.close() {
-                tracing::error!(?e, "storage close failed on SHUTDOWN; exiting anyway");
+            // Store::close waits for an in-flight reclaim call first; ondaDB's
+            // close would otherwise release resources a compact_range is using.
+            let store = engine.store.clone();
+            // Half the budget for an in-flight reclaim call, the rest for
+            // db.close(), as on SIGTERM.
+            let timeout = crate::store::close_timeout() / 2;
+            match tokio::task::spawn_blocking(move || store.close(timeout)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::error!(%e, "storage close failed on SHUTDOWN; exiting anyway")
+                }
+                Err(e) => tracing::error!(%e, "storage close task panicked on SHUTDOWN"),
             }
             std::process::exit(0)
         }

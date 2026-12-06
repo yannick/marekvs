@@ -430,6 +430,10 @@ the write path since `bump` always inserts the bumping node's slot.
 Counter-valued fields are a data-format change, so writing one is gated on
 every peer in the view announcing `features::COUNTER_FIELD`
 (`Engine::counter_fields`); until then HINCRBY keeps the old LWW behaviour.
+Before the mesh acceptor answered Hello (plan 04), a node learned the
+features only of peers that dialed it, i.e. lower node ids, so in practice
+only the highest-id node ever enabled counter-valued fields and the rest
+stayed on LWW. A cluster of current builds enables them on every node.
 Inspect the per-dot state with `DEBUG COUNTERSTATE <key> <field>`.
 
 Same-node concurrency is exact everywhere (shard serialization); INCRBYFLOAT

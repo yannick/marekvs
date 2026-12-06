@@ -29,7 +29,7 @@ nodes can briefly observe different values. See [Consistency](../consistency/).
 | `FLUSHALL` `FLUSHDB` | Clear data. |
 | `TIME` | Server time. |
 | `REPLICAOF` / `SLAVEOF` | Follow a real Redis master (live migration). |
-| `SHUTDOWN` `DEBUG` | Lifecycle / debug helpers. |
+| `SHUTDOWN` `DEBUG` | Lifecycle / debug helpers. `DEBUG RECLAIM STATUS\|RUN\|RANGE lo hi\|ALL [FORCE]` drives this node's disk-reclaim worker — see [Disk reclaim](../disk-reclaim/). |
 | `BACKUP` | marekvs extension: start (`BACKUP [FULL]`), inspect (`STATUS`, `LIST`) or `ABORT` this node's online backup — see [Backup & restore](../backup/). |
 | `CLUSTER INFO/MYID/KEYSLOT/SLOTS/SHARDS/NODES` | Read-only topology for cluster-aware client routing. See [Cluster protocol](../cluster-protocol/). |
 

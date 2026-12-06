@@ -222,6 +222,13 @@ pub struct Engine {
     /// replication, AE and bootstrap apply via `apply_op_from` (bypasses
     /// dispatch) and REPLICAOF applies with `Session.internal`.
     pub write_stopped: std::sync::atomic::AtomicBool,
+    /// Set once by a shutdown (SIGTERM or `SHUTDOWN`) before storage closes;
+    /// never cleared. Refuses client writes like
+    /// [`write_stopped`](Self::write_stopped) but is a separate flag because
+    /// the disk guard owns that one and clears it every 2 s when the disk is
+    /// below its low-water mark — which used to undo the shutdown's write
+    /// refusal while the close was still flushing.
+    pub shutting_down: std::sync::atomic::AtomicBool,
     /// Compaction-debt write stop. Same mechanism and the same exemptions as
     /// [`write_stopped`](Self::write_stopped), a different cause.
     ///
@@ -320,6 +327,7 @@ impl Engine {
             cluster_topology: parking_lot::RwLock::new(None),
             replicaof: parking_lot::RwLock::new(None),
             write_stopped: std::sync::atomic::AtomicBool::new(false),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
             compaction_stopped: std::sync::atomic::AtomicBool::new(false),
             counter_fields: std::sync::atomic::AtomicBool::new(false),
             tcp_port: std::sync::atomic::AtomicU16::new(6379),

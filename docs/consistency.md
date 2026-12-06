@@ -161,7 +161,8 @@ restart requires fresh discovery. Wall-clock changes are rechecked within one
 second. This preserves expiry while eliminating repeated scans of persistent data.
 
 Cold data remains available for stranded-record anti-entropy after ownership
-loss. Cleanup requires the configured retention delay (15 minutes by default),
+loss. Cleanup requires the node itself to be Active (not joining or leaving),
+the configured retention delay (15 minutes by default),
 a healthy full owner set, no active rejoin, and clean proof exchanges (three by default, configured with
 `MAREKVS_COLD_PURGE_CLEAN_ROUNDS`) for
 the current data generation and membership epoch. A feature-negotiated request
@@ -172,6 +173,11 @@ anti-entropy, but cannot supply cleanup proofs until upgraded.
 The final eligibility check, bounded empty probe and local range delete run on
 the owning shard under a stable placement view. An already empty partition emits
 no new range tombstone. Clean proofs are rebuilt after restart.
+
+The range delete masks the partition at once but frees no disk by itself. Once
+per sweep, the store's reclaim worker flushes the tombstone into an SSTable and
+unlinks the tables it wholly covers, and in `compact` mode also compacts the
+partially covered ones. See [Disk reclaim after a rebalance](../disk-reclaim/).
 
 Observe `marekvs_expiry_iterators_total` and `marekvs_expiry_records_total` to
 check that discovery settles. `marekvs_db_range_fragments` counts catalogued SST

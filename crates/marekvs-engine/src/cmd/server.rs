@@ -751,6 +751,9 @@ pub async fn debug(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             })
             .await;
     }
+    if args.len() >= 2 && eq_ignore_case(&args[1], "RECLAIM") {
+        return debug_reclaim(engine, &args[2..]);
+    }
     if args.len() >= 2 && eq_ignore_case(&args[1], "SLEEP") {
         if let Some(secs) = args
             .get(2)
@@ -761,6 +764,70 @@ pub async fn debug(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         }
     }
     Reply::ok()
+}
+
+/// `DEBUG RECLAIM STATUS | RUN | RANGE <pid-lo> <pid-hi> | ALL [FORCE]`
+/// (plan 04): the node-local reclaim worker (`store::reclaim`). Never
+/// replicated, and not a write command, so it works while the node answers
+/// `MISCONF`. Everything but `STATUS` only queues work and returns `+OK`;
+/// progress is in `STATUS` and the `marekvs_reclaim_*` metrics.
+fn debug_reclaim(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
+    use crate::store::reclaim::{ReclaimRequest, Sweep, PID_END};
+    let reclaim = &engine.store.reclaim;
+    let sub = args
+        .first()
+        .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase());
+    let pid = |raw: &[u8]| -> Option<u16> {
+        std::str::from_utf8(raw)
+            .ok()?
+            .parse::<u32>()
+            .ok()
+            .filter(|&p| p < PID_END)
+            .map(|p| p as u16)
+    };
+    match (sub.as_deref(), args.len()) {
+        (Some("STATUS"), 1) => {
+            let mut out = Vec::new();
+            for (k, v) in reclaim.status().fields() {
+                out.push(Reply::Bulk(k.as_bytes().to_vec()));
+                out.push(Reply::Bulk(v.into_bytes()));
+            }
+            Reply::Array(out)
+        }
+        (Some("RUN"), 1) => {
+            reclaim.request(ReclaimRequest::operator());
+            Reply::ok()
+        }
+        (Some("RANGE"), 3) => {
+            let (Some(lo), Some(hi)) = (pid(&args[1]), pid(&args[2])) else {
+                return Reply::err(format!(
+                    "ERR partition ids must be integers in 0..{}",
+                    PID_END - 1
+                ));
+            };
+            if lo > hi {
+                return Reply::err("ERR pid-lo must not be above pid-hi");
+            }
+            match reclaim.request_sweep(Sweep::Range { lo, hi }) {
+                Ok(()) => Reply::ok(),
+                Err(e) => Reply::err(format!("ERR {e}")),
+            }
+        }
+        (Some("ALL"), 1) | (Some("ALL"), 2) => {
+            let force = match args.get(1) {
+                None => false,
+                Some(a) if eq_ignore_case(a, "FORCE") => true,
+                Some(_) => return Reply::err("ERR syntax error: DEBUG RECLAIM ALL [FORCE]"),
+            };
+            match reclaim.request_sweep(Sweep::All { force }) {
+                Ok(()) => Reply::ok(),
+                Err(e) => Reply::err(format!("ERR {e}")),
+            }
+        }
+        _ => Reply::err(
+            "ERR syntax error: DEBUG RECLAIM STATUS | RUN | RANGE <pid-lo> <pid-hi> | ALL [FORCE]",
+        ),
+    }
 }
 
 /// `BACKUP [FULL] | STATUS | LIST | ABORT` (plan 01): node-local online

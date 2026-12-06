@@ -994,6 +994,11 @@ impl Failure {
 pub fn start(engine: &Arc<Engine>, force_full: bool) -> Result<String, StartError> {
     let mgr = &engine.backup;
     let cfg = mgr.config().ok_or(StartError::NotConfigured)?;
+    if engine.shutting_down.load(Ordering::Relaxed) {
+        return Err(StartError::Disk(
+            "MISCONF server is shutting down; backups are refused".into(),
+        ));
+    }
     if engine.write_stopped.load(Ordering::Relaxed) {
         return Err(StartError::Disk(
             "MISCONF disk usage above high-water mark; backups are refused until space is freed"
