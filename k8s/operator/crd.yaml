@@ -146,6 +146,16 @@ spec:
                         format: int32
                         nullable: true
                         type: integer
+                      peerWaitSeconds:
+                        description: |-
+                          MAREKVS_SEED_PEER_WAIT_SECS (default 600): a seeding pod that sees no
+                          Active member this long drops its seed and starts empty. Seeding needs
+                          a live cluster; when every pod starts empty (the whole cluster lost),
+                          none could ever verify, so the wait must be finite. Recover a whole
+                          cluster with `restore` (cluster mode) instead.
+                        format: int64
+                        nullable: true
+                        type: integer
                     type: object
                 required:
                 - destination

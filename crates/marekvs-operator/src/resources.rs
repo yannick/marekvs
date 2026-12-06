@@ -42,6 +42,14 @@ pub fn statefulset(cr: &MarekvsCluster, replicas: i32, partition: i32) -> Statef
     ];
     if let Some(b) = &spec.backup {
         env.extend(backup_env(b, &ns, &name));
+        if let Some(sd) = b
+            .seed
+            .as_ref()
+            .filter(|s| s.enabled && spec.restore.is_none())
+        {
+            env.push(json!({"name": "MAREKVS_SEED_PEER_WAIT_SECS",
+                            "value": sd.peer_wait_seconds.unwrap_or(600).max(1).to_string()}));
+        }
         if let Some(r) = &spec.restore {
             env.push(json!({"name": "MAREKVS_RESTORE_FROM", "value": r.from}));
             env.push(json!({"name": "MAREKVS_RESTORE_MODE", "value": r.mode}));
@@ -437,6 +445,7 @@ mod tests {
                 enabled: true,
                 max_age_seconds: Some(3600),
                 min_coverage_percent: Some(30),
+                peer_wait_seconds: None,
             }),
             ..Default::default()
         });
@@ -478,6 +487,26 @@ mod tests {
             .map(|e| (e.name, e.value.unwrap_or_default()))
             .collect();
         assert!(!main.contains_key("MAREKVS_RESTORE_FROM"));
+        // A seed needs a live cluster: when every pod starts empty (a whole
+        // cluster lost) none would ever finish. The server drops the seed
+        // after a finite wait; the default operator wait is 10 minutes.
+        assert_eq!(
+            main.get("MAREKVS_SEED_PEER_WAIT_SECS").map(String::as_str),
+            Some("600")
+        );
+        let mut c2 = c.clone();
+        c2.spec
+            .backup
+            .as_mut()
+            .unwrap()
+            .seed
+            .as_mut()
+            .unwrap()
+            .peer_wait_seconds = Some(30);
+        let pod = statefulset(&c2, 3, 0).spec.unwrap().template.spec.unwrap();
+        assert!(pod.containers[0].env.as_ref().unwrap().iter().any(|e| {
+            e.name == "MAREKVS_SEED_PEER_WAIT_SECS" && e.value.as_deref() == Some("30")
+        }));
 
         // Disabled, or overridden by a cluster restore: no init container.
         let mut off = c.clone();

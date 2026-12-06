@@ -145,6 +145,13 @@ pub struct SeedSpec {
     /// node's future partitions the pod starts empty (default 50).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_coverage_percent: Option<i32>,
+    /// MAREKVS_SEED_PEER_WAIT_SECS (default 600): a seeding pod that sees no
+    /// Active member this long drops its seed and starts empty. Seeding needs
+    /// a live cluster; when every pod starts empty (the whole cluster lost),
+    /// none could ever verify, so the wait must be finite. Recover a whole
+    /// cluster with `restore` (cluster mode) instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_wait_seconds: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
