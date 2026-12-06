@@ -215,6 +215,7 @@ and they move with ondaDB releases. Defaults below are ondaDB 0.8.0's.
 | `MAREKVS_BACKGROUND_IO_BPS` | `0` (off) | ceiling on background (flush + compaction) IO, so it cannot monopolise a shared device |
 | `MAREKVS_BACKGROUND_IO_BURST_BYTES` | `0` (off) | burst allowance for the above |
 | `MAREKVS_OBSOLETE_DELETE_BPS` | `0` (off) | ceiling on the paced obsolete-file deletion worker |
+| `MAREKVS_READ_PROFILING` | `false` | start with ondaDB read profiling on (`marekvs_db_read_profile_*`); also `CONFIG SET read-profiling` at runtime |
 | `MAREKVS_VLOG_VALUE_CACHE_BYTES` | `0` (off) | cache decoded vlog values; values above `klog_value_threshold` (512 B) live there |
 | `MAREKVS_FORMAT_UPGRADE` | `auto` | what to do with a database written by marekvs ≤ 0.3.6 (ondaDB 0.9 format): `auto` converts it on start, `forbid` refuses to start |
 | `MAREKVS_FORMAT_UPGRADE_VERIFY` | `scan` | how the conversion is checked before it is swapped in: `scan` compares every entry, `counts` only entry counts and the highest sequence |

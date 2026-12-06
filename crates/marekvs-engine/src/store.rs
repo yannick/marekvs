@@ -11,6 +11,7 @@ pub mod engine_stats;
 pub mod expiry;
 pub mod format_upgrade;
 pub mod layout;
+pub mod read_profile;
 pub mod read_view;
 pub mod reclaim;
 
@@ -456,6 +457,8 @@ pub struct Store {
     /// The 0.9 → epoch-1 conversion this data directory went through, if any,
     /// as persisted by the open that did it ([`format_upgrade`]).
     pub format_upgrade: Option<format_upgrade::FormatUpgradeInfo>,
+    /// Read-profiling switch and Prometheus mirror state ([`read_profile`]).
+    pub read_profile: read_profile::ReadProfile,
     replication_observer: Arc<parking_lot::RwLock<Option<ondadb::CommitHookFn>>>,
     shards: Vec<Sender<Job>>,
     shard_handles: Vec<std::thread::JoinHandle<()>>,
@@ -735,6 +738,13 @@ impl Store {
         );
         let block_cache_capacity = opts.block_cache_size as u64;
         let db = DB::open(opts)?;
+        // Database-wide read profiling (ondaDB 0.10+, see [`read_profile`]).
+        // Off by default: while on, every read pays a perf scope and shared
+        // atomic adds. `CONFIG SET read-profiling` changes it until restart.
+        if env_bool("MAREKVS_READ_PROFILING", false) {
+            db.enable_read_profiling(true);
+            tracing::info!("read profiling enabled at boot (MAREKVS_READ_PROFILING)");
+        }
         let converted = db.last_format_upgrade();
         if let Some(report) = &converted {
             tracing::warn!(
@@ -997,6 +1007,7 @@ impl Store {
             cf_create_only_drift,
             block_cache_capacity,
             format_upgrade,
+            read_profile: read_profile::ReadProfile::default(),
             replication_observer,
             shards,
             shard_handles,

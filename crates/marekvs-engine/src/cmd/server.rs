@@ -243,6 +243,15 @@ fn loglevel_to_filter(level: &str) -> String {
     }
 }
 
+/// `yes`/`no`, `on`/`off`, `1`/`0`, case-insensitive.
+fn parse_switch(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "yes" | "on" | "1" => Some(true),
+        "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 pub fn config(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if args.len() < 2 {
         return Reply::wrong_args("config");
@@ -266,6 +275,15 @@ pub fn config(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                 ("lua-time-limit", limit.clone()),
                 ("busy-reply-threshold", limit),
                 ("loglevel", engine.log_filter.read().clone()),
+                (
+                    "read-profiling",
+                    if engine.store.db.read_profiling_enabled() {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                    .into(),
+                ),
                 (
                     "budget-default-ttl-ms",
                     engine
@@ -340,6 +358,17 @@ pub fn config(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                             }
                         }
                     }
+                    "read-profiling" => {
+                        let Some(on) = parse_switch(&val) else {
+                            return Reply::err(format!(
+                                "ERR CONFIG SET failed - argument must be 'yes' or 'no' for '{key}'"
+                            ));
+                        };
+                        engine
+                            .store
+                            .read_profile
+                            .set_enabled(&engine.store, &engine.metrics, on);
+                    }
                     "loglevel" => {
                         let spec = loglevel_to_filter(&val);
                         let hook = engine.log_reload.read().clone();
@@ -366,8 +395,8 @@ pub fn config(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
 /// INFO [section ...] — Redis-shaped sections with real values (the first
 /// cut hardcoded tcp_port/clients and buried cluster stats in the
 /// replication section). Sections: server, clients, persistence (with the
-/// column-family settings in effect),
-/// replication, cluster, keyspace; no args / "all" / "default" /
+/// column-family settings in effect), readprofile,
+/// replication, cluster, backup, keyspace; no args / "all" / "default" /
 /// "everything" = all of them.
 pub async fn info(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     let wanted: Vec<String> = args[1..]
@@ -403,6 +432,9 @@ pub async fn info(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     }
     if want("persistence") {
         out.push_str(&persistence_info(&engine.store));
+    }
+    if want("readprofile") {
+        out.push_str(&read_profile_info(&engine.store));
     }
     if want("replication") {
         // When following an upstream Redis master (REPLICAOF) we report
@@ -450,6 +482,29 @@ pub async fn info(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         out.push_str("\r\n");
     }
     Reply::Bulk(out.into_bytes())
+}
+
+/// `# Readprofile`: the engine's read-profiling counters since the last
+/// enable or reset (not the Prometheus mirror, so `DEBUG READPROFILE RESET`
+/// gives a clean window), then the derived ratios.
+fn read_profile_info(store: &crate::store::Store) -> String {
+    use crate::store::read_profile;
+    let stats = store.db.read_stats();
+    let mut out = format!(
+        "# Readprofile\r\nread_profiling:{}\r\n",
+        u8::from(store.db.read_profiling_enabled())
+    );
+    for (name, v) in read_profile::NAMES
+        .iter()
+        .zip(read_profile::flatten(&stats))
+    {
+        out.push_str(&format!("read_profile_{name}:{v}\r\n"));
+    }
+    for (name, v) in read_profile::ratios(&stats) {
+        out.push_str(&format!("read_profile_{name}:{v:.4}\r\n"));
+    }
+    out.push_str("\r\n");
+    out
 }
 
 /// `# Persistence`. Column-family settings are the PERSISTED values, the ones
@@ -774,6 +829,9 @@ pub async fn debug(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             })
             .await;
     }
+    if args.len() >= 2 && eq_ignore_case(&args[1], "READPROFILE") {
+        return debug_read_profile(engine, &args[2..]).await;
+    }
     if args.len() >= 2 && eq_ignore_case(&args[1], "RECLAIM") {
         return debug_reclaim(engine, &args[2..]);
     }
@@ -787,6 +845,73 @@ pub async fn debug(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         }
     }
     Reply::ok()
+}
+
+/// `DEBUG READPROFILE [GET | RESET | ON | OFF | SAMPLE <seconds>]` (plan 08):
+/// database-wide read-path counters, the workload-level companion of
+/// `DEBUG PERFCTX`. The reply has `PERFCTX`'s flat `[name, value, ...]`
+/// shape: `enabled`, the four operation counts, then every `PerfContext`
+/// field under its ondaDB name. No shard hop: the counters are atomics on the
+/// shared database.
+///
+/// `ON` and `OFF` are `CONFIG SET read-profiling`; `ON` while on keeps the
+/// counters. `RESET` zeroes them and needs profiling on. `SAMPLE` profiles
+/// for the given seconds (at most 300), switches off, and replies with that
+/// window; it refuses while profiling is already on, so it never closes a
+/// window somebody else opened.
+async fn debug_read_profile(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
+    let profile = &engine.store.read_profile;
+    let (store, metrics) = (&engine.store, &engine.metrics);
+    let reply = |stats: &ondadb::ReadStats, enabled: bool| {
+        let mut out = vec![Reply::bulk_str("enabled"), Reply::Int(i64::from(enabled))];
+        let fields = crate::store::read_profile::flatten(stats);
+        for (name, v) in crate::store::read_profile::NAMES.iter().zip(fields) {
+            out.push(Reply::bulk_str(*name));
+            out.push(Reply::Int(v.min(i64::MAX as u64) as i64));
+        }
+        Reply::Array(out)
+    };
+    let sub = args
+        .first()
+        .map(|a| String::from_utf8_lossy(a).to_uppercase())
+        .unwrap_or_else(|| "GET".into());
+    match (sub.as_str(), args.len()) {
+        ("GET", 0 | 1) => reply(&store.db.read_stats(), store.db.read_profiling_enabled()),
+        ("ON", 1) => {
+            profile.set_enabled(store, metrics, true);
+            Reply::ok()
+        }
+        ("OFF", 1) => {
+            profile.set_enabled(store, metrics, false);
+            Reply::ok()
+        }
+        ("RESET", 1) => {
+            if profile.reset(store, metrics) {
+                Reply::ok()
+            } else {
+                Reply::err("ERR read profiling is off (enabling it starts from zero)")
+            }
+        }
+        ("SAMPLE", 2) => {
+            let Some(secs) = std::str::from_utf8(&args[1])
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|s| *s > 0.0 && *s <= 300.0)
+            else {
+                return Reply::err("ERR SAMPLE wants a number of seconds in (0, 300]");
+            };
+            match profile
+                .sample(store, metrics, std::time::Duration::from_secs_f64(secs))
+                .await
+            {
+                Some(stats) => reply(&stats, false),
+                None => Reply::err(
+                    "ERR read profiling is already on; read it with DEBUG READPROFILE GET",
+                ),
+            }
+        }
+        _ => Reply::err("ERR DEBUG READPROFILE [GET | RESET | ON | OFF | SAMPLE <seconds>]"),
+    }
 }
 
 /// `DEBUG RECLAIM STATUS | RUN | RANGE <pid-lo> <pid-hi> | ALL [FORCE]`

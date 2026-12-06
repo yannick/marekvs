@@ -168,6 +168,25 @@ marekvs_db_format_upgrade_upgraded_bytes / (marekvs_db_format_upgrade_source_byt
 sum(marekvs_db_format_upgrade_backup_bytes)
 ```
 
+### Read profiling (off by default)
+
+ondaDB's database-wide read profile, counted only while profiling is on
+(`MAREKVS_READ_PROFILING`, `CONFIG SET read-profiling yes`). See
+[read profiling](../performance/#read-profiling) for what each ratio points
+at.
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `marekvs_db_read_profile_enabled` | gauge | 1 while read profiling is on. Alert if it stays on longer than intended. |
+| `marekvs_db_read_profile_point_reads_total`, `_multi_get_calls_total`, `_multi_get_keys_total`, `_iterator_ops_total` | counter | Profiled operations: single-key reads, `multi_get` calls and the keys they asked for, iterator seeks and steps. |
+| `marekvs_db_read_profile_<field>_total` | counter | One per ondaDB `PerfContext` field: `bloom_probes`, `bloom_negatives`, `memtable_probes`, `sstable_probes`, `index_seeks`, `block_cache_hits`, `block_misses`, `block_read_bytes`, `bytes_decompressed`, `vlog_reads`, `vlog_read_bytes`, `vlog_cache_hits`, `iterator_seeks`, `iterator_steps`, `multiget_blocks_deduped`, `range_sources`, `range_masked`, `multiget_parallel_reads`, `multiget_io_waits`. |
+
+ondaDB zeroes its counters on every enable; these series are mirrored by
+delta so they stay monotonic across toggles and resets. They sum both
+column families and every kind of engine read (client reads, the read in
+merged writes, replication apply, anti-entropy and expiry scans), so divide by
+the profiler's own operation counts, not by `marekvs_commands_total`.
+
 ### Engine statistics not exported
 
 Checked against ondaDB 0.23.1 and left out on purpose:
