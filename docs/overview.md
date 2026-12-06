@@ -1,6 +1,6 @@
 ---
 title: Overview
-description: SSD-backed storage with JSON and Protobuf CRDTs, distributed budgets, Redis compatibility, and convergent replication.
+description: SSD-backed storage with JSON and Protobuf CRDTs, distributed budgets, Redis compatibility, convergent replication, and online backups.
 status: mixed
 ---
 
@@ -29,6 +29,17 @@ during network partitions and provides eventual consistency.
   writes according to each data type’s semantics.
 - **Demand-driven replication:** a node that reads a remote key caches it and
   subscribes to updates.
+- **Backup and restore:** each node backs up to S3 or a filesystem while it
+  serves, and a whole cluster can be restored from those backups. See
+  [Backup & restore](../backup/).
+- **Fast node bootstrap:** a new or replaced node starts from a backup and
+  fetches only what its live co-owners say differs.
+- **Disk reclaim after scale-out:** nodes purge the partitions they gave up,
+  and a reclaim worker returns the space. See [Disk reclaim](../disk-reclaim/).
+- **Live engine tuning:** compression, periodic compaction and other storage
+  settings apply to existing data directories on restart.
+- **Observability:** Prometheus metrics for the storage engine, backups and
+  reclaim, plus on-demand read profiling. See the [Metrics reference](../metrics/).
 - **Kubernetes deployment:** gossip membership, StatefulSets, and a cluster
   operator support discovery and scaling.
 - **Container packaging:** a static binary in a `FROM scratch` image.
@@ -125,3 +136,4 @@ The [architecture](../architecture/) page walks through each one.
 - Run a local node with the [Quickstart](../quickstart/).
 - Read the [Architecture](../architecture/) and [Data model](../data-model/).
 - Look up supported commands in the [Redis API reference](../redis-api/).
+- See what changed in the [0.5.0 release notes](../releases/0.5.0/).

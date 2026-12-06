@@ -140,8 +140,7 @@ back, so these series survive restarts.
 | `marekvs_db_format_upgrade_backup_bytes` | gauge | Bytes under `<data_dir>/.db.pre-yolo-*`, the kept 0.9 directory (`MAREKVS_FORMAT_UPGRADE_KEEP_BACKUP`, default on). Measured by a directory walk at start and every 5 minutes. |
 
 The numeric gauges read 0 on a node that never converted. A node converted by
-a marekvs release older than this report (0.4.0 through the release before
-these metrics) has no stored report: `_info` is absent and the numbers are 0,
+marekvs 0.4.x, before this report existed, has no stored report: `_info` is absent and the numbers are 0,
 but `_backup_bytes` is still correct because it does not depend on the report.
 
 `marekvs_db_total_bytes` does not count the kept backup, which holds about as

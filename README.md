@@ -68,6 +68,16 @@ via the [ondaDB](https://github.com/yannick/ondadb) LSM engine — no in-memory 
   split-brain ([budgets](design/13-budget.md))
 - **Kubernetes operator**: `MarekvsCluster` CRD with safe one-node-at-a-time
   scale-down and ops/s-based autoscaling ([operator](design/12-operator.md))
+- **Backup, restore and seeded joins**: online per-node backups to S3 or a
+  filesystem; whole-cluster restore; a new or replaced node joins from a
+  backup and fetches only what its live co-owners say differs
+  ([backup](docs/backup.md))
+- **Disk reclaim**: after a scale-out, nodes purge the partitions they gave
+  up and a reclaim worker returns the space ([disk reclaim](docs/disk-reclaim.md))
+- **Live engine tuning**: compression, periodic compaction and other
+  column-family settings apply to existing data directories on restart
+- **Observability**: engine metrics for caches, compaction and every setting
+  in force ([metrics](docs/metrics.md)), plus on-demand read profiling
 - **OS-less images**: static binary in a `FROM scratch` container
 
 📖 **Documentation** lives at **[marekvs.com](https://marekvs.com)** (source in
@@ -244,12 +254,12 @@ since the directory was created, are not mismatches. They are logged at
 `MAREKVS_CF_RECONCILE=report` turns the alter off.
 
 **Upgrading from 0.4.0 or earlier.** 0.4.0 only reported these differences.
-This version applies them on the first start, so a setting that was silently
+0.5.0 applies them on the first start, so a setting that was silently
 ignored before becomes active.
 
 - **Periodic compaction on old directories.** A data directory first created
   by marekvs 0.3.0 or 0.3.1 persisted `MAREKVS_PERIODIC_COMPACTION_SECS` as
-  `0` (off). The first start of this version switches it to the 24 h default
+  `0` (off). The first start of 0.5.0 switches it to the 24 h default
   on both families. Every table older than 24 h then becomes eligible, so the
   node rewrites most of its store soon after the restart. Before upgrading,
   check `marekvs_db_cf_config_mismatch{field="periodic_compaction_secs"}` on
@@ -267,7 +277,7 @@ ignored before becomes active.
   the upgrade will apply.
 - **Rolling back to 0.4.0** keeps the altered values. They are persisted in
   the data directory, and 0.4.0 reads them and only reports differences from
-  its environment. Revert a setting with this version first (unset or reset
+  its environment. Revert a setting with 0.5.0 first (unset or reset
   the variable and restart) if the old value matters.
 
 ### Backup and restore

@@ -9,7 +9,7 @@ container: no OS, no shell, no libc in the image — just the binary. This page
 covers the build (workspace, static link, release profile, Dockerfile), the CI
 image pipeline, and the full environment-variable reference.
 
-marekvs is version **0.2.0**. It is proprietary software — all rights reserved.
+marekvs is version **0.5.0** ([release notes](../releases/0.5.0/)). It is proprietary software — all rights reserved.
 
 ## Cargo workspace
 

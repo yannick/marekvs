@@ -45,7 +45,7 @@ delete. The tombstone was still in the memtable, so the call always returned
 zero and the space came back only when unrelated compactions got to it, which
 on an idle node is never.
 
-Releases before this one also never purged at all in a running cluster. The
+Releases before 0.5.0 also never purged at all in a running cluster. The
 cleanup proofs are a feature-gated exchange, and only the accepting side of a
 mesh connection learned the other node's feature bits, so a proof request was
 never sent or never answered. The accepting side now answers with its own
@@ -57,7 +57,7 @@ partition the old nodes gave up and returned a third of their `data` bytes.
 The mesh fix that makes cleanup proofs work does more than that: every
 feature-gated behaviour that depends on knowing a peer's feature bits now
 works from both ends of a connection, where before only the higher node id
-of each pair knew the other's bits. Once every node runs this release:
+of each pair knew the other's bits. Once every node runs 0.5.0 or later:
 
 - **Cold purge runs for the first time.** Nodes drop partitions they gave up
   (15 minutes after losing them, by default), and the reclaim worker then
