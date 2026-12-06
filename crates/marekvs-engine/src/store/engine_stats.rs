@@ -86,8 +86,63 @@ pub fn publish_engine_stats(store: &Store, m: &Metrics) -> EngineStatsSample {
             .set(i64::from(r.mismatch()));
     }
 
+    publish_reclaim(store, m);
+
     EngineStatsSample {
         total_bytes: db.total_bytes,
         compaction_debt: cf.compaction_debt,
     }
+}
+
+/// Mirror the reclaim worker's atomics. Its counters are monotonic since
+/// process start, like the registry's, so only the delta is added.
+fn publish_reclaim(store: &Store, m: &Metrics) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = store.reclaim.stats();
+    m.reclaim_state.set(r.state.load(Relaxed) as i64);
+    m.reclaim_dirty_tables
+        .set(r.dirty_tables.load(Relaxed) as i64);
+    m.reclaim_pending_partitions
+        .set(r.pending_partitions.load(Relaxed) as i64);
+    let mirror = |c: &prometheus::IntCounter, v: u64| {
+        let have = c.get();
+        if v > have {
+            c.inc_by(v - have);
+        }
+    };
+    mirror(&m.reclaim_cycles_total, r.cycles_total.load(Relaxed));
+    mirror(&m.reclaim_flushes_total, r.flushes_total.load(Relaxed));
+    mirror(
+        &m.reclaim_excised_tables_total,
+        r.excised_tables_total.load(Relaxed),
+    );
+    mirror(&m.reclaim_chunks_total, r.chunks_total.load(Relaxed));
+    mirror(
+        &m.reclaim_freed_bytes_total,
+        r.freed_bytes_total.load(Relaxed),
+    );
+    mirror(
+        &m.reclaim_deferred_space_total,
+        r.deferred_space_total.load(Relaxed),
+    );
+    mirror(
+        &m.reclaim_deferred_backup_total,
+        r.deferred_backup_total.load(Relaxed),
+    );
+    mirror(&m.reclaim_failures_total, r.failures_total.load(Relaxed));
+    let mirror_secs = |c: &prometheus::Counter, micros: u64| {
+        let v = micros as f64 / 1e6;
+        let have = c.get();
+        if v > have {
+            c.inc_by(v - have);
+        }
+    };
+    mirror_secs(
+        &m.reclaim_chunk_seconds_total,
+        r.chunk_micros_total.load(Relaxed),
+    );
+    mirror_secs(
+        &m.reclaim_deferred_debt_seconds_total,
+        r.deferred_debt_micros_total.load(Relaxed),
+    );
 }

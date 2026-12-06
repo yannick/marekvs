@@ -9,6 +9,7 @@ pub mod cf_config;
 pub mod engine_stats;
 pub mod expiry;
 pub mod layout;
+pub mod reclaim;
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -428,6 +429,10 @@ pub struct Store {
     /// Create-only column-family fields, requested versus persisted, for both
     /// families (see [`cf_config`]). Fixed for the life of the open.
     pub cf_config: Vec<cf_config::FieldReport>,
+    /// The one thread that runs manual flush, excise and `compact_range`
+    /// calls after a purge, on disk pressure, or for `DEBUG RECLAIM`
+    /// (see [`reclaim`]). Stopped by [`Store::close`] before `db.close()`.
+    pub reclaim: reclaim::Reclaimer,
     replication_observer: Arc<parking_lot::RwLock<Option<ondadb::CommitHookFn>>>,
     shards: Vec<Sender<Job>>,
     shard_handles: Vec<std::thread::JoinHandle<()>>,
@@ -467,9 +472,47 @@ impl Drop for Store {
         for h in self.shard_handles.drain(..) {
             let _ = h.join(); // no in-flight job may race db.close()
         }
-        let _ = self.db.close();
+        // Nor may a reclaim call: ondaDB's close does not wait for a
+        // caller-thread compact_range. Generous, since a drop has no budget
+        // to keep; on timeout the database is left open rather than closed
+        // under a running compaction.
+        let _ = self.close(DROP_RECLAIM_WAIT);
     }
 }
+
+/// How long `Store::drop` waits for an in-flight reclaim call.
+const DROP_RECLAIM_WAIT: Duration = Duration::from_secs(600);
+
+/// `MAREKVS_CLOSE_TIMEOUT_SECS`: the shutdown budget for [`Store::close`]
+/// (waiting for an in-flight reclaim call, then `db.close()`).
+pub fn close_timeout() -> Duration {
+    env_secs("MAREKVS_CLOSE_TIMEOUT_SECS", 30)
+}
+
+/// [`Store::close`] could not close safely.
+#[derive(Debug)]
+pub enum CloseError {
+    /// A reclaim call (`compact_range` most likely) was still running when
+    /// the budget ran out. The database was NOT closed: closing would release
+    /// resources the call is using. Exiting without a close is safe; the WAL
+    /// replays and ondaDB removes uninstalled compaction outputs at open.
+    ReclaimBusy(Duration),
+    Db(ondadb::OndaError),
+}
+
+impl std::fmt::Display for CloseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloseError::ReclaimBusy(t) => write!(
+                f,
+                "a reclaim call was still in flight after {t:?}; database left open"
+            ),
+            CloseError::Db(e) => write!(f, "database close failed: {e:?}"),
+        }
+    }
+}
+
+impl std::error::Error for CloseError {}
 
 impl Store {
     pub fn open(cfg: &StoreConfig) -> anyhow::Result<Arc<Store>> {
@@ -561,6 +604,9 @@ impl Store {
         let db_dir = db_dir
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("data directory {} is not UTF-8", cfg.data_dir))?;
+        // Parsed before the database opens so a bad knob refuses to start
+        // without touching the data directory.
+        let reclaim_cfg = reclaim::ReclaimConfig::from_env()?;
         let mut opts = Options::new(db_dir);
         // Pinned, not inherited. These bound resident memory and background IO,
         // and their ondaDB defaults have moved between releases (0.7.0 added a
@@ -875,7 +921,16 @@ impl Store {
             shards.push(tx);
         }
 
+        let reclaim = reclaim::Reclaimer::start(
+            db.clone(),
+            data.clone(),
+            meta.clone(),
+            std::path::PathBuf::from(&cfg.data_dir),
+            reclaim_cfg,
+        )?;
+
         Ok(Arc::new(Store {
+            reclaim,
             db,
             data,
             meta,
@@ -902,6 +957,19 @@ impl Store {
                 tracing::warn!(error = %e, "could not remove the restore marker");
             }
         }
+    }
+
+    /// Close the database cleanly: stop the reclaim worker, wait up to
+    /// `timeout` for its in-flight engine call, then `db.close()`. Every exit
+    /// path goes through here (SIGTERM, `SHUTDOWN`, `Drop`). Idempotent.
+    ///
+    /// Shard threads are not stopped (the `Arc<Store>` may still be shared);
+    /// a shard job after this sees ondaDB's closed-database errors.
+    pub fn close(&self, timeout: Duration) -> Result<(), CloseError> {
+        if !self.reclaim.stop_and_wait(timeout) {
+            return Err(CloseError::ReclaimBusy(timeout));
+        }
+        self.db.close().map_err(CloseError::Db)
     }
 
     pub fn shard_count(&self) -> usize {

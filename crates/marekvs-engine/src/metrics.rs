@@ -7,8 +7,8 @@
 //! observe per command, one atomic add per socket read/write.
 
 use prometheus::{
-    Encoder, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
-    IntGaugeVec, Opts, Registry, TextEncoder,
+    Counter, Encoder, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
+    IntGauge, IntGaugeVec, Opts, Registry, TextEncoder,
 };
 
 /// Latency buckets: 50 µs … 2.5 s (storage ops are µs-class; the long tail
@@ -206,6 +206,21 @@ pub struct Metrics {
     pub disk_avail_bytes: IntGauge,
     pub db_total_bytes: IntGauge,
     pub disk_write_stopped: IntGauge,
+
+    // --- reclaim worker (plan 04; mirrored from store::reclaim atomics) ---
+    pub reclaim_state: IntGauge,
+    pub reclaim_dirty_tables: IntGauge,
+    pub reclaim_pending_partitions: IntGauge,
+    pub reclaim_cycles_total: IntCounter,
+    pub reclaim_flushes_total: IntCounter,
+    pub reclaim_excised_tables_total: IntCounter,
+    pub reclaim_chunks_total: IntCounter,
+    pub reclaim_chunk_seconds_total: Counter,
+    pub reclaim_freed_bytes_total: IntCounter,
+    pub reclaim_deferred_space_total: IntCounter,
+    pub reclaim_deferred_debt_seconds_total: Counter,
+    pub reclaim_deferred_backup_total: IntCounter,
+    pub reclaim_failures_total: IntCounter,
 
     // --- process ---
     pub uptime_seconds: IntGauge,
@@ -712,6 +727,80 @@ impl Metrics {
                 registry,
                 "marekvs_disk_write_stopped",
                 "1 while client write commands are refused (disk above high-water)"
+            ),
+
+            reclaim_state: gauge!(
+                registry,
+                "marekvs_reclaim_state",
+                "Reclaim worker state: 0 idle, 1 flushing, 2 excising, 3 compacting"
+            ),
+            reclaim_dirty_tables: gauge!(
+                registry,
+                "marekvs_reclaim_dirty_tables",
+                "data-family tables carrying range-tombstone fragments at the last plan"
+            ),
+            reclaim_pending_partitions: gauge!(
+                registry,
+                "marekvs_reclaim_pending_partitions",
+                "Purged partitions not yet covered by a cycle that left no dirty table"
+            ),
+            reclaim_cycles_total: counter!(
+                registry,
+                "marekvs_reclaim_cycles_total",
+                "Reclaim cycles and operator sweeps completed"
+            ),
+            reclaim_flushes_total: counter!(
+                registry,
+                "marekvs_reclaim_flushes_total",
+                "Memtable flushes forced by the reclaim worker"
+            ),
+            reclaim_excised_tables_total: counter!(
+                registry,
+                "marekvs_reclaim_excised_tables_total",
+                "Tables unlinked by excise passes the reclaim worker ran"
+            ),
+            reclaim_chunks_total: counter!(
+                registry,
+                "marekvs_reclaim_chunks_total",
+                "compact_range calls completed by the reclaim worker"
+            ),
+            reclaim_chunk_seconds_total: {
+                let c = Counter::new(
+                    "marekvs_reclaim_chunk_seconds_total",
+                    "Wall time inside compact_range (the data family's range-lock hold time)",
+                )
+                .unwrap();
+                registry.register(Box::new(c.clone())).unwrap();
+                c
+            },
+            reclaim_freed_bytes_total: counter!(
+                registry,
+                "marekvs_reclaim_freed_bytes_total",
+                "Decrease in data-family bytes across reclaim cycles (approximate under writes)"
+            ),
+            reclaim_deferred_space_total: counter!(
+                registry,
+                "marekvs_reclaim_deferred_space_total",
+                "Chunks not started because the free-space preflight failed"
+            ),
+            reclaim_deferred_debt_seconds_total: {
+                let c = Counter::new(
+                    "marekvs_reclaim_deferred_debt_seconds_total",
+                    "Time the reclaim worker waited on the compaction-debt gate",
+                )
+                .unwrap();
+                registry.register(Box::new(c.clone())).unwrap();
+                c
+            },
+            reclaim_deferred_backup_total: counter!(
+                registry,
+                "marekvs_reclaim_deferred_backup_total",
+                "Cycles whose compaction was skipped because a backup held the deletion pause"
+            ),
+            reclaim_failures_total: counter!(
+                registry,
+                "marekvs_reclaim_failures_total",
+                "Flush, excise or compaction calls by the reclaim worker that returned an error"
             ),
 
             uptime_seconds: gauge!(registry, "marekvs_uptime_seconds", "Process uptime"),
