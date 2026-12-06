@@ -83,6 +83,9 @@ struct ClusterMetrics {
     eligible: usize,
     /// Why listing pods failed, when it did.
     list_error: Option<String>,
+    /// Per scraped pod: `marekvs_backup_last_success_timestamp_seconds`
+    /// (None when the pod does not export it, 0 when it never succeeded).
+    backup_last_success: Vec<(String, Option<i64>)>,
 }
 
 async fn scrape(client: &Client, cr: &MarekvsCluster) -> ClusterMetrics {
@@ -101,6 +104,7 @@ async fn scrape(client: &Client, cr: &MarekvsCluster) -> ClusterMetrics {
                 scraped: 0,
                 eligible: 0,
                 list_error: Some(e.to_string()),
+                backup_last_success: Vec::new(),
             };
         }
     };
@@ -109,6 +113,7 @@ async fn scrape(client: &Client, cr: &MarekvsCluster) -> ClusterMetrics {
     let mut under: Option<i64> = None;
     let mut scraped = 0;
     let mut eligible = 0;
+    let mut backup_last_success = Vec::new();
     for pod in &list.items {
         let Some(ip) = pod.status.as_ref().and_then(|s| s.pod_ip.clone()) else {
             continue;
@@ -125,6 +130,10 @@ async fn scrape(client: &Client, cr: &MarekvsCluster) -> ClusterMetrics {
         if let Some(u) = promtext::gauge(&body, "marekvs_cluster_underreplicated_partitions") {
             under = Some(under.unwrap_or(0).max(u));
         }
+        backup_last_success.push((
+            pod.name_any(),
+            promtext::gauge(&body, "marekvs_backup_last_success_timestamp_seconds"),
+        ));
     }
     ClusterMetrics {
         ops_total: got_ops.then_some(ops),
@@ -132,7 +141,75 @@ async fn scrape(client: &Client, cr: &MarekvsCluster) -> ClusterMetrics {
         scraped,
         eligible,
         list_error: None,
+        backup_last_success,
     }
+}
+
+/// `status.lastBackupTime` and the `BackupHealthy` condition (plan 01).
+///
+/// The nodes schedule their own backups; the operator only reads
+/// `marekvs_backup_last_success_timestamp_seconds` from each pod. Healthy
+/// means every scraped pod completed a backup within three intervals. Returns
+/// no condition when backups are not configured.
+fn backup_health(
+    backup: Option<&types::BackupSpec>,
+    samples: &[(String, Option<i64>)],
+    now: i64,
+) -> (Option<String>, Option<Condition>) {
+    let Some(b) = backup else {
+        return (None, None);
+    };
+    let missing: Vec<&str> = samples
+        .iter()
+        .filter(|(_, ts)| ts.unwrap_or(0) <= 0)
+        .map(|(pod, _)| pod.as_str())
+        .collect();
+    let oldest = if samples.is_empty() || !missing.is_empty() {
+        None
+    } else {
+        samples.iter().filter_map(|(_, ts)| *ts).min()
+    };
+    let last_time = oldest.and_then(|t| {
+        k8s_openapi::jiff::Timestamp::from_second(t)
+            .ok()
+            .map(|t| t.to_string())
+    });
+    let interval = b.interval_seconds.unwrap_or(0);
+    let cond = if samples.is_empty() {
+        Condition::new(
+            Condition::BACKUP_HEALTHY,
+            false,
+            "NoMetrics",
+            "no pod reported backup metrics",
+        )
+    } else if !missing.is_empty() {
+        Condition::new(
+            Condition::BACKUP_HEALTHY,
+            false,
+            "NoBackupYet",
+            format!("no successful backup on {}", missing.join(", ")),
+        )
+    } else if interval <= 0 {
+        Condition::new(
+            Condition::BACKUP_HEALTHY,
+            true,
+            "Unscheduled",
+            "no backup schedule (intervalSeconds unset); backups run on BACKUP",
+        )
+    } else {
+        let age = now - oldest.unwrap_or(now);
+        Condition::new(
+            Condition::BACKUP_HEALTHY,
+            age <= 3 * interval,
+            if age <= 3 * interval {
+                "Recent"
+            } else {
+                "Stale"
+            },
+            format!("oldest last successful backup is {age}s old (interval {interval}s)"),
+        )
+    };
+    (last_time, Some(cond))
 }
 
 fn now_epoch() -> i64 {
@@ -390,6 +467,11 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
             message.clone(),
         ));
     }
+    let (last_backup_time, backup_cond) =
+        backup_health(cr.spec.backup.as_ref(), &m.backup_last_success, now);
+    if let Some(c) = backup_cond {
+        conds.push(c);
+    }
     if !reclaim_failures.is_empty() {
         conds.push(Condition::new(
             Condition::PVC_RECLAIM,
@@ -405,7 +487,12 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
             "no retired PVCs pending reclaim",
         ));
     }
-    let conditions = types::merge_conditions(&prev.conditions, conds, &rfc3339_now());
+    let mut conditions = types::merge_conditions(&prev.conditions, conds, &rfc3339_now());
+    if cr.spec.backup.is_none() {
+        // merge_conditions keeps conditions this reconcile did not speak to;
+        // a removed backup spec must not leave a stale BackupHealthy behind.
+        conditions.retain(|c| c.r#type != Condition::BACKUP_HEALTHY);
+    }
     let status = MarekvsClusterStatus {
         phase: Some(phase.into()),
         message: Some(message.clone()),
@@ -427,6 +514,8 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
         conditions,
         rollout_partition,
         updated_nodes: Some(ro.updated),
+        last_backup_time: last_backup_time
+            .or(prev.last_backup_time.filter(|_| cr.spec.backup.is_some())),
     };
     crs.patch_status(
         &name,
@@ -490,4 +579,79 @@ async fn main() -> anyhow::Result<()> {
         })
         .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod backup_health_tests {
+    use super::*;
+
+    fn spec(interval: Option<i64>) -> types::BackupSpec {
+        types::BackupSpec {
+            destination: "s3://b".into(),
+            interval_seconds: interval,
+            ..Default::default()
+        }
+    }
+
+    fn samples(v: &[(&str, Option<i64>)]) -> Vec<(String, Option<i64>)> {
+        v.iter().map(|(p, t)| (p.to_string(), *t)).collect()
+    }
+
+    #[test]
+    fn off_without_a_backup_spec() {
+        assert_eq!(
+            backup_health(None, &samples(&[("a", Some(5))]), 10),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn healthy_when_every_pod_is_recent() {
+        let s = spec(Some(3600));
+        let (t, c) = backup_health(
+            Some(&s),
+            &samples(&[("p0", Some(1_000_000)), ("p1", Some(1_000_500))]),
+            1_000_000 + 3 * 3600,
+        );
+        let c = c.unwrap();
+        assert_eq!(
+            (c.status.as_str(), c.reason.as_deref()),
+            ("True", Some("Recent"))
+        );
+        assert_eq!(
+            t.as_deref(),
+            Some("1970-01-12T13:46:40Z"),
+            "the oldest pod's time"
+        );
+    }
+
+    #[test]
+    fn stale_missing_and_unscheduled() {
+        let s = spec(Some(60));
+        let (_, c) = backup_health(Some(&s), &samples(&[("p0", Some(100))]), 100 + 181);
+        assert_eq!(c.unwrap().reason.as_deref(), Some("Stale"));
+        let (t, c) = backup_health(
+            Some(&s),
+            &samples(&[("p0", Some(100)), ("p1", Some(0))]),
+            120,
+        );
+        let c = c.unwrap();
+        assert_eq!(
+            (c.status.as_str(), c.reason.as_deref()),
+            ("False", Some("NoBackupYet"))
+        );
+        assert!(c.message.unwrap().contains("p1"));
+        assert!(t.is_none());
+        let (_, c) = backup_health(Some(&s), &samples(&[("p0", None)]), 120);
+        assert_eq!(c.unwrap().reason.as_deref(), Some("NoBackupYet"));
+        let (_, c) = backup_health(Some(&s), &[], 120);
+        assert_eq!(c.unwrap().reason.as_deref(), Some("NoMetrics"));
+        let manual = spec(None);
+        let (_, c) = backup_health(Some(&manual), &samples(&[("p0", Some(5))]), 1_000_000);
+        let c = c.unwrap();
+        assert_eq!(
+            (c.status.as_str(), c.reason.as_deref()),
+            ("True", Some("Unscheduled"))
+        );
+    }
 }

@@ -75,6 +75,17 @@ The fields, and how the controller reads them:
 | `autoscale` | *(unset)* | Omit for a fixed-size cluster; set to enable ops/s-based sizing (below). |
 | `reclaimPvcs` | `false` | Delete PVCs of scaled-away ordinals once fully replicated again. Default keeps them so a later scale-up resumes from existing data. |
 | `extraEnv` | `{}` | Extra environment for the marekvs container (e.g. `RUST_LOG`). |
+| `backup` | *(unset)* | Online per-node backups ([Backup & restore](../backup/)): `destination` (`s3://...` or `file://...`; the operator appends `/<namespace>/<name>`), `s3.endpoint` / `s3.region` / `s3.pathStyle`, `credentialsSecret` (exposed to the pods via `envFrom`; keys `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`), `intervalSeconds`, `fullIntervalSeconds`, `retainGenerations`. |
+| `restore` | *(unset)* | `from` (`latest` or a generation) and `mode` (`node` or `cluster`): pods that start on an empty volume restore from `backup.destination` first. Needs `backup`. |
+| `serviceAccountName` | *(unset)* | ServiceAccount for the pods, e.g. one annotated for web-identity object-store credentials. |
+
+The operator only renders `backup` and `restore` into the pod template; the
+nodes schedule their own backups, so the operator needs neither a RESP client
+nor the object-store credentials. A change to either field is a pod-template
+change and rolls through the health-gated rollout. The status gains
+`lastBackupTime` (the oldest last successful backup across the pods) and a
+`BackupHealthy` condition, false when a pod has never completed a backup or
+when the oldest one is more than three intervals old.
 
 Apply it and watch the printer columns fed by `.status`:
 

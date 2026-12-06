@@ -71,6 +71,59 @@ spec:
                 - minNodes
                 - targetOpsPerNode
                 type: object
+              backup:
+                description: |-
+                  Online per-node backups to an object store (docs/backup.md). The
+                  operator only renders the configuration into the pods; the nodes
+                  schedule their own backups.
+                nullable: true
+                properties:
+                  credentialsSecret:
+                    description: |-
+                      Secret exposed to the pods as environment (`envFrom`), holding
+                      `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (/ `AWS_SESSION_TOKEN`).
+                      Leave unset for web-identity credentials via `serviceAccountName`.
+                    nullable: true
+                    type: string
+                  destination:
+                    description: |-
+                      `s3://bucket[/prefix]` or `file:///path`. The operator appends
+                      `/<namespace>/<name>`, so clusters sharing a bucket never share a
+                      prefix (every operator-managed cluster gossips as `marekvs`).
+                    type: string
+                  fullIntervalSeconds:
+                    description: MAREKVS_BACKUP_FULL_INTERVAL_SECS.
+                    format: int64
+                    nullable: true
+                    type: integer
+                  intervalSeconds:
+                    description: MAREKVS_BACKUP_INTERVAL_SECS; unset or 0 = backups only on `BACKUP`.
+                    format: int64
+                    nullable: true
+                    type: integer
+                  retainGenerations:
+                    description: MAREKVS_BACKUP_RETAIN_GENERATIONS.
+                    format: int32
+                    nullable: true
+                    type: integer
+                  s3:
+                    nullable: true
+                    properties:
+                      endpoint:
+                        description: Full endpoint URL; AWS's regional endpoint when unset.
+                        nullable: true
+                        type: string
+                      pathStyle:
+                        description: Path-style addressing (MinIO).
+                        nullable: true
+                        type: boolean
+                      region:
+                        nullable: true
+                        type: string
+                    type: object
+                required:
+                - destination
+                type: object
               extraEnv:
                 additionalProperties:
                   type: string
@@ -131,6 +184,30 @@ spec:
                     nullable: true
                     type: string
                 type: object
+              restore:
+                description: |-
+                  Restore pods that start on an empty volume from `backup.destination`.
+                  Safe to leave set: pods whose volume already holds a database ignore it.
+                nullable: true
+                properties:
+                  from:
+                    description: '`latest` or a generation name (`gen-20261206T120000Z`).'
+                    type: string
+                  mode:
+                    description: |-
+                      `node` (default: replace nodes of a live cluster) or `cluster` (every
+                      node restored together). Remove `cluster` once the cluster is healthy.
+                    nullable: true
+                    type: string
+                required:
+                - from
+                type: object
+              serviceAccountName:
+                description: |-
+                  ServiceAccount for the marekvs pods, e.g. one annotated for
+                  web-identity (IRSA) object-store credentials.
+                nullable: true
+                type: string
               storage:
                 default:
                   size: 10Gi
@@ -209,7 +286,7 @@ spec:
                     type:
                       description: |-
                         `MetricsAvailable` | `ReconcileSucceeded` | `PvcReclaim` |
-                        `RolloutHealthy`.
+                        `RolloutHealthy` | `BackupHealthy`.
                       type: string
                   required:
                   - status
@@ -223,6 +300,12 @@ spec:
                 format: int32
                 nullable: true
                 type: integer
+              lastBackupTime:
+                description: |-
+                  Oldest "last successful backup" across the scraped pods (RFC3339);
+                  absent until every scraped pod has completed one.
+                nullable: true
+                type: string
               lastOpsTotal:
                 description: Rate-sample state (survives controller restarts).
                 format: double
