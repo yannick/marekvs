@@ -27,6 +27,20 @@
 #                seed is still syncing: the unverified partitions are dropped
 #                (never served stale), the node goes Active, and anti-entropy
 #                refills it.
+#   stalesync    a node-mode seed is killed after part of it is verified;
+#                keys are deleted and the node stays down past its
+#                gc_grace/2 and the donors' gc_grace: at restart the aged
+#                verifications are not trusted, the partitions are verified
+#                again, and no deleted key is readable anywhere.
+#   rf1          replicas_n 1: a third node seeds; each partition's donor is
+#                its current owner (the joiner has no future co-owner).
+#   deadline     MAREKVS_SEED_DEADLINE_SECS expires mid-sync: unverified
+#                partitions are dropped and streamed (a plain join), with no
+#                join-gate timeout.
+#   nolive       every node seeds at once (a whole cluster lost, operator
+#                seed mode): none can verify; with a finite
+#                MAREKVS_SEED_PEER_WAIT_SECS each drops its seed, logs why,
+#                and the cluster comes up (empty) instead of hanging.
 #   olddonor     (needs OLD_BIN=<marekvs-server without SEED_SYNC>) donors
 #                run the old binary: every seed partition is demoted and
 #                streamed, nothing breaks on the old nodes.
@@ -36,7 +50,7 @@ set -euo pipefail
 
 BIN=${1:?usage: seed_cluster.sh <binary> [scenario...]}
 shift
-DEFAULT="noresurrect scaleup adopt underwrites donorcrash timeout"
+DEFAULT="noresurrect stalesync scaleup rf1 adopt underwrites donorcrash timeout deadline nolive"
 [ -n "${OLD_BIN:-}" ] && DEFAULT="$DEFAULT olddonor"
 SCENARIOS=${*:-$DEFAULT}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/mkv-seed-cluster.XXXXXX")
@@ -190,6 +204,19 @@ seed_metrics() { # <node>
   curl -s "127.0.0.1:$((17530 + $1))/metrics" | grep -E '^marekvs_(seed|bootstrap|rejoin)' | sed 's/^/  /'
 }
 
+never_readable() { # <prefix> <count>: no key readable on nodes 0-2 for 20 s
+  local deadline=$((SECONDS + 20)) i
+  while [ $SECONDS -lt $deadline ]; do
+    for i in 0 1 2; do
+      if ! all_read "$i" "$1" "$2" ""; then
+        echo "FAIL: a deleted key is readable on node $i"; fail=1; return
+      fi
+    done
+    sleep 2
+  done
+  echo "ok: no deleted key readable on any node for 20 s after Active"
+}
+
 no_seed_left() { # <node>
   [ "$(metric "$1" marekvs_seed_active)" = 0 ]
 }
@@ -215,7 +242,10 @@ scenario_noresurrect() {
   converge "updates on node 2" new 60 r 2 GET upd:100
   sleep 12                      # past gc_grace: the tombstones are gone
   stop 2; rm -rf "$WORK/n2"
-  start 2 MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=node
+  # The joiner re-verifies a partition verified more than ITS gc_grace/2 ago;
+  # a debug-build join is slower than 4 s, so give it a longer one than the
+  # donors (whose 8 s is what expires the tombstones).
+  start 2 MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=node MAREKVS_GC_GRACE_SECS=60
   ready 2 300; settled 3 300
   grep -q "seed download complete" "$LOGS/$SCEN-n2.log" \
     && echo "ok: node 2 downloaded its own backup" \
@@ -232,14 +262,7 @@ scenario_noresurrect() {
   check "post-cut writes on node 2" all_read 2 post 100 p
   check "post-cut updates on node 2" all_read 2 upd 100 new
   check "untouched keys on node 2" all_read 2 keep 300 v1
-  local deadline=$((SECONDS + 20))
-  while [ $SECONDS -lt $deadline ]; do
-    for i in 0 1 2; do
-      all_read "$i" doomed 200 "" || { echo "FAIL: a deleted key is readable on node $i"; fail=1; break 2; }
-    done
-    sleep 2
-  done
-  echo "ok: no deleted key readable on any node for 20 s after Active"
+  never_readable doomed 200
   converge "zset on node 2" "a c" 10 bash -c "redis-cli -p 17502 ZRANGE zs 0 -1 | tr '\n' ' ' | sed 's/ \$//'"
   converge "hash on node 2" 1 10 r 2 HLEN hs
   local streamed=0
@@ -283,7 +306,7 @@ scenario_adopt() {
   rm -f "$WORK/n3/db/marekvs-backup.json"
   echo "1 unknown" >"$WORK/n3/seed.adopt"
   # No backup configuration on the adopting node.
-  start 3 MAREKVS_BACKUP_URL=
+  start 3 MAREKVS_BACKUP_URL= MAREKVS_GC_GRACE_SECS=60
   ready 3 300; settled 4 300
   check "seed.adopt consumed" [ ! -e "$WORK/n3/seed.adopt" ]
   sed 's/\x1b\[[0-9;]*m//g' "$LOGS/$SCEN-n3.log" | grep -q 'trigger="adopt"' \
@@ -358,7 +381,8 @@ scenario_timeout() {
   converge "deletes on node 1" "" 60 r 1 GET dead:200
   sleep 12
   stop 2; rm -rf "$WORK/n2"
-  start 2 MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=node MAREKVS_JOIN_TIMEOUT_SECS=6
+  start 2 MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=node MAREKVS_JOIN_TIMEOUT_SECS=6 \
+    MAREKVS_GC_GRACE_SECS=60
   ready 2 120
   grep -q "JOIN GATE TIMEOUT" "$LOGS/$SCEN-n2.log" \
     && echo "ok: the gate timed out" || { echo "FAIL: the seed finished before the timeout"; fail=1; }
@@ -367,6 +391,104 @@ scenario_timeout() {
     [ "$(metric 2 'marekvs_seed_demoted_pids_total{reason="timeout"}')" -gt 0 ]
   check "no deleted key on node 2 right after Active" all_read 2 dead 200 ""
   converge "anti-entropy refills node 2" "$big" 120 r 2 GET t:20000
+}
+
+scenario_stalesync() {
+  echo "=== stalesync: a verified seed partition that aged while the node was down"
+  local GC_GRACE=8
+  wipe_all; up3
+  fill 0 keep 2000 v
+  fill 0 doomed 400 v
+  converge "keys on node 2" v 60 r 2 GET doomed:400
+  backup 2
+  stop 2; rm -rf "$WORK/n2"
+  # Joiner gc_grace 40 s: verifications older than 20 s are stale.
+  start 2 MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=node MAREKVS_GC_GRACE_SECS=40 \
+    MAREKVS_SEED_SYNC_PARALLEL=1
+  local deadline=$((SECONDS + 120))
+  until grep -q "seed: sync scoped" "$LOGS/$SCEN-n2.log" || [ $SECONDS -ge $deadline ]; do sleep 0.2; done
+  sleep 8                       # some partitions verified and persisted (every 5 s)
+  check "the seed is still syncing" [ "$(metric 2 marekvs_seed_active)" = 1 ]
+  kill9 2
+  seq 1 400 | awk '{ print "DEL doomed:" $1 }' | r 0 >/dev/null
+  converge "deletes on node 1" "" 60 r 1 GET doomed:400
+  sleep 30                      # donors' tombstones expire; the verifications age
+  start 2 MAREKVS_GC_GRACE_SECS=40
+  ready 2 300; settled 3 300
+  local before
+  before=$(sed 's/\x1b\[[0-9;]*m//g' "$LOGS/$SCEN-n2.log" | grep "seed mode: holding the join gate" \
+    | tail -1 | sed -n 's/.*verified=\([0-9]*\).*/\1/p')
+  check "partitions were verified before the crash (${before:-0})" [ "${before:-0}" -gt 0 ]
+  grep -q "the node was down) are verified again" "$LOGS/$SCEN-n2.log" \
+    && echo "ok: aged verifications were not trusted" \
+    || { echo "FAIL: aged verifications were trusted"; fail=1; }
+  check "seed mode over on node 2" no_seed_left 2
+  check "keys on node 2" all_read 2 keep 2000 v
+  never_readable doomed 400
+}
+
+scenario_rf1() {
+  echo "=== rf1: replicas_n 1, a third node seeds from its owners"
+  local RF=1
+  wipe_all
+  for i in 0 1; do start "$i"; done
+  for i in 0 1; do ready "$i"; done
+  settled 2; quiet 2
+  fill 0 one 2000 v
+  converge "keys through node 1" v 60 r 1 GET one:2000
+  backup 0; backup 1
+  start 2 MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=seed MAREKVS_SEED_MIN_COVERAGE_PCT=10
+  ready 2 300 || return
+  settled 3 300
+  check "seed mode over on node 2" no_seed_left 2
+  check "partitions verified against their current owner" \
+    [ "$(metric 2 'marekvs_seed_sync_ranges_total{result="match"}')" -gt 0 ]
+  check "every key reads through node 2" all_read 2 one 2000 v
+}
+
+scenario_deadline() {
+  echo "=== deadline: MAREKVS_SEED_DEADLINE_SECS turns a slow seed into a stream join"
+  local GC_GRACE=8
+  wipe_all; up3 MAREKVS_SEED_SYNC_RATE_MB=1
+  local big
+  big=$(head -c 2000 /dev/zero | tr '\0' x)
+  fill 0 t 20000 "$big"
+  fill 0 dead 200 v
+  converge "keys on node 2" v 300 r 2 GET dead:200
+  backup 2
+  seq 1 200 | awk '{ print "DEL dead:" $1 }' | r 0 >/dev/null
+  converge "deletes on node 1" "" 60 r 1 GET dead:200
+  sleep 12
+  stop 2; rm -rf "$WORK/n2"
+  start 2 MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=node MAREKVS_SEED_DEADLINE_SECS=5 \
+    MAREKVS_GC_GRACE_SECS=60
+  ready 2 300
+  check "unverified partitions dropped at the deadline" \
+    [ "$(metric 2 'marekvs_seed_demoted_pids_total{reason="deadline"}')" -gt 0 ]
+  check "seed mode over on node 2" no_seed_left 2
+  check "no join-gate timeout was needed" \
+    [ "$(metric 2 marekvs_join_gate_timeouts_total)" = 0 ]
+  check "no deleted key on node 2" all_read 2 dead 200 ""
+  check "streamed keys on node 2" all_read 2 t 20000 "$big"
+}
+
+scenario_nolive() {
+  echo "=== nolive: every node seeds at once; nobody can verify"
+  wipe_all; up3
+  fill 0 nl 500 v
+  converge "keys on node 2" v 60 r 2 GET nl:500
+  for i in 0 1 2; do backup "$i"; done
+  for i in 0 1 2; do stop "$i"; rm -rf "$WORK/n$i"; done
+  for i in 0 1 2; do
+    start "$i" MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=node MAREKVS_SEED_PEER_WAIT_SECS=5
+  done
+  for i in 0 1 2; do ready "$i" 300; done
+  for i in 0 1 2; do
+    sed 's/\x1b\[[0-9;]*m//g' "$LOGS/$SCEN-n$i.log" | grep -q "ERROR.*no Active member" \
+      && echo "ok: node $i dropped its seed loudly" || { echo "FAIL: node $i: no peer-wait error"; fail=1; }
+  done
+  check "seed mode over everywhere" bash -c "for i in 0 1 2; do [ \"\$(curl -s 127.0.0.1:\$((17530 + i))/metrics | awk '\$1 == \"marekvs_seed_active\" { print \$2 }')\" = 0 ] || exit 1; done"
+  check "the cluster came up empty (restore it in cluster mode)" all_read 0 nl 500 ""
 }
 
 scenario_olddonor() {
