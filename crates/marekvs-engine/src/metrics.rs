@@ -149,9 +149,10 @@ pub struct Metrics {
     /// tombstone-density trigger picked. Reset at open, like the others.
     pub db_compactions: IntGauge,
     pub db_tombstone_density_compactions: IntGauge,
-    /// Create-only column-family settings as PERSISTED (the values in force),
-    /// `{family, field}`; and 1 where the environment asks for something
-    /// else, which ondaDB cannot apply to an existing family.
+    /// Column-family settings as PERSISTED (the values in force, after the
+    /// open applied what ondaDB can alter), `{family, field}`; and 1 where
+    /// the environment still asks for something else: a create-only field,
+    /// or a value ondaDB refused.
     pub db_cf_config: GaugeVec,
     pub db_cf_config_mismatch: IntGaugeVec,
     /// Info-style companion for fields without a natural number (`sync_mode`,
@@ -299,7 +300,7 @@ impl Metrics {
         let db_cf_config = GaugeVec::new(
             Opts::new(
                 "marekvs_db_cf_config",
-                "Create-only column-family settings as persisted (the values in effect)",
+                "Column-family settings as persisted (the values in effect)",
             ),
             &["family", "field"],
         )
@@ -309,7 +310,7 @@ impl Metrics {
             Opts::new(
                 "marekvs_db_cf_config_mismatch",
                 "1 where the environment requests a column-family setting other than the \
-                 persisted one (ondaDB cannot change it on an existing family)",
+                 persisted one and the open could not apply it (create-only, or refused)",
             ),
             &["family", "field"],
         )
@@ -320,7 +321,7 @@ impl Metrics {
         let db_cf_config_info = IntGaugeVec::new(
             Opts::new(
                 "marekvs_db_cf_config_info",
-                "1 for each non-numeric create-only column-family setting at its persisted \
+                "1 for each non-numeric column-family setting at its persisted \
                  value (the value in effect), e.g. field=\"compression\",value=\"lz4\"",
             ),
             &["family", "field", "value"],

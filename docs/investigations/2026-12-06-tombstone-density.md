@@ -94,18 +94,17 @@ test above pins that.
    runs continuously, and the space gap should be much smaller. The plan's
    run (100 zsets × 100k members, 30 minutes, three nodes with RF=2, Linux
    `/proc/<pid>/io`) has not been done.
-2. **No way back.** ondaDB persists the setting when the family is created
-   and has no API to change it later. A data directory created with the
-   trigger on keeps it until the directory is rebuilt. A default should not
-   be one-way until the upstream alter API exists (plan step 5; request in
-   `ondadb:docs/requests/2026-12-06-alter-column-family-config.md`).
+2. **No way back (resolved).** When this was written, ondaDB persisted the
+   setting at family creation with no API to change it. ondaDB 0.23.1 added
+   `alter_column_family`, and marekvs now applies the variable to existing
+   directories at every open, so turning it on is reversible.
 3. **Narrow benefit.** Only workloads that churn sorted-set scores gain
    anything. Every other workload pays nothing, but gains nothing either.
 
 **Recommendation.** Use `0.3`, not `0.5`, as the candidate default. Turn it on
-in a separate change after the production-scale run, preferably once the alter
-API makes the setting reversible. Operators with leaderboard-style workloads
-can set it on new nodes today.
+in a separate change after the production-scale run. The setting has been
+reversible since ondaDB 0.23.1. Operators with leaderboard-style workloads
+can set it today.
 
 ## Found along the way (not fixed here)
 

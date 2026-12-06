@@ -85,7 +85,7 @@ Verified per release by the benchmark plan below; regressions >10 % fail CI.
 | Knob | Value | Why |
 |---|---|---|
 | `sync_mode` | `Interval` 128 ms | fsync-per-commit (`Full`) costs ~10× on writes; AP + N replicas make a ≤128 ms single-node window acceptable (data survives on peers). `None` is too loose for a database server. |
-| `compression` | lz4 (`MAREKVS_COMPRESSION`) | `data` family codec layout, opt-in per level, new data directories only; `meta` is always lz4. Measured below: zstd at L2+ saves 13-23% over lz4 |
+| `compression` | lz4 (`MAREKVS_COMPRESSION`) | `data` family codec layout, opt-in per level, applied to existing directories at open (ondaDB 0.23.1); `meta` is always lz4. Measured below: zstd at L2+ saves 13-23% over lz4 |
 | `klog_value_threshold` | 512 B (default) | WiscKey keeps big values out of compaction |
 | `enable_bloom_filter` | on, fpr 0.01 | point-read heavy workload |
 | `block_cache_size` | ~50 % of container memory | main read accelerator; env-tunable |
@@ -128,10 +128,9 @@ doing that work.
 the plan's bar.** `MAREKVS_COMPRESSION` (plan 07) selects the `data` family's
 codec layout when the family is created: `lz4` (default, unchanged),
 `graduated` (L0 raw, L1 lz4, L2+ zstd: ondaDB's default), `lz4,lz4,zstd`,
-`zstd`, `none`, or any per-level list. ondaDB 0.23 cannot change an existing
-family's layout, so on an existing directory the persisted layout stays in
-force and `cf_config` reports the drift (`cf_data_compression_requested`,
-`marekvs_db_cf_config_mismatch{field="compression"}`).
+`zstd`, `none`, or any per-level list. Since ondaDB 0.23.1 the open also
+applies a changed value to an existing directory (`alter_column_family`, see
+below).
 
 ondaDB's headline "68% less disk" compares `graduated` against uniform
 `None`, with mmap reads. marekvs already runs lz4, so only the zstd-over-lz4
@@ -206,13 +205,15 @@ for Linux bare metal with a memory-limited cold read before any layout is
 recommended. `bench/compression.sh` runs the server-level version natively
 (`redis-cli --pipe` load, `redis-benchmark` GETs).
 
-**Stage 2, when ondaDB's alter API ships** (`DB::alter_column_family`,
-upstream request `ondadb:docs/requests/2026-12-06-alter-column-family-config.md`):
-the `compression` row of `store::cf_config::CREATE_ONLY_FIELDS` is already
-marked `alterable`, and the requested config already carries the parsed
-layout. Stage 2 is therefore the alter call inside `cf_config::reconcile`.
-Existing tables convert as compaction rewrites them. `DEBUG RECLAIM ALL`
-(plan 04) forces the conversion now, and it rewrites nearly the whole store.
+**Stage 2 arrived with ondaDB 0.23.1, outside that decision.** The engine
+shipped `DB::alter_column_family` for its own reasons, and it covers every
+maintenance knob, not just the codec. So `cf_config::reconcile` now calls it
+at open for every mismatching field marekvs sets that ondaDB can alter. The
+bar above was for building the engine API, and that work is now done. It
+still applies to the next decision: whether any non-lz4 layout should be
+recommended. Existing tables convert as compaction rewrites them.
+`DEBUG RECLAIM ALL [FORCE]` (plan 04) converts them at once and rewrites
+nearly the whole store.
 
 **MultiGet: adopted, and the win is small.** MGET resolves each shard's keys
 through `Txn::multi_get` (`store::read_lww_batch`) instead of one point read per
@@ -258,19 +259,21 @@ tombstones: `0.5` never fired on a flushed table in the benchmark, `0.3` does.
 `tests/tombstone_density.rs` pins both halves (SET+DEL leaves zero engine
 tombstones; score churn fires the trigger). On a local single-node
 churn run `0.3` cut mean disk use by 73% and read p50 by 33%, at 9% more bytes
-written per op. The default still stays off, because the run was small and
-the setting cannot be undone on an existing directory; see
+written per op. The default still stays off, because the run was small; see
 `docs/investigations/2026-12-06-tombstone-density.md`.
 
-Like every field marekvs puts in a column-family config, it applies only when
-the family is **created**: ondaDB persists the config and has no API to change
-it on an existing family. `store/cf_config.rs` compares the requested config
-with the persisted one at every open, warns once per field that differs, and
-exports the values in force (`INFO persistence` `cf_<family>_<field>`,
-`marekvs_db_cf_config`, `marekvs_db_cf_config_mismatch`). That also surfaced a
-pre-existing silent no-op: changing `MAREKVS_PERIODIC_COMPACTION_SECS`,
-`MAREKVS_PREFIX_DELTA_KEYS` or `MAREKVS_VLOG_VALUE_CACHE_BYTES` on an existing
-data directory never did anything, while the open log printed the new value.
+ondaDB persists every field marekvs puts in a column-family config. Up to
+ondaDB 0.23.0 a field could be set only when the family was created, so
+changing `MAREKVS_PERIODIC_COMPACTION_SECS`, `MAREKVS_PREFIX_DELTA_KEYS` or
+`MAREKVS_VLOG_VALUE_CACHE_BYTES` on an existing data directory did nothing,
+while the open log printed the new value. `store/cf_config.rs` first made that
+visible. With ondaDB 0.23.1 it fixes it: at every open it compares the
+requested config with the persisted one, applies each mismatching field that
+`alter_column_family` can change (one call, logged at `info` per field, no
+call at all when nothing differs), warns about the rest, and exports the
+values in force (`INFO persistence` `cf_<family>_<field>`,
+`marekvs_db_cf_config`, `marekvs_db_cf_config_mismatch`,
+`marekvs_db_cf_config_info`).
 
 **Background IO limits and the vlog value cache: knobs only, all default off.**
 `MAREKVS_BACKGROUND_IO_BPS` / `_BURST_BYTES` / `MAREKVS_OBSOLETE_DELETE_BPS`

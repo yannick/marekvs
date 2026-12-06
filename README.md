@@ -208,9 +208,9 @@ and they move with ondaDB releases. Defaults below are ondaDB 0.8.0's.
 | `MAREKVS_CLOSE_TIMEOUT_SECS` | `30` | budget for closing storage during shutdown (up to half of it waiting for an in-flight reclaim `compact_range`, the rest for `db.close()`); overrunning it exits and leaves the WAL to replay |
 | `MAREKVS_PERIODIC_COMPACTION_SECS` | `86400` (24 h) | revisit a table this long after its last compaction so an idle family still reclaims; `0` disables |
 | `MAREKVS_PREFIX_DELTA_KEYS` | `0` | store data-block keys as deltas against their predecessor; measured at only ~4.7% on a hash-heavy store, and the capability it claims is one-way |
-| `MAREKVS_TOMBSTONE_DENSITY_TRIGGER` | `0` (off) | compact a `data` table once this fraction of its entries are engine tombstones. Only sorted-set score changes produce those (DEL, expiry and CRDT deletes are puts), and a flushed table of pure score churn is about one third tombstones, so `0.5` rarely fires; see [performance](docs/performance.md#tombstone-density-compaction). **New data directories only** |
-| `MAREKVS_TOMBSTONE_DENSITY_MIN_ENTRIES` | `4096` | ignore tables with fewer entries; read only when the trigger is on. **New data directories only** |
-| `MAREKVS_COMPRESSION` | `lz4` | codec layout of the `data` family: `lz4`, `graduated` (L0 raw, L1 LZ4, L2+ Zstd), `lz4,lz4,zstd`, `zstd`, `none`, or any comma list of `none`/`lz4`/`zstd` per level (the last entry repeats). An unknown value refuses to start. See [performance](docs/performance.md#compression). **New data directories only** |
+| `MAREKVS_TOMBSTONE_DENSITY_TRIGGER` | `0` (off) | compact a `data` table once this fraction of its entries are engine tombstones. Only sorted-set score changes produce those (DEL, expiry and CRDT deletes are puts), and a flushed table of pure score churn is about one third tombstones, so `0.5` rarely fires; see [performance](docs/performance.md#tombstone-density-compaction) |
+| `MAREKVS_TOMBSTONE_DENSITY_MIN_ENTRIES` | `4096` | ignore tables with fewer entries; read only when the trigger is on |
+| `MAREKVS_COMPRESSION` | `lz4` | codec layout of the `data` family: `lz4`, `graduated` (L0 raw, L1 LZ4, L2+ Zstd), `lz4,lz4,zstd`, `zstd`, `none`, or any comma list of `none`/`lz4`/`zstd` per level (the last entry repeats). An unknown value refuses to start. See [performance](docs/performance.md#compression). Applies to data written after the change |
 | `MAREKVS_BACKGROUND_IO_BPS` | `0` (off) | ceiling on background (flush + compaction) IO, so it cannot monopolise a shared device |
 | `MAREKVS_BACKGROUND_IO_BURST_BYTES` | `0` (off) | burst allowance for the above |
 | `MAREKVS_OBSOLETE_DELETE_BPS` | `0` (off) | ceiling on the paced obsolete-file deletion worker |
@@ -222,14 +222,19 @@ and they move with ondaDB releases. Defaults below are ondaDB 0.8.0's.
 
 `MAREKVS_PERIODIC_COMPACTION_SECS`, `MAREKVS_PREFIX_DELTA_KEYS`,
 `MAREKVS_VLOG_VALUE_CACHE_BYTES`, `MAREKVS_COMPRESSION` and the two
-tombstone-density variables are column-family settings that ondaDB persists when the family is **created** and
-cannot change afterwards. On an existing data directory, changing them and
-restarting does nothing: the open logs a warning per such field naming the
-persisted value as the one in effect, `INFO persistence` lists every value in
-force as `cf_<family>_<field>` (plus `_requested` for each that differs), and
+tombstone-density variables are column-family settings that ondaDB persists in
+the data directory. Changing one and restarting applies it to an existing
+directory as well (ondaDB 0.23.1 `alter_column_family`): the open logs each
+change at `info` with the old and new value, and an unchanged environment
+changes nothing. Codec and prefix-delta changes apply to data written
+afterwards; existing tables convert as compaction rewrites them, or at once
+with `DEBUG RECLAIM ALL [FORCE]`, which rewrites nearly the whole store.
+`INFO persistence` lists every value in force as `cf_<family>_<field>`, plus
+`_requested` for any that still differs (a create-only setting, or a value
+ondaDB refused, which is also logged as a warning), and
 `marekvs_db_cf_config{family,field}` / `marekvs_db_cf_config_mismatch` export
 the same (`marekvs_db_cf_config_info{family,field,value}` for the non-numeric
-`sync_mode` and `compression`). To apply a new value, rebuild the node's data directory.
+`sync_mode` and `compression`).
 
 ### Backup and restore
 
