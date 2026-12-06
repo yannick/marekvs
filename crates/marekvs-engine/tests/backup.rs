@@ -1032,3 +1032,69 @@ fn copy_dir(from: &Path, to: &Path) {
         }
     }
 }
+
+/// Plan 04: the reclaim worker does not compact while a backup holds the
+/// deletion pause — a chunk's retired inputs would stay on disk next to its
+/// output, raising usage on the node the backup is already filling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reclaim_skips_compaction_while_a_backup_holds_the_deletion_pause() {
+    use marekvs_engine::store::reclaim::{ReclaimMode, ReclaimRequest};
+    let data = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = BackupConfig {
+        bytes_per_second: 512,
+        ..config(dest.path())
+    };
+    let engine = engine_with_backup(data.path(), cfg);
+    let store = engine.store.clone();
+    store.reclaim.configure(|c| c.mode = ReclaimMode::Compact);
+    // Three partitions sharing a table, the middle one purged: only a
+    // compaction can reclaim it.
+    for pid in [10u16, 11, 12] {
+        store
+            .run(pid, move |ctx| {
+                for i in 0..32u32 {
+                    let mut k = pid.to_be_bytes().to_vec();
+                    k.extend_from_slice(format!("s{i}").as_bytes());
+                    ctx.db
+                        .put(&ctx.data, &k, &[7u8; 1024], Duration::ZERO)
+                        .unwrap();
+                }
+            })
+            .await;
+    }
+    store.db.flush_memtable(&store.data).unwrap();
+    store
+        .run(11, |ctx| {
+            marekvs_engine::store::delete_partition_range(ctx, 11)
+        })
+        .await
+        .unwrap();
+
+    bk::start(&engine, true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while store.db.stats().deletions_paused == 0 {
+        assert!(Instant::now() < deadline, "the backup never held the pause");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    store.reclaim.request(ReclaimRequest::operator());
+    let r = store
+        .reclaim
+        .wait_for_cycles(1, Duration::from_secs(30))
+        .expect("cycle");
+    assert_eq!(r.compaction_skipped, Some("backup"), "{r:?}");
+    assert_eq!(r.chunks_done, 0);
+    assert_eq!(store.reclaim.status().deferred_backup_total, 1);
+
+    assert!(engine.backup.abort("test"));
+    wait_idle(&engine).await;
+    // Pause released: the next cycle compacts.
+    store.reclaim.request(ReclaimRequest::operator());
+    let r = store
+        .reclaim
+        .wait_for_cycles(2, Duration::from_secs(30))
+        .expect("cycle");
+    assert!(r.chunks_done >= 1, "{r:?}");
+    drop(store);
+    close(engine);
+}
