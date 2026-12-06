@@ -7,7 +7,8 @@ use crate::cmd::{eq_ignore_case, parse_i64, parse_u64};
 use crate::pubsub::glob_match;
 use crate::reply::Reply;
 use crate::store::{
-    self, get_head, get_raw, key_type, now_ms, read_lww, scan_prefix_cmd, write_merged, ShardCtx,
+    self, get_head, get_raw, key_type, now_ms, read_lww, scan_from_cmd, scan_prefix_cmd,
+    write_merged, ShardCtx,
 };
 use crate::Engine;
 use marekvs_core::envelope::{head, Envelope, RecordType};
@@ -418,6 +419,10 @@ pub async fn persist(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
 
 /// Collect distinct user keys with a visible record, walking the data CF.
 /// `start_after`: resume point (internal key); returns (keys, next_cursor).
+///
+/// The walk starts just past `start_after` and the next cursor is always a
+/// record this call has fully examined, so successive calls neither re-read
+/// the keyspace before the cursor nor skip the record the budget stopped at.
 fn scan_userkeys(
     ctx: &ShardCtx,
     start_after: &[u8],
@@ -429,47 +434,58 @@ fn scan_userkeys(
     let mut next = Vec::new();
     let now = now_ms();
     let mut count = 0usize;
-    scan_prefix_cmd(ctx, &[], |k, v| {
+    let budget = limit.saturating_mul(64); // hard record budget per SCAN call
+    scan_from_cmd(ctx, &cursor_successor(start_after), &[], |k, v| {
         count += 1;
-        if count > limit * 64 {
-            // hard budget per SCAN call
+        let unseen = ikey::parse(k).is_some_and(|p| !seen.contains(p.userkey));
+        if let Some(userkey) = unseen
+            .then(|| visible_userkey(k, v, now, pattern))
+            .flatten()
+        {
+            seen.insert(userkey.to_vec());
+            out.push(userkey.to_vec());
+        }
+        if out.len() >= limit || count >= budget {
             next = k.to_vec();
             return false;
-        }
-        if !start_after.is_empty() && k <= start_after {
-            return true;
-        }
-        if let Some(p) = ikey::parse(k) {
-            if p.tag == b'Z' {
-                return true; // derived index keys are not user data
-            }
-            if p.userkey.first() == Some(&0) {
-                return true; // hidden system keys (e.g. replicated scripts)
-            }
-            if seen.contains(p.userkey) {
-                return true;
-            }
-            if let Some((env, pay)) = Envelope::decode(v) {
-                let vis = if p.tag == b'M' {
-                    !env.is_tombstone() && !env.is_expired(now)
-                } else {
-                    store::visible(&env, pay, 0, now).is_some()
-                        && (!env.rtype().is_or_element()
-                            || marekvs_core::merge::element_value(pay).is_some())
-                };
-                if vis && pattern.is_none_or(|pat| glob_match(pat, p.userkey)) {
-                    seen.insert(p.userkey.to_vec());
-                    out.push(p.userkey.to_vec());
-                    if out.len() >= limit {
-                        next = k.to_vec();
-                        return false;
-                    }
-                }
-            }
         }
         true
     });
     (out, next)
+}
+
+/// First internal key strictly after `cursor` (the empty cursor is the start).
+fn cursor_successor(cursor: &[u8]) -> Vec<u8> {
+    let mut s = cursor.to_vec();
+    if !s.is_empty() {
+        s.push(0);
+    }
+    s
+}
+
+/// The user key of a data-CF record when it is a visible, client-facing key
+/// matching `pattern`.
+fn visible_userkey<'a>(
+    k: &'a [u8],
+    v: &[u8],
+    now: u64,
+    pattern: Option<&[u8]>,
+) -> Option<&'a [u8]> {
+    let p = ikey::parse(k)?;
+    if p.tag == b'Z' {
+        return None; // derived index keys are not user data
+    }
+    if p.userkey.first() == Some(&0) {
+        return None; // hidden system keys (e.g. replicated scripts)
+    }
+    let (env, pay) = Envelope::decode(v)?;
+    let vis = if p.tag == b'M' {
+        !env.is_tombstone() && !env.is_expired(now)
+    } else {
+        store::visible(&env, pay, 0, now).is_some()
+            && (!env.rtype().is_or_element() || marekvs_core::merge::element_value(pay).is_some())
+    };
+    (vis && pattern.is_none_or(|pat| glob_match(pat, p.userkey))).then_some(p.userkey)
 }
 
 pub async fn keys(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
