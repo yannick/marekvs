@@ -489,7 +489,8 @@ async fn scan_userkeys(
 pub(crate) fn scan_incomplete_reply(e: &ScanIncomplete) -> Reply {
     Reply::err(format!(
         "MISCONF a storage scan did not complete ({e}), so this reply would be based on a \
-         partial view of the data; retry (see marekvs_scan_errors_total)"
+         partial view of the data; retry (see marekvs_scan_errors_total for storage \
+         failures, marekvs_read_view_revoked_total for a revoked read view)"
     ))
 }
 

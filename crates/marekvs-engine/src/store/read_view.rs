@@ -264,6 +264,8 @@ pub struct ViewRegistry {
     pub compaction_stop: Arc<AtomicBool>,
     closed: AtomicBool,
     reads_in_flight: AtomicUsize,
+    /// Pins between their clock read and becoming live (see `pin_begin`).
+    pinning: AtomicUsize,
     pub metrics: ViewMetrics,
 }
 
@@ -278,6 +280,7 @@ impl ViewRegistry {
             compaction_stop: Arc::new(AtomicBool::new(false)),
             closed: AtomicBool::new(false),
             reads_in_flight: AtomicUsize::new(0),
+            pinning: AtomicUsize::new(0),
             metrics: ViewMetrics::new(),
         })
     }
@@ -315,6 +318,13 @@ impl ViewRegistry {
         data: &Arc<ColumnFamily>,
         purpose: ViewPurpose,
     ) -> Result<ReadView, ViewRefused> {
+        let slot = self.pin_begin(db, purpose)?;
+        self.pin_commit(slot, data)
+    }
+
+    /// Admission checks and the engine snapshot. The admission and the
+    /// `pinning` count are held until [`pin_commit`](Self::pin_commit).
+    fn pin_begin(&self, db: &DB, purpose: ViewPurpose) -> Result<Arc<Slot>, ViewRefused> {
         let cfg = self.config();
         if !cfg.enabled || self.closed.load(Ordering::Acquire) {
             return Err(self.refuse(ViewRefused::Disabled));
@@ -329,17 +339,47 @@ impl ViewRegistry {
             self.admitted.fetch_sub(1, Ordering::AcqRel);
             return Err(self.refuse(ViewRefused::Limit));
         }
+        // Counted before the clock is read, so `wait_pinned_before` never
+        // misses a pin whose snapshot predates its cut but is not yet live;
+        // `pinned_at` is taken before the snapshot for the same reason.
+        self.pinning.fetch_add(1, Ordering::AcqRel);
+        let pinned_at = Instant::now();
         let handle = db.snapshot();
-        let slot = Arc::new(Slot {
+        Ok(Arc::new(Slot {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             purpose,
             seq: handle.seq(),
-            pinned_at: Instant::now(),
+            pinned_at,
             deadline: cfg.deadline(purpose),
             handle: Mutex::new(Some(handle)),
             revoked: AtomicBool::new(false),
-        });
-        self.live.lock().insert(slot.id, slot.clone());
+        }))
+    }
+
+    /// Make a begun pin live, unless [`close`](Self::close) ran since the
+    /// admission check. `closed` is set under the `live` lock, so either the
+    /// slot is inserted before close copies the live set (and close revokes
+    /// it), or this sees `closed` and refuses.
+    fn pin_commit(
+        self: &Arc<Self>,
+        slot: Arc<Slot>,
+        data: &Arc<ColumnFamily>,
+    ) -> Result<ReadView, ViewRefused> {
+        let inserted = {
+            let mut live = self.live.lock();
+            let open = !self.closed.load(Ordering::Acquire);
+            if open {
+                live.insert(slot.id, slot.clone());
+            }
+            open
+        };
+        self.pinning.fetch_sub(1, Ordering::AcqRel);
+        if !inserted {
+            slot.revoked.store(true, Ordering::Release);
+            drop(slot.handle.lock().take());
+            self.admitted.fetch_sub(1, Ordering::AcqRel);
+            return Err(self.refuse(ViewRefused::Disabled));
+        }
         Ok(ReadView {
             slot,
             registry: self.clone(),
@@ -420,7 +460,10 @@ impl ViewRegistry {
     ) -> bool {
         let until = Instant::now() + timeout;
         loop {
-            if !self.live.lock().values().any(|s| s.pinned_at < t) {
+            // A pin in progress may have read its clock before `t`.
+            if self.pinning.load(Ordering::Acquire) == 0
+                && !self.live.lock().values().any(|s| s.pinned_at < t)
+            {
                 return true;
             }
             if abort() || Instant::now() >= until {
@@ -435,8 +478,13 @@ impl ViewRegistry {
     /// database closes, so no held view can delay a shutdown. Returns false if
     /// a read was still running at the deadline.
     pub fn close(&self, timeout: Duration) -> bool {
-        self.closed.store(true, Ordering::Release);
-        let slots: Vec<Arc<Slot>> = self.live.lock().values().cloned().collect();
+        let slots: Vec<Arc<Slot>> = {
+            // Under the lock `pin_commit` inserts with: no pin can slip in
+            // between setting `closed` and copying the live set.
+            let live = self.live.lock();
+            self.closed.store(true, Ordering::Release);
+            live.values().cloned().collect()
+        };
         for slot in &slots {
             self.revoke(slot, "close");
         }
@@ -934,6 +982,72 @@ mod tests {
             .wait_pinned_before(cut, Duration::from_secs(5), || false));
         dropper.join().unwrap();
         drop(newer);
+    }
+
+    /// Review finding: a pin that passed its admission check before close,
+    /// and becomes live after close copied the live set, must not survive.
+    #[test]
+    fn a_pin_racing_close_is_refused_and_releases_its_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path(), ViewConfig::default());
+        put(&store, b"k", b"v");
+        let slot = store
+            .views
+            .pin_begin(&store.db, ViewPurpose::Keyspace)
+            .unwrap();
+        // The begun pin holds back the excise wait.
+        assert!(!store
+            .views
+            .wait_pinned_before(Instant::now(), Duration::from_millis(20), || false));
+        assert!(store.views.close(Duration::from_secs(1)));
+        assert_eq!(
+            store.views.pin_commit(slot, &store.data).unwrap_err(),
+            ViewRefused::Disabled
+        );
+        assert_eq!(store.views.admitted.load(Ordering::Acquire), 0);
+        assert_eq!(store.views.stats(Instant::now()).live, [0, 0, 0]);
+        assert_eq!(store.db.oldest_snapshot_for_tests(), store.db.visible_seq());
+        assert!(store
+            .views
+            .wait_pinned_before(Instant::now(), Duration::from_millis(20), || false));
+    }
+
+    /// The same race driven by threads: whatever the interleaving, no view
+    /// is live and unrevoked after close returns.
+    #[test]
+    fn concurrent_pins_never_outlive_close() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(
+                dir.path(),
+                ViewConfig {
+                    max_live: 64,
+                    ..ViewConfig::default()
+                },
+            );
+            let pinners: Vec<_> = (0..4)
+                .map(|_| {
+                    let store = store.clone();
+                    std::thread::spawn(move || {
+                        let mut held = Vec::new();
+                        for _ in 0..200 {
+                            if let Ok(v) = ReadView::pin_unaligned(&store, ViewPurpose::Keyspace) {
+                                held.push(v);
+                            }
+                        }
+                        held
+                    })
+                })
+                .collect();
+            std::thread::sleep(Duration::from_micros(200));
+            store.views.close(Duration::from_secs(1));
+            for p in pinners {
+                for v in p.join().unwrap() {
+                    assert!(v.revoked(), "a view survived close");
+                }
+            }
+            assert_eq!(store.views.stats(Instant::now()).live, [0, 0, 0]);
+        }
     }
 
     #[test]

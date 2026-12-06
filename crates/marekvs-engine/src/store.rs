@@ -986,10 +986,15 @@ impl Store {
         // scan in progress stops within a few hundred records, and the wait
         // for it is short and bounded. A read still running past it fails
         // against the closed database like a late shard job would.
+        let started = std::time::Instant::now();
         if !self.views.close(timeout.min(VIEW_CLOSE_WAIT)) {
             tracing::warn!("a read-view scan was still running at close");
         }
-        if !self.reclaim.stop_and_wait(timeout) {
+        // One budget for the whole close: the reclaim wait gets what is left.
+        if !self
+            .reclaim
+            .stop_and_wait(timeout.saturating_sub(started.elapsed()))
+        {
             return Err(CloseError::ReclaimBusy(timeout));
         }
         self.db.close().map_err(CloseError::Db)
