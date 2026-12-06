@@ -146,11 +146,15 @@ async fn main() -> anyhow::Result<()> {
             let outcome =
                 tokio::task::spawn_blocking(move || restore::restore_if_requested(&cfg, &dir))
                     .await??;
-            if let restore::RestoreOutcome::Restored { generation, .. } = &outcome {
-                tracing::info!(generation, "data directory restored from backup");
-            }
+            let restored = match &outcome {
+                restore::RestoreOutcome::Restored { generation, .. } => {
+                    tracing::info!(generation, "data directory restored from backup");
+                    true
+                }
+                _ => false,
+            };
             if req.only {
-                tracing::info!(?outcome, "MAREKVS_RESTORE_ONLY: exiting without serving");
+                tracing::info!(restored, "MAREKVS_RESTORE_ONLY: exiting without serving");
                 return Ok(());
             }
         }
