@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use marekvs_engine::cmd::server;
 use marekvs_engine::reply::Reply;
+use marekvs_engine::store::cf_config::ReconcileMode::Apply;
 use marekvs_engine::store::compression::{CompressionLayout, ENV};
 use marekvs_engine::store::{Store, StoreConfig};
 use marekvs_engine::Engine;
@@ -290,9 +291,15 @@ async fn existing_directory_adopts_a_new_layout() {
         let before = catalog_files(dir.path());
         assert!(!before.is_empty(), "no MANIFEST files found");
         let effective = store.db.column_family_config("data").unwrap();
-        let report =
-            marekvs_engine::store::cf_config::reconcile(&store.db, &store.data, "data", &effective)
-                .unwrap();
+        let report = marekvs_engine::store::cf_config::reconcile(
+            &store.db,
+            &store.data,
+            "data",
+            &effective,
+            Apply,
+        )
+        .unwrap()
+        .report;
         assert!(report.iter().all(|r| r.altered_from.is_none()));
         assert_eq!(
             catalog_files(dir.path()),
@@ -308,9 +315,15 @@ async fn existing_directory_adopts_a_new_layout() {
         let before = catalog_files(dir.path());
         let mut lz4 = store.db.column_family_config("data").unwrap();
         CompressionLayout::default().apply(&mut lz4);
-        let report =
-            marekvs_engine::store::cf_config::reconcile(&store.db, &store.data, "data", &lz4)
-                .unwrap();
+        let report = marekvs_engine::store::cf_config::reconcile(
+            &store.db,
+            &store.data,
+            "data",
+            &lz4,
+            Apply,
+        )
+        .unwrap()
+        .report;
         assert!(report.iter().any(|r| r.altered_from.is_some()));
         assert_ne!(
             catalog_files(dir.path()),

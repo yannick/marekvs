@@ -113,7 +113,8 @@ set. If p99 read latency is your constraint and your working set does not fit
 `MAREKVS_BLOCK_CACHE_BYTES`, stay on `lz4`.
 
 Changing the variable and restarting applies the new layout to an existing
-data directory: the open logs the change at `info`, and `INFO persistence`
+data directory (unless `MAREKVS_CF_RECONCILE=report`; see the README's
+upgrade note): the open logs the change at `info`, and `INFO persistence`
 shows `cf_data_compression` (in force). Metrics show the same through
 `marekvs_db_cf_config_info{field="compression"}`. The change is reversible
 the same way. It affects tables written afterwards, so a node holds a mix of

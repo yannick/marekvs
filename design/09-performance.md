@@ -273,7 +273,15 @@ requested config with the persisted one, applies each mismatching field that
 call at all when nothing differs), warns about the rest, and exports the
 values in force (`INFO persistence` `cf_<family>_<field>`,
 `marekvs_db_cf_config`, `marekvs_db_cf_config_mismatch`,
-`marekvs_db_cf_config_info`).
+`marekvs_db_cf_config_info`). Create-only settings marekvs does not set, where
+the persisted value differs only because ondaDB's defaults moved, are logged
+at `info` and counted (`marekvs_db_cf_config_create_only_drift`), not reported
+as mismatches. Otherwise every node created under older defaults would warn
+forever, and every future default change would light up the fleet.
+`MAREKVS_CF_RECONCILE=report` restores the report-only behaviour. That
+matters at the upgrade for directories created by marekvs 0.3.0/0.3.1, which
+persisted periodic compaction off: applying the 24 h default makes every old
+table eligible at once (README, upgrade note).
 
 **Background IO limits and the vlog value cache: knobs only, all default off.**
 `MAREKVS_BACKGROUND_IO_BPS` / `_BURST_BYTES` / `MAREKVS_OBSOLETE_DELETE_BPS`

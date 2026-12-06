@@ -91,6 +91,17 @@ pub fn publish_engine_stats(store: &Store, m: &Metrics) -> EngineStatsSample {
             .set(i64::from(r.mismatch()));
     }
 
+    for family in ["data", "meta"] {
+        let n = store
+            .cf_create_only_drift
+            .iter()
+            .filter(|d| d.family == family)
+            .count();
+        m.db_cf_config_create_only_drift
+            .with_label_values(&[family])
+            .set(n as i64);
+    }
+
     publish_reclaim(store, m);
     publish_read_views(store, m);
 

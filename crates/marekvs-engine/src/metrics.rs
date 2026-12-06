@@ -158,6 +158,10 @@ pub struct Metrics {
     /// Info-style companion for fields without a natural number (`sync_mode`,
     /// `compression`): 1 at `{family, field, value}` with the persisted value.
     pub db_cf_config_info: IntGaugeVec,
+    /// `{family}`: how many create-only settings marekvs does not set have a
+    /// persisted value other than this build's ondaDB default. Informational:
+    /// a directory created under older ondaDB defaults keeps them.
+    pub db_cf_config_create_only_drift: IntGaugeVec,
     /// SSTable probes skipped by a bloom-filter negative, and probes actually
     /// issued. The ratio is the direct check that ondaDB 0.7.1's bloom-sizing
     /// fix is live — before it, compacted tables measured **zero** skips.
@@ -330,12 +334,25 @@ impl Metrics {
         registry
             .register(Box::new(db_cf_config_info.clone()))
             .unwrap();
+        let db_cf_config_create_only_drift = IntGaugeVec::new(
+            Opts::new(
+                "marekvs_db_cf_config_create_only_drift",
+                "Create-only column-family settings marekvs does not set whose persisted \
+                 value differs from this build's ondaDB default (informational)",
+            ),
+            &["family"],
+        )
+        .unwrap();
+        registry
+            .register(Box::new(db_cf_config_create_only_drift.clone()))
+            .unwrap();
 
         Metrics {
             commands_total,
             db_cf_config,
             db_cf_config_mismatch,
             db_cf_config_info,
+            db_cf_config_create_only_drift,
             command_errors_total,
             command_duration_seconds,
 

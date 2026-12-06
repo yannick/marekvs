@@ -14,7 +14,11 @@
 //! at `info` with its old and new value. Each differing field it cannot alter
 //! is warned about once, naming the persisted value as the one in effect. A
 //! family that already matches is left alone, so an unchanged environment
-//! writes no catalog edit.
+//! writes no catalog edit. `MAREKVS_CF_RECONCILE=report` turns the alter off
+//! and restores marekvs 0.4.0's report-only behaviour ([`ReconcileMode`]).
+//! Create-only settings marekvs does not set itself, whose persisted value
+//! differs only because this ondaDB's defaults moved, are logged at `info`
+//! and counted ([`CreateOnlyDrift`]), never reported as mismatches.
 //!
 //! The resulting [`FieldReport`]s are kept on the `Store` and feed INFO
 //! (`# Persistence`) and the `marekvs_db_cf_config*` gauges, so the number an
@@ -192,34 +196,108 @@ pub fn tuning_for(report: &[FieldReport], requested: &ColumnFamilyConfig) -> Col
     t
 }
 
+/// Whether [`reconcile`] alters a family or only reports
+/// (`MAREKVS_CF_RECONCILE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconcileMode {
+    /// Apply every alterable field the environment changed (the default).
+    Apply,
+    /// Report only, as marekvs 0.4.0 did: the persisted values stay in force
+    /// and every difference is a mismatch. The escape hatch for an upgrade
+    /// that would otherwise switch on a setting the directory never had, such
+    /// as periodic compaction on a directory created by marekvs 0.3.0/0.3.1.
+    Report,
+}
+
+/// The variable that selects the [`ReconcileMode`].
+pub const RECONCILE_ENV: &str = "MAREKVS_CF_RECONCILE";
+
+impl ReconcileMode {
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "apply" => Ok(Self::Apply),
+            "report" => Ok(Self::Report),
+            _ => anyhow::bail!("{RECONCILE_ENV} must be `apply` or `report` (got {raw:?})"),
+        }
+    }
+
+    pub fn from_env() -> anyhow::Result<Self> {
+        match std::env::var(RECONCILE_ENV) {
+            Ok(v) => Self::parse(&v),
+            Err(std::env::VarError::NotPresent) => Ok(Self::Apply),
+            Err(e) => anyhow::bail!("{RECONCILE_ENV}: {e}"),
+        }
+    }
+}
+
+/// A create-only setting marekvs does not set itself whose persisted value
+/// differs from this build's ondaDB default: typically a directory created
+/// under an older ondaDB whose defaults have since moved. Informational, not a
+/// mismatch: no knob asked for the new value, so there is nothing to fix.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateOnlyDrift {
+    pub family: &'static str,
+    pub field: &'static str,
+    pub persisted: String,
+    pub default: String,
+}
+
+/// What [`reconcile`] found and did for one family.
+#[derive(Debug, Clone, Default)]
+pub struct Reconciled {
+    pub report: Vec<FieldReport>,
+    pub create_only_drift: Vec<CreateOnlyDrift>,
+}
+
 /// Read back the persisted config of `family`, apply every alterable field
-/// the environment changed, and warn about the rest (module docs).
+/// the environment changed (in [`ReconcileMode::Apply`]), and warn about the
+/// rest (module docs).
 pub fn reconcile(
     db: &DB,
     cf: &Arc<ColumnFamily>,
     family: &'static str,
     requested: &ColumnFamilyConfig,
-) -> anyhow::Result<Vec<FieldReport>> {
+    mode: ReconcileMode,
+) -> anyhow::Result<Reconciled> {
     let before = db
         .column_family_config(family)
         .map_err(|e| anyhow::anyhow!("reading back the {family} column family config: {e:?}"))?;
     let mut effective = before.clone();
+    // Why an alterable field still differs after this function, by field.
+    let mut not_applied: Vec<(&'static str, String)> = Vec::new();
     let tuning = tuning_for(&compare(family, requested, &before), requested);
     if !tuning.is_empty() {
-        effective = match db.alter_column_family(cf, tuning.clone()) {
-            Ok(cfg) => cfg,
-            // A refused prefix-delta switch (its capability is not held)
-            // must not hold back the other fields: apply them one by one.
-            Err(OndaError::InvalidArgs(why)) => {
-                tracing::warn!(family, %why, "column-family alter refused; applying fields one at a time");
-                alter_each(db, cf, family, requested, &before)?
-            }
-            Err(e @ (OndaError::ReadOnly(_) | OndaError::NotFound)) => {
-                tracing::warn!(family, error = ?e, "cannot alter the column family config; the persisted values stay in effect");
-                before.clone()
-            }
-            Err(e) => anyhow::bail!("altering the {family} column family config: {e:?}"),
+        let all = |why: &str| {
+            compare(family, requested, &before)
+                .into_iter()
+                .filter(|r| r.mismatch())
+                .map(|r| (r.field, why.to_string()))
+                .collect::<Vec<_>>()
         };
+        match mode {
+            ReconcileMode::Report => {
+                not_applied = all(&format!("{RECONCILE_ENV}=report"));
+            }
+            ReconcileMode::Apply => match db.alter_column_family(cf, tuning) {
+                Ok(cfg) => effective = cfg,
+                // A refused value (prefix-delta without its capability, a vlog
+                // limit below the separation threshold) must not hold back
+                // the other fields: apply them one by one.
+                Err(OndaError::InvalidArgs(why)) => {
+                    tracing::warn!(family, %why, "column-family alter refused; applying fields one at a time");
+                    let (cfg, refused) = alter_each(db, cf, family, requested, &before)?;
+                    effective = cfg;
+                    not_applied = refused;
+                }
+                // Not reachable today: marekvs never opens read-only and
+                // never drops these families. Handled so a future read-only
+                // tool degrades to reporting instead of failing to open.
+                Err(e @ (OndaError::ReadOnly(_) | OndaError::NotFound)) => {
+                    not_applied = all(&format!("the database cannot alter it ({e:?})"));
+                }
+                Err(e) => anyhow::bail!("altering the {family} column family config: {e:?}"),
+            },
+        }
     }
 
     let mut report = compare(family, requested, &effective);
@@ -243,63 +321,114 @@ pub fn reconcile(
     }
     for r in report.iter().filter(|r| r.mismatch()) {
         let source = r.env.unwrap_or("this marekvs build");
-        tracing::warn!(
-            family = r.family,
-            field = r.field,
-            requested = %r.requested,
-            in_effect = %r.effective,
-            "{source} asks for {}={} but the {} column family keeps {}: ondaDB cannot \
-             change it on an existing family (or refused the change). Rebuild the data \
-             directory to apply the new value.",
-            r.field,
-            r.requested,
-            r.family,
-            r.effective,
-        );
-    }
-    // Create-only settings marekvs does not set itself (ondaDB defaults that
-    // differ from the ones the directory was created with). Reported, not
-    // changed: this build never asked for them explicitly.
-    let (_, create_only) = ColumnFamilyTuning::diff(&effective, requested);
-    for name in create_only {
-        if FIELDS.iter().any(|f| f.name == name) {
-            continue;
+        match not_applied.iter().find(|(f, _)| *f == r.field) {
+            Some((_, why)) => tracing::warn!(
+                family = r.family,
+                field = r.field,
+                requested = %r.requested,
+                in_effect = %r.effective,
+                reason = %why,
+                "{source} asks for {}={} but the {} column family keeps {}: not applied \
+                 ({why}). Fix the value, or set {RECONCILE_ENV}=apply.",
+                r.field,
+                r.requested,
+                r.family,
+                r.effective,
+            ),
+            None => tracing::warn!(
+                family = r.family,
+                field = r.field,
+                requested = %r.requested,
+                in_effect = %r.effective,
+                "{source} asks for {}={} but the {} column family keeps {}: it is fixed \
+                 when the family is created. Rebuild the data directory to apply it.",
+                r.field,
+                r.requested,
+                r.family,
+                r.effective,
+            ),
         }
-        tracing::warn!(
-            family,
-            field = name,
-            "the {family} column family persisted a {name} other than this build's \
-             default; ondaDB cannot change it on an existing family, so the persisted \
-             value stays in effect"
-        );
-        report.push(FieldReport {
+    }
+    // Create-only settings marekvs does not set itself (rows in FIELDS, such
+    // as sync_mode, are already reported above). Informational only.
+    let (_, create_only) = ColumnFamilyTuning::diff(&effective, requested);
+    let create_only_drift: Vec<_> = create_only
+        .into_iter()
+        .filter(|name| !FIELDS.iter().any(|f| f.name == *name))
+        .map(|name| CreateOnlyDrift {
             family,
             field: name,
-            env: None,
-            requested: "default".into(),
-            effective: "persisted".into(),
-            effective_numeric: None,
-            altered_from: None,
-        });
+            persisted: render_create_only(&effective, name),
+            default: render_create_only(requested, name),
+        })
+        .collect();
+    for d in &create_only_drift {
+        tracing::info!(
+            family,
+            field = d.field,
+            persisted = %d.persisted,
+            default = %d.default,
+            "the {family} column family keeps its persisted {} (this build's default \
+             differs; it is fixed at creation and no marekvs setting asks for it)",
+            d.field
+        );
     }
     tracing::info!(
         family,
         config = %summary(&report),
         "ondaDB column-family config in effect"
     );
-    Ok(report)
+    Ok(Reconciled {
+        report,
+        create_only_drift,
+    })
 }
 
-/// Apply each mismatching alterable field in its own call, skipping the ones
-/// ondaDB refuses. Returns the resulting config.
+/// The value of a create-only field named as `ColumnFamilyTuning::diff`
+/// names it, for logs.
+fn render_create_only(c: &ColumnFamilyConfig, name: &str) -> String {
+    match name {
+        "write_buffer_size" => format!("{:?}", c.write_buffer_size),
+        "level_size_ratio" => format!("{:?}", c.level_size_ratio),
+        "min_levels" => format!("{:?}", c.min_levels),
+        "dividing_level_offset" => format!("{:?}", c.dividing_level_offset),
+        "klog_value_threshold" => format!("{:?}", c.klog_value_threshold),
+        "data_block_size" => format!("{:?}", c.data_block_size),
+        "block_restart_interval" => format!("{:?}", c.block_restart_interval),
+        "enable_bloom_filter" => format!("{:?}", c.enable_bloom_filter),
+        "bloom_fpr" => format!("{:?}", c.bloom_fpr),
+        "bloom_fpr_per_level" => format!("{:?}", c.bloom_fpr_per_level),
+        "optimize_filters_for_hits" => format!("{:?}", c.optimize_filters_for_hits),
+        "bloom_auto_allocate" => format!("{:?}", c.bloom_auto_allocate),
+        "enable_block_indexes" => format!("{:?}", c.enable_block_indexes),
+        "index_sample_ratio" => format!("{:?}", c.index_sample_ratio),
+        "block_index_prefix_len" => format!("{:?}", c.block_index_prefix_len),
+        "sync_interval" => format!("{:?}", c.sync_interval),
+        "comparator_name" => format!("{:?}", c.comparator_name),
+        "skip_list_max_level" => format!("{:?}", c.skip_list_max_level),
+        "skip_list_probability" => format!("{:?}", c.skip_list_probability),
+        "min_disk_space" => format!("{:?}", c.min_disk_space),
+        "l1_file_count_trigger" => format!("{:?}", c.l1_file_count_trigger),
+        "l0_queue_stall_threshold" => format!("{:?}", c.l0_queue_stall_threshold),
+        "use_btree" => format!("{:?}", c.use_btree),
+        "target_file_size" => format!("{:?}", c.target_file_size),
+        "l1_base_bytes" => format!("{:?}", c.l1_base_bytes),
+        _ => "(differs)".to_string(),
+    }
+}
+
+/// Apply each mismatching alterable field in its own call, collecting the
+/// ones ondaDB refuses with their reason. Returns the resulting config.
 fn alter_each(
     db: &DB,
     cf: &Arc<ColumnFamily>,
     family: &'static str,
     requested: &ColumnFamilyConfig,
     before: &ColumnFamilyConfig,
-) -> anyhow::Result<ColumnFamilyConfig> {
+) -> anyhow::Result<(ColumnFamilyConfig, Vec<(&'static str, String)>)> {
     let mut current = before.clone();
+    let mut applied = Vec::new();
+    let mut refused = Vec::new();
     for r in compare(family, requested, before)
         .iter()
         .filter(|r| r.mismatch())
@@ -314,14 +443,26 @@ fn alter_each(
         let mut t = ColumnFamilyTuning::default();
         tune(&mut t, requested);
         match db.alter_column_family(cf, t) {
-            Ok(cfg) => current = cfg,
+            Ok(cfg) => {
+                current = cfg;
+                applied.push(r.field);
+            }
             Err(OndaError::InvalidArgs(why)) => {
                 tracing::warn!(family, field = r.field, %why, "ondaDB refused the change");
+                refused.push((r.field, format!("ondaDB refused it: {why}")));
             }
-            Err(e) => anyhow::bail!("altering the {family} column family's {}: {e:?}", r.field),
+            Err(e) => anyhow::bail!(
+                "altering the {family} column family's {} (already applied: {}): {e:?}",
+                r.field,
+                if applied.is_empty() {
+                    "none".to_string()
+                } else {
+                    applied.join(", ")
+                }
+            ),
         }
     }
-    Ok(current)
+    Ok((current, refused))
 }
 
 /// `field=value` pairs of the effective config, space separated.

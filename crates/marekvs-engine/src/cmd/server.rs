@@ -477,7 +477,11 @@ fn persistence_info(store: &crate::store::Store) -> String {
             ));
         }
     }
-    out.push_str(&format!("cf_config_mismatches:{mismatches}\r\n\r\n"));
+    out.push_str(&format!("cf_config_mismatches:{mismatches}\r\n"));
+    out.push_str(&format!(
+        "cf_create_only_drift:{}\r\n\r\n",
+        store.cf_create_only_drift.len()
+    ));
     out
 }
 
