@@ -6,6 +6,7 @@
 //! and awaits a oneshot.
 
 pub mod cf_config;
+pub mod compression;
 pub mod engine_stats;
 pub mod expiry;
 pub mod layout;
@@ -782,6 +783,9 @@ impl Store {
         // sorted-set score index (`cmd/zset.rs`) feeds it. Default off; see
         // design/09-performance.md and the benchmark in docs/investigations/.
         let (density_trigger, density_min_entries) = tombstone_density_from_env()?;
+        // Codec layout of `data` (`MAREKVS_COMPRESSION`, see [`compression`]).
+        // Parsed before anything is created so a bad value fails the open.
+        let data_compression = compression::CompressionLayout::from_env()?;
         let base_config = ColumnFamilyConfig {
             sync_mode: cfg.sync_mode,
             compression: Compression::Lz4,
@@ -796,12 +800,15 @@ impl Store {
             ..ColumnFamilyConfig::default()
         };
         // `meta` holds a few bookkeeping deletes and is too small for the
-        // density trigger to matter; it stays at ondaDB's default.
-        let data_config = ColumnFamilyConfig {
+        // density trigger to matter; it stays at ondaDB's default. It also
+        // stays uniform LZ4 whatever `MAREKVS_COMPRESSION` says: it is small
+        // and hot, and nothing is gained by recompressing it.
+        let mut data_config = ColumnFamilyConfig {
             tombstone_density_trigger: density_trigger,
             tombstone_density_min_entries: density_min_entries,
             ..base_config.clone()
         };
+        data_compression.apply(&mut data_config);
         let meta_config = base_config;
         // Both configs are applied ONLY when the family is created: ondaDB
         // persists them and restores the persisted copy on every later open.

@@ -76,10 +76,15 @@ pub fn publish_engine_stats(store: &Store, m: &Metrics) -> EngineStatsSample {
     // Effective (persisted) column-family config. Fixed for the life of the
     // open; republished each tick so it needs no separate init path.
     for r in &store.cf_config {
-        if let Some(v) = r.effective_numeric {
-            m.db_cf_config
+        match r.effective_numeric {
+            Some(v) => m
+                .db_cf_config
                 .with_label_values(&[r.family, r.field])
-                .set(v);
+                .set(v),
+            None => m
+                .db_cf_config_info
+                .with_label_values(&[r.family, r.field, &r.effective])
+                .set(1),
         }
         m.db_cf_config_mismatch
             .with_label_values(&[r.family, r.field])

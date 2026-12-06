@@ -75,12 +75,52 @@ caller-buffer read used above.
 | Knob | Value | Why |
 |---|---|---|
 | `sync_mode` | `Interval` 128 ms | fsync-per-commit (`Full`) costs ~10× on writes; AP + N replicas make a ≤128 ms single-node window acceptable (data survives on peers). `None` is too loose for a database server. |
-| `compression` | lz4 | cheap CPU, ~2× disk saving; per-level zstd is future tuning |
+| `compression` | lz4 | cheap CPU, ~2× disk saving; `MAREKVS_COMPRESSION` selects another layout for the `data` family ([below](#compression)) |
 | `klog_value_threshold` | 512 B | WiscKey keeps big values out of compaction |
 | `enable_bloom_filter` | on, fpr 0.01 | point-read-heavy workload |
 | `block_cache_size` | ~50 % of container memory | the main read accelerator; env-tunable |
 | `write_buffer_size` | 128 MiB | fewer, larger L0 files under write bursts |
 | `unified_memtable` | off | only two CFs (`data`, `meta`) — not needed |
+
+### Compression
+
+`MAREKVS_COMPRESSION` selects how the storage engine compresses the `data`
+family on disk. It never changes what clients see, and nodes in one cluster
+may use different values: replication, anti-entropy and bootstrap exchange
+logical records, and Merkle digests cover logical content.
+
+- `lz4` (default): light compression at every level. Use it unless disk space
+  is what you are short of.
+- `lz4,lz4,zstd`: lz4 on recent data, zstd from level 2 down. On a 1.25 GiB
+  local benchmark it used 15-23% less disk than `lz4`, with the same write
+  throughput and CPU. Point reads that miss the block cache were 15-25% slower.
+- `graduated`: like `lz4,lz4,zstd`, but the newest level (L0) is stored
+  uncompressed. It saved slightly less (12-22%) at the same cost. On a node
+  holding less than a few hundred MiB it uses more disk than `lz4`, because
+  no level 2 exists yet.
+- `zstd`: zstd everywhere. It saved 26-31% disk at about 1.5-2x the
+  compaction CPU, and block-cache misses were 25-35% slower. Use it for
+  archival or rarely read data.
+- `none`: no compression. Use it only for data that is already compressed or
+  encrypted. On such data the other layouts save under 0.5% and cost CPU.
+- Any comma list of `none`/`lz4`/`zstd` sets the codec per level; the last
+  entry repeats for deeper levels. An unknown value refuses to start.
+
+Reads served from the block cache cost the same under every layout. The
+layout changes the cost of a read that has to load a block, and of every read
+of a value of 512 bytes or more, unless `MAREKVS_VLOG_VALUE_CACHE_BYTES` is
+set. If p99 read latency is your constraint and your working set does not fit
+`MAREKVS_BLOCK_CACHE_BYTES`, stay on `lz4`.
+
+The layout is recorded in the data directory when it is first created.
+Changing the variable later has no effect on an existing directory: the open
+logs a warning, and `INFO persistence` shows `cf_data_compression` (in force)
+and `cf_data_compression_requested`. Metrics show the same through
+`marekvs_db_cf_config_info{field="compression"}` and
+`marekvs_db_cf_config_mismatch`. To convert a node, replace it: stop it, wipe
+its data directory, start it with the new value, and let it re-sync from its
+peers (replication factor 2 or more, one node at a time). Full measurements
+are in design/09-performance.md.
 
 ### Tombstone-density compaction
 

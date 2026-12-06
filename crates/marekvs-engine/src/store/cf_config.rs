@@ -17,16 +17,22 @@
 //! `marekvs_db_cf_config_mismatch` gauges, so the number an operator reads is
 //! always the persisted one, never the environment's.
 //!
-//! To report a new create-only field (compression in plan 07, anything else
-//! later), add one row to [`CREATE_ONLY_FIELDS`]; logging, INFO and metrics
-//! pick it up.
+//! To report a new create-only field, add one row to [`CREATE_ONLY_FIELDS`];
+//! logging, INFO and metrics pick it up.
 //!
 //! **Reconcile hook.** Once ondaDB gains an API to alter the safe-to-change
-//! maintenance fields of an existing family (the upstream request
-//! `ondadb:docs/requests/2026-12-06-alter-column-family-config.md`),
-//! [`reconcile`] is where marekvs calls it: for each mismatching field marked
-//! [`CfField::alterable`], apply the requested value, re-read the config, and
-//! log the change at `info` instead of warning.
+//! fields of an existing family (the upstream request
+//! `ondadb:docs/requests/2026-12-06-alter-column-family-config.md`, implemented
+//! upstream after 0.23.0 as `DB::alter_column_family(cf, ColumnFamilyTuning)`
+//! and `ColumnFamilyTuning::diff`), [`reconcile`] is where marekvs calls it:
+//! for each mismatching field marked [`CfField::alterable`], apply the
+//! requested value, re-read the config, and log the change at `info` instead
+//! of warning. `compression` is one such field (the tuning's `compression`
+//! and `compression_per_level`, phase 2 of the request); applying it there is
+//! all of plan 07's stage 2 on the marekvs side, because the requested
+//! [`ColumnFamilyConfig`] already carries the parsed `MAREKVS_COMPRESSION`
+//! layout. Existing tables then convert as compaction reaches them, or at
+//! once with `DEBUG RECLAIM ALL` (plan 04's whole-store rewrite).
 
 use ondadb::{ColumnFamilyConfig, SyncMode, DB};
 
@@ -44,8 +50,9 @@ pub struct CfField {
     /// field without a natural number (it still gets a mismatch gauge).
     pub numeric: Option<fn(&ColumnFamilyConfig) -> f64>,
     /// True for fields the planned ondaDB alter API is expected to allow
-    /// changing on a live family (maintenance knobs that change no stored
-    /// bytes). Unused until that API exists; see the module docs.
+    /// changing on a live family: maintenance triggers, and write-side policy
+    /// such as the codec layout, which affects only tables written after the
+    /// change. Unused until that API exists; see the module docs.
     pub alterable: bool,
 }
 
@@ -62,22 +69,16 @@ pub const CREATE_ONLY_FIELDS: &[CfField] = &[
         numeric: None,
         alterable: false,
     },
+    // `compression` and `compression_per_level` as one field, in the
+    // canonical `MAREKVS_COMPRESSION` spelling, so two spellings of the same
+    // per-level behaviour never count as a mismatch. Only `data` follows the
+    // variable; `meta` always requests uniform LZ4.
     CfField {
         name: "compression",
-        env: None,
-        display: |c| {
-            if c.compression_per_level.is_empty() {
-                c.compression.as_str().to_string()
-            } else {
-                c.compression_per_level
-                    .iter()
-                    .map(|c| c.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            }
-        },
+        env: Some(super::compression::ENV),
+        display: |c| super::compression::CompressionLayout::of(c).to_string(),
         numeric: None,
-        alterable: false,
+        alterable: true,
     },
     CfField {
         name: "periodic_compaction_secs",
@@ -240,6 +241,38 @@ mod tests {
         assert_eq!(periodic.effective, "86400");
         assert_eq!(periodic.effective_numeric, Some(86_400.0));
         assert_eq!(bad[1].effective_numeric, Some(0.0));
+    }
+
+    #[test]
+    fn compression_compares_by_resolved_layout() {
+        use ondadb::Compression::{Lz4, None as Raw, Zstd};
+        let with = |compression, per_level: Vec<_>| ColumnFamilyConfig {
+            compression,
+            compression_per_level: per_level,
+            ..ColumnFamilyConfig::default()
+        };
+        let field = |req: &ColumnFamilyConfig, eff: &ColumnFamilyConfig| {
+            compare("data", req, eff)
+                .into_iter()
+                .find(|r| r.field == "compression")
+                .unwrap()
+        };
+        // Same per-level behaviour, different spelling: not drift.
+        let r = field(
+            &with(Lz4, vec![Raw, Lz4, Zstd]),
+            &with(Raw, vec![Raw, Lz4, Zstd, Zstd]),
+        );
+        assert!(!r.mismatch(), "{r:?}");
+        assert_eq!(r.effective, "graduated");
+        let r = field(&with(Zstd, vec![]), &with(Lz4, vec![Zstd]));
+        assert!(!r.mismatch(), "{r:?}");
+        // Different behaviour: drift, shown as knob values.
+        let r = field(&with(Lz4, vec![Lz4, Lz4, Zstd]), &with(Lz4, vec![]));
+        assert!(r.mismatch());
+        assert_eq!(
+            (r.requested.as_str(), r.effective.as_str()),
+            ("lz4,lz4,zstd", "lz4")
+        );
     }
 
     #[test]
