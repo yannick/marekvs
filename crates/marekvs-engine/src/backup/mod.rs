@@ -678,6 +678,11 @@ impl BackupManager {
                 tables: st.parent.tables.iter().map(CheckpointTable::from).collect(),
             });
             self.run.lock().last_success_ms = st.last_success_ms;
+            // Survives restarts, so a scrape right after a rollout does not
+            // read "never backed up" (the operator's BackupHealthy uses it).
+            self.metrics
+                .last_success_timestamp_seconds
+                .set((st.last_success_ms / 1000) as i64);
         }
         *self.cfg.write() = Some(Arc::new(cfg));
     }
