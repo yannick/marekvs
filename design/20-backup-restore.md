@@ -205,7 +205,14 @@ last key (empty for the partition's end), so both sides cut the keyspace at
 the donor's boundaries; `after` echoes the previous end and lets the joiner
 detect a lost batch. Donors refuse while their own rejoin quarantine is
 active or for partitions they do not own, pace scans at
-`MAREKVS_SEED_SYNC_RATE_MB`, and dedup a repeated request id. The messages
+`MAREKVS_SEED_SYNC_RATE_MB`, and serve one attempt per (joiner, partition):
+a retry's new id supersedes the running serve, which stops at its next
+step, so retries do not stack full-partition scans. Digest batches are
+bounded by bytes as well as count, and a record or key too large for a frame
+is answered with an `oversized` abort, on which the joiner streams the
+partition. Donors are the partition's current `Active` owners (with
+`replicas_n = 1` the joiner has no future co-owner; the current owner is the
+only copy). The messages
 ride the heavy lane; their discriminants are appended after
 `ColdProofResponse`, and are only sent to peers advertising `SEED_SYNC`.
 
@@ -243,13 +250,38 @@ member's `Z` index entry. The pre-existing gc_grace rejoin drop used
 `del_raw`, leaving the `Z` key dangling (confirmed by a unit test, fixed by
 the same helper).
 
-**Finish.** When nothing is pending and no stream is outstanding, every
-partition that has data and that the node will not own is range-deleted
-(unconditionally: a seed has no trusted age), `seed:state` is removed, the
-WAL synced, and the quarantine lifted. Demotion (no capable donor, retries,
-join timeout, peer wait) range-deletes the partition and hands it to the
-ordinary bootstrap stream. A node with no peers at all (standalone) keeps its
-seed as is.
+**Verifications age.** A seeding node applies no replication, so a
+partition is in sync only as of its verification. `seed:state` stores the
+time of each one; a verification older than gc_grace/2 (the joiner's) is
+dropped at load (a crash kept the node down) and while seeding, and the
+partition is verified again, so a delete the node missed afterwards still
+has a live tombstone on the owners for at least gc_grace/2 after the node
+goes Active. Streamed partitions are treated as in an ordinary join while the
+process runs (the same exposure every long join has; not new here) and are
+aged at load like verified ones. A seed whose verification pass cannot fit
+in gc_grace/2 keeps re-verifying until `MAREKVS_SEED_DEADLINE_SECS` (2 h)
+demotes what is left.
+
+**Fencing.** Every path that ends an attempt (completion, failure, demotion,
+rescope, finish) disarms a per-partition fence that the shard job applying
+range data checks on the shard thread. Shard jobs run in order, so range data
+queued behind a demotion's range delete applies nothing, and a demoted
+partition is never left half-filled and mistaken for a streamed one.
+
+**Finish.** With one snapshot of the future-owned set: refuse while any
+future-owned partition holds unverified data, a verification went stale, or
+a demotion is being retried. Then every partition that has data and that the
+node will not own is range-deleted (unconditionally: a seed has no trusted
+age); `alive:last` is written as the oldest verification of a future-owned
+partition, before `seed:state` is removed, so a crash before the first
+heartbeat is judged by the gc_grace rejoin rule from that time; the WAL is
+synced and the quarantine lifted. A forced finish (join timeout, deadline,
+peer wait) first demotes everything unverified; unowned partitions it could
+not purge are excluded from anti-entropy pushes and read-through and purged
+again every 30 s, and the quarantine is lifted all the same. A demotion
+whose range delete fails keeps the partition held and retries; on a join
+timeout the server then exits instead of going Active. A node with no peers
+at all (standalone) keeps its seed as is.
 
 ## Open points
 

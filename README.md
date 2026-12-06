@@ -244,7 +244,8 @@ Online per-node backups to S3 or a filesystem path; see
 | `MAREKVS_SEED_MIN_COVERAGE_PCT` | `50` | seed mode: below this share of the node's future partitions, join by streaming |
 | `MAREKVS_SEED_SYNC_PARALLEL` | `4` | seed mode: partitions verified at once |
 | `MAREKVS_SEED_SYNC_RETRIES` | `3` | seed mode: failed verifications before a partition is streamed instead |
-| `MAREKVS_SEED_PEER_WAIT_SECS` | `0` (forever) | seed mode: wait for an `Active` co-owner this long, then stream |
+| `MAREKVS_SEED_PEER_WAIT_SECS` | `0` (forever) | seed mode: wait for an `Active` member this long, then drop the seed and join empty |
+| `MAREKVS_SEED_DEADLINE_SECS` | `7200` | seed mode: then drop every unverified partition and stream it (`0` = no limit) |
 | `MAREKVS_SEED_SYNC_RATE_MB` | `256` | donor scan pacing for seed verification, MiB/s (`0` = unlimited) |
 | `MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES` | `false` | Restore a backup cut more than half its `gc_grace` ago, accepting that deletes between the nodes' cuts may come back |
 | `MAREKVS_RESTORE_ONLY` | `false` | exit after restoring, without serving |

@@ -257,10 +257,13 @@ MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=seed marekvs-server
 ```
 
 **It needs a live cluster.** A seed is an untrusted cache: the node serves
-nothing until a live (`Active`) co-owner has vouched for every partition it
-will own. With no `Active` peer, it waits (forever by default, see
-`MAREKVS_SEED_PEER_WAIT_SECS`). **Restoring a whole cluster is cluster mode,
-never seed mode.**
+nothing until a live (`Active`) owner has vouched for every partition it
+will own. With no `Active` member it waits `MAREKVS_SEED_PEER_WAIT_SECS`
+(forever by default; 10 minutes with the operator), then **drops the seed**
+with an error in the log and joins empty. **Restoring a whole cluster is
+cluster mode, never seed mode**: if every node of a lost cluster seeds, none
+can verify, and they all come up empty (the backups are untouched; restore
+them in cluster mode).
 
 What happens, in order:
 
@@ -284,23 +287,44 @@ What happens, in order:
    (replication cursors, `ring:hw`, `alive:last`, join and rejoin state, budget
    escrow, peers) and the node mints a **new store epoch**; `ring:hw` is raised
    to wall-clock µs. The data is now just records.
-4. **Verify.** The node holds the join gate. For each partition it will own, a
-   live co-owner that advertises `SEED_SYNC` sends digests of consecutive
+4. **Verify.** The node holds the join gate. For each partition it will own,
+   one of the partition's current `Active` owners (with `MAREKVS_REPLICAS_N=1`
+   the only copy) that advertises `SEED_SYNC` sends digests of consecutive
    32-record ranges; the joiner digests the same ranges of its copy, and for
    every range that differs pulls the co-owner's records and drops its own
    records in that range that the co-owner lacks. Matching ranges cost a
-   digest, not a copy. Progress is persisted every 5 s, so a restart does not
-   repeat verified partitions. Writes replicated to the node meanwhile are
-   ignored; anti-entropy brings them after the join, as for every join.
-5. **Finish.** Partitions the node will not own are range-deleted, the seed
+   digest, not a copy. Progress is persisted every 5 s with the time of each
+   verification, so a restart does not repeat recent work. Writes replicated
+   to the node meanwhile are ignored; anti-entropy brings them after the
+   join, as for every join.
+5. **Finish.** Only when every partition the node will own is in sync,
+   checked against one consistent view: partitions it will not own are
+   range-deleted, `alive:last` is set to the oldest verification, the seed
    state is removed, and the node goes `Active`.
+
+**Verifications age.** The node applies no replication while it seeds, so a
+verified partition is current only as of its verification: a key deleted
+afterwards is still live in it, and the owners' tombstone lives `gc_grace`.
+A partition verified more than **gc_grace/2** ago, during a long join or
+because the node crashed and stayed down, is verified again before the node
+serves it, which leaves the tombstones at least gc_grace/2 to reach the node
+by anti-entropy. A seed must therefore finish its verification pass within
+gc_grace/2 (30 minutes at the default gc_grace of an hour); one that cannot
+keeps re-verifying until `MAREKVS_SEED_DEADLINE_SECS` turns it into a stream
+join. A crash right after the seed finished is caught by the gc_grace
+rejoin rule, measured from the oldest verification.
 
 A partition that cannot be verified is **demoted**: range-deleted and
 streamed like an ordinary join. That happens when no co-owner supports seed
 sync (`no_donor`: an older binary; upgrade donors first), after
-`MAREKVS_SEED_SYNC_RETRIES` failed attempts (`retries`), when
-`MAREKVS_JOIN_TIMEOUT_SECS` expires (`timeout`), or when no co-owner is
-`Active` within `MAREKVS_SEED_PEER_WAIT_SECS` (`peer_wait`).
+`MAREKVS_SEED_SYNC_RETRIES` failed attempts (`retries`), when a record or
+key is too large for a seed message (`oversized`), when
+`MAREKVS_JOIN_TIMEOUT_SECS` expires (`timeout`), when
+`MAREKVS_SEED_DEADLINE_SECS` expires (`deadline`), or when no member is
+`Active` within `MAREKVS_SEED_PEER_WAIT_SECS` (`peer_wait`). If the range
+delete of a demotion fails, the partition stays out of service and the
+delete is retried; on a join timeout the node then exits rather than go
+`Active` with unverified data.
 
 **Deleted keys do not come back.** A seed may hold a key that was deleted
 after its cut, and the delete's tombstone may have expired everywhere since
@@ -368,7 +392,8 @@ streaming. Seeding pays off for node replacement and for small clusters.
 | `MAREKVS_SEED_MIN_COVERAGE_PCT` | `50` | Below this share of the partitions the node will own, start empty instead. |
 | `MAREKVS_SEED_SYNC_PARALLEL` | `4` | Partitions verified at once by a seeding node. |
 | `MAREKVS_SEED_SYNC_RETRIES` | `3` | Failed verifications before a partition is dropped and streamed. |
-| `MAREKVS_SEED_PEER_WAIT_SECS` | `0` | How long a seeding node waits for an `Active` co-owner; `0` waits forever. |
+| `MAREKVS_SEED_PEER_WAIT_SECS` | `0` (operator: `600`) | How long a seeding node waits for an `Active` member before it drops the seed and joins empty; `0` waits forever (bounded by the deadline). |
+| `MAREKVS_SEED_DEADLINE_SECS` | `7200` | How long seed mode may hold the join gate; then every unverified partition is dropped and streamed. `0` = no limit. |
 | `MAREKVS_SEED_SYNC_RATE_MB` | `256` | Donor side: scan pacing for seed verification in MiB/s; `0` is unlimited. |
 | `MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES` | `false` | Restore a backup cut more than half its `gc_grace` ago; deletes between the nodes' cuts may come back. |
 | `MAREKVS_RESTORE_ONLY` | `false` | Exit after restoring, without serving. |
@@ -416,7 +441,7 @@ destinations and refuses an `s3://` URL at start-up.
 | `marekvs_seed_sync_ranges_total{result}` | counter | Ranges compared: `match` (kept) or `mismatch` (replaced). |
 | `marekvs_seed_sync_pulled_records_total`, `_pulled_bytes_total` | counter | Records received for mismatched ranges. |
 | `marekvs_seed_shed_records_total` | counter | Seed records dropped because no live co-owner holds them. |
-| `marekvs_seed_demoted_pids_total{reason}` | counter | Partitions dropped and streamed instead: `no_donor`, `retries`, `timeout`, `peer_wait`. |
+| `marekvs_seed_demoted_pids_total{reason}` | counter | Partitions dropped and streamed instead: `no_donor`, `retries`, `oversized`, `timeout`, `deadline`, `peer_wait`. |
 | `marekvs_seed_purged_unowned_pids_total` | counter | Partitions the node will not own, range-deleted when the seed finished. |
 | `marekvs_seed_sync_scanned_bytes_total` | counter | Donor side: bytes read to serve seed verification. |
 | `marekvs_seed_restore_failures_total` | counter | Seed downloads that failed and were retried or given up. |
