@@ -33,11 +33,14 @@ Per owned partition: a 2-level digest.
 Buckets are **dirty-marked** by the commit hook (a bit set, nothing else) and
 recomputed lazily by prefix scan at sync time. Scan cost is bounded (a bucket
 is ~1/256 of a partition ≈ 1/1M of the keyspace) and avoids needing old values
-inside the hook. The scan runs **off the shard thread under a read view**
-(below): one short shard job reads the partition generation and pins the view,
-and the walk runs on the blocking pool. Because the commit hook bumps the
-generation on that same shard thread, the `(generation, digests)` pair is
-exact.
+inside the hook. The partition generation is read in the same shard job as
+the scan, so the `(generation, digests)` pair is exact. With
+`MAREKVS_READ_VIEW_AE=on` the scan instead runs **off the shard thread under a
+read view** (below): one short shard job reads the generation and pins the
+view, and the walk runs on the blocking pool; the pair stays exact because the
+commit hook bumps the generation on that shard thread. It is off by default: a
+local benchmark (3 nodes, RF 3, ~75 records per partition) showed no change in
+foreground p99.9, because partition scans that small do not stall a shard.
 
 Per-partition **roots are cached** with the generation they describe: a root is
 rescanned only when the commit hook has dirtied the pid since the last scan
@@ -69,10 +72,12 @@ later reads of the same view.
 
 Users:
 
-- **Anti-entropy**: digests/roots, the `MerkleBuckets` responder (one pass for
-  the digests and the entries of every differing bucket; a second pass over the
-  same view only past 1,000,000 records, instead of a whole-partition scan per
-  differing bucket), `BucketKeys` and the serving branch of `RequestKeys`. The
+- **Anti-entropy** (only with `MAREKVS_READ_VIEW_AE=on`): digests/roots, the
+  `MerkleBuckets` responder, `BucketKeys` and the serving branch of
+  `RequestKeys`. Whatever the setting, `MerkleBuckets` is one read (one pass
+  for the digests and the entries of every differing bucket; a second pass
+  only past 1,000,000 records) instead of a whole-partition scan per differing
+  bucket, and `MerkleRoot` reuses the digests its root was just computed from. The
   gc_grace rejoin branch of `RequestKeys` deletes what it reads and therefore
   reads **on the shard**: evidence for a destructive action is never read
   through a view. Partitions with a cold marker are read on the shard too, so a
@@ -286,6 +291,7 @@ config).
 | restore | off | env `MAREKVS_RESTORE_FROM` / `_MODE` / `_ID` / `_ONLY` | no | `cluster`: whole-cluster recovery; `seed`/`node`: seed mode (next row). Empty data directory only; cluster mode: once per node per restore id, refused for a cut older than gc_grace/2 (tombstone TTLs are absolute) unless `MAREKVS_RESTORE_ALLOW_EXPIRED_TOMBSTONES`; first boot raises `ring:hw` to wall-clock µs, resets `alive:last`, budget grant-fence applies (design/20) |
 | seed mode | off | env `MAREKVS_RESTORE_MODE=seed\|node`, file `seed.adopt`; `MAREKVS_SEED_SOURCE` (`auto`), `_MAX_AGE_SECS` (86400), `_MIN_COVERAGE_PCT` (50), `_SYNC_PARALLEL` (4), `_SYNC_RETRIES` (3), `_PEER_WAIT_SECS` (0 = forever; operator 600), `_DEADLINE_SECS` (7200), `_SYNC_RATE_MB` (256, donor) | no | join a live cluster from a backup: scrub `meta`, new epoch, hold the gate until each future-owned partition is verified against an `Active` co-owner (32-record range digests, adjacent mismatches pulled as one span, records the co-owner lacks shed — so no tombstone age bound), quarantined meanwhile; a verification older than gc_grace/2 is redone (no replication is applied while seeding); unverifiable partitions demoted to the stream; non-owned partitions range-deleted at finish; `alive:last` set to the oldest verification (design/20) |
 | read views | on | env `MAREKVS_READ_VIEWS` | no | `off` = every AE and keyspace read runs on the shard as before (kill switch); `marekvs_read_view_refused_total{reason="disabled"}` |
+| AE read views | off | env `MAREKVS_READ_VIEW_AE` | no | `on` = anti-entropy partition scans run on the blocking pool under views instead of on the shard; off pending a benchmark on production-sized partitions |
 | read view limit | 4 | env `MAREKVS_READ_VIEW_MAX_LIVE` | no | live views process-wide; over it a pin is refused (`reason="limit"`), not queued, and the caller reads on the shard |
 | read view hold ceiling | 30 s | env `MAREKVS_READ_VIEW_MAX_HOLD_MS` | no | the watchdog (2 s) revokes any view older than its purpose deadline, clamped to this; `marekvs_read_view_revoked_total`, `marekvs_read_view_oldest_age_seconds`, `marekvs_read_view_pinned_seq_lag`, `marekvs_read_view_hold_seconds`, `marekvs_read_views_live` |
 | read view deadlines | AE 10 s / bootstrap 15 s / keyspace 30 s | env `MAREKVS_READ_VIEW_{AE,BOOTSTRAP,KEYSPACE}_HOLD_MS` | no | keyspace walks re-pin at half their deadline (`marekvs_read_view_repins_total`); bootstrap does not use views yet |

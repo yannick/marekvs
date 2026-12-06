@@ -50,9 +50,9 @@ in both directions.
 Buckets are **dirty-marked** by the commit hook (a bit set, nothing else) and
 recomputed lazily by prefix scan at sync time. A bucket is ~1/256 of a
 partition (≈1/1M of the keyspace), so scan cost is bounded and the hook never
-needs old values. The scan runs off the shard thread under a
-[read view](#read-views), and its root is cached together with the partition
-generation read in the same shard job, so a partition under steady writes still
+needs old values. Its root is cached together with the partition generation
+read in the same shard job as the scan (optionally run off the shard under a
+[read view](#read-views)), so a partition under steady writes still
 gets a root every round.
 
 ### Read views
@@ -61,10 +61,12 @@ gets a root every round.
 A **read view** is a pinned ondaDB snapshot with a hard hold bound, used for
 reads that should not occupy a shard thread:
 
-- **Anti-entropy** digests and roots, the `MerkleBuckets` responder (one pass
-  for the digests and every differing bucket's entries), `BucketKeys` and
-  serving `RequestKeys`. Reads that justify a deletion (the gc_grace rejoin
-  drop) and partitions with a cold marker stay on the shard.
+- **Anti-entropy**, only with `MAREKVS_READ_VIEW_AE=on` (default off): digests
+  and roots, the `MerkleBuckets` responder, `BucketKeys` and serving
+  `RequestKeys`. Reads that justify a deletion (the gc_grace rejoin drop) and
+  partitions with a cold marker always stay on the shard. Independently of the
+  setting, `MerkleBuckets` answers from one pass instead of one scan per
+  differing bucket.
 - **`KEYS`, `SCAN`, `RANDOMKEY`, `DBSIZE`, `INFO keyspace`, `FLUSHALL`** walk
   the keyspace off shard 0, in chunks that re-pin every 15 s, so they no longer
   stall every key on shard 0 and always complete. **`SCAN` holds no snapshot
@@ -273,6 +275,7 @@ config).
 | **published staleness bound** | **15 s worst / ms typical** | derived | derivation above |
 | merkle buckets / partition | 256 | const (marekvs-repl `BUCKETS`) | content-aware digests: (ikey, hlc, value_hash) |
 | read views | on | env `MAREKVS_READ_VIEWS` | `off` = AE and keyspace walks read on the shard as before |
+| AE read views | off | env `MAREKVS_READ_VIEW_AE` | `on` = anti-entropy scans run off the shard under views |
 | read view limit | 4 | env `MAREKVS_READ_VIEW_MAX_LIVE` | over it a pin is refused and the caller reads on the shard |
 | read view hold ceiling | 30 s | env `MAREKVS_READ_VIEW_MAX_HOLD_MS` | watchdog revocation; per purpose `MAREKVS_READ_VIEW_{AE,BOOTSTRAP,KEYSPACE}_HOLD_MS` (10 s / 15 s / 30 s); metrics `marekvs_read_view_*` |
 | interest_lease | 60 s | const (marekvs-repl `INTEREST_LEASE`) | connection-scoped |

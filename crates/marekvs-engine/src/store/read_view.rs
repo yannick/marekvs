@@ -114,6 +114,11 @@ pub struct ViewConfig {
     /// `MAREKVS_READ_VIEWS` (default on). Off makes every call site use its
     /// on-shard path.
     pub enabled: bool,
+    /// `MAREKVS_READ_VIEW_AE` (default off): anti-entropy partition scans
+    /// run off the shard under views. Off until a benchmark on
+    /// production-sized partitions shows a gain: locally, with partitions of
+    /// tens of records, foreground p99.9 did not move (plan 05).
+    pub ae: bool,
     /// `MAREKVS_READ_VIEW_MAX_LIVE` (default 4).
     pub max_live: usize,
     /// `MAREKVS_READ_VIEW_MAX_HOLD_MS` (default 30000): ceiling for any view.
@@ -130,6 +135,7 @@ impl Default for ViewConfig {
     fn default() -> Self {
         ViewConfig {
             enabled: true,
+            ae: false,
             max_live: 4,
             max_hold: Duration::from_millis(30_000),
             ae_hold: Duration::from_millis(10_000),
@@ -147,6 +153,7 @@ impl ViewConfig {
         };
         ViewConfig {
             enabled: env_bool("MAREKVS_READ_VIEWS", d.enabled),
+            ae: env_bool("MAREKVS_READ_VIEW_AE", d.ae),
             max_live: env_u64("MAREKVS_READ_VIEW_MAX_LIVE", d.max_live as u64) as usize,
             max_hold: ms("MAREKVS_READ_VIEW_MAX_HOLD_MS", d.max_hold),
             ae_hold: ms("MAREKVS_READ_VIEW_AE_HOLD_MS", d.ae_hold),
@@ -286,6 +293,12 @@ impl ViewRegistry {
 
     pub fn enabled(&self) -> bool {
         self.config.read().enabled && !self.closed.load(Ordering::Acquire)
+    }
+
+    /// Whether anti-entropy should try a view at all (`MAREKVS_READ_VIEW_AE`
+    /// and `MAREKVS_READ_VIEWS` both on).
+    pub fn ae_enabled(&self) -> bool {
+        self.config.read().ae && self.enabled()
     }
 
     fn refuse(&self, why: ViewRefused) -> ViewRefused {

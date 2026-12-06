@@ -15,8 +15,10 @@
 //! whole-partition walk no longer occupies the shard thread that serves the
 //! partition's clients. Because the commit hook bumps the generation on that
 //! same shard thread, `(generation, view)` is exact. When no view can be
-//! pinned (refused, `MAREKVS_READ_VIEWS=off`, a cold-marked partition, or a
-//! caller that requires it), the scan runs inside the shard job as before.
+//! pinned (refused, `MAREKVS_READ_VIEW_AE` or `MAREKVS_READ_VIEWS` off, a
+//! cold-marked partition, or a caller that requires it), the scan runs inside
+//! the shard job as before. `MAREKVS_READ_VIEW_AE` is off by default: the local
+//! benchmark showed no foreground latency gain (plan 05).
 
 use std::sync::Arc;
 
@@ -156,7 +158,7 @@ where
     let first = store
         .run(pid, move |ctx| {
             let generation = ctx.maintenance.generation(pid);
-            if mode == ReadMode::Auto && ctx.views.enabled() && !cold_marked(ctx, pid) {
+            if mode == ReadMode::Auto && ctx.views.ae_enabled() && !cold_marked(ctx, pid) {
                 if let Ok(view) = ReadView::pin_on_shard(ctx, ViewPurpose::AntiEntropy) {
                     return Pinned::View(view, generation);
                 }
@@ -402,13 +404,20 @@ mod tests {
     use std::time::Duration;
 
     pub(crate) fn open(dir: &std::path::Path) -> Arc<Store> {
-        Store::open(&store::StoreConfig {
+        let store = Store::open(&store::StoreConfig {
             data_dir: dir.to_string_lossy().into_owned(),
             node_id: 1,
             shard_threads: 2,
             sync_mode: ondadb::SyncMode::Interval,
         })
-        .unwrap()
+        .unwrap();
+        store
+            .views
+            .set_config(marekvs_engine::store::read_view::ViewConfig {
+                ae: true,
+                ..Default::default()
+            });
+        store
     }
 
     pub(crate) fn key_in(pid: Pid, name: &[u8]) -> Vec<u8> {
@@ -586,9 +595,17 @@ mod tests {
             .views
             .set_config(marekvs_engine::store::read_view::ViewConfig {
                 enabled: false,
+                ae: true,
                 ..Default::default()
             });
         let before = ae_holds(&store);
+        let (d, _) = bucket_digests_at_generation(&store, 9).await.unwrap();
+        assert_eq!(ae_holds(&store), before);
+        assert_eq!(d, on_shard_digests(&store, 9).await);
+        // The default: AE reads stay on the shard.
+        store
+            .views
+            .set_config(marekvs_engine::store::read_view::ViewConfig::default());
         let (d, _) = bucket_digests_at_generation(&store, 9).await.unwrap();
         assert_eq!(ae_holds(&store), before);
         assert_eq!(d, on_shard_digests(&store, 9).await);
