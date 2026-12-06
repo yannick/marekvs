@@ -2708,7 +2708,14 @@ impl ReplEngine {
                 // Rootless acknowledgements never authorize destructive cleanup.
             }
             PeerMsg::MerkleBuckets { pid, digests } => {
-                let Ok(ours) = ae::bucket_digests(&self.store, pid).await else {
+                // One read for the digests and the entries of every bucket
+                // that differs, from one view: the entries always agree with
+                // the digests that selected them, and a divergent partition
+                // costs at most two scans instead of one per bucket.
+                let Ok((_, differing)) =
+                    ae::digests_and_entries(&self.store, pid, digests, ae::AE_ENTRY_BUFFER_MAX)
+                        .await
+                else {
                     self.engine.metrics.ae_scan_failures_total.inc();
                     return;
                 };
@@ -2719,23 +2726,16 @@ impl ReplEngine {
                     let r = self.rejoin.lock();
                     r.active && r.unsynced.contains(&pid)
                 };
-                for (bucket, (a, b)) in ours.iter().zip(digests.iter()).enumerate() {
-                    if a != b {
-                        let Ok(entries) = ae::bucket_entries(&self.store, pid, bucket as u8).await
-                        else {
-                            self.engine.metrics.ae_scan_failures_total.inc();
-                            continue;
-                        };
-                        self.mesh.send_ctl(
-                            peer,
-                            PeerMsg::BucketKeys {
-                                pid,
-                                bucket: bucket as u8,
-                                entries,
-                                no_backfill: !we_own && !rejoin_wants,
-                            },
-                        );
-                    }
+                for (bucket, entries) in differing {
+                    self.mesh.send_ctl(
+                        peer,
+                        PeerMsg::BucketKeys {
+                            pid,
+                            bucket,
+                            entries,
+                            no_backfill: !we_own && !rejoin_wants,
+                        },
+                    );
                 }
             }
             PeerMsg::BucketKeys {
@@ -2792,26 +2792,39 @@ impl ReplEngine {
                 // The rejoin branch below DELETES every record in `ops`, and the
                 // serve branch treats it as the complete answer to the peer's
                 // request. A partial scan must reach neither.
-                let Ok(ops) = ae::records_by_hash(
-                    &self.store,
-                    pid,
-                    bucket,
-                    &ikey_hashes,
-                    ae::ReadMode::OnShard,
-                )
-                .await
+                let rejoin_drop = || {
+                    let (rejoin_active, rejoin_home) = {
+                        let r = self.rejoin.lock();
+                        (r.active, r.unsynced.contains(&pid))
+                    };
+                    (
+                        rejoin_active,
+                        rejoin_active
+                            && rejoin_home
+                            && self.cluster.future_co_owners(pid).contains(&peer),
+                    )
+                };
+                // Evidence for the rejoin deletion is read on the shard, never
+                // through a view; serving may use one.
+                let mode = if rejoin_drop().1 {
+                    ae::ReadMode::OnShard
+                } else {
+                    ae::ReadMode::Auto
+                };
+                let Ok(ops) =
+                    ae::records_by_hash(&self.store, pid, bucket, &ikey_hashes, mode).await
                 else {
                     self.engine.metrics.ae_scan_failures_total.inc();
                     return;
                 };
-                let (rejoin_active, rejoin_home) = {
-                    let r = self.rejoin.lock();
-                    (r.active, r.unsynced.contains(&pid))
-                };
-                if rejoin_active
-                    && rejoin_home
-                    && self.cluster.future_co_owners(pid).contains(&peer)
-                {
+                let (rejoin_active, drop_extras) = rejoin_drop();
+                if drop_extras && mode != ae::ReadMode::OnShard {
+                    // The rejoin state changed under the read (it never
+                    // starts mid-run today). Answer nothing; the co-owner
+                    // asks again next round and the read is then on-shard.
+                    return;
+                }
+                if drop_extras {
                     // gc_grace rejoin: every record our CO-OWNER requests
                     // from an unsynced home partition is dropped
                     // UNCONDITIONALLY (Cassandra's down-past-gc_grace rule).

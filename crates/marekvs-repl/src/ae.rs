@@ -221,12 +221,11 @@ pub fn root_of(digests: &[u64]) -> u64 {
     xxh3_64(&bytes)
 }
 
-pub async fn partition_root(store: &Arc<Store>, pid: Pid) -> AeResult<u64> {
-    Ok(root_of(&bucket_digests(store, pid).await?))
-}
-
 /// (ikey_hash, hlc, value_hash) of one record.
 pub type BucketEntry = (u64, u64, u64);
+
+/// Our 256 bucket digests, and the entries of each bucket that differs.
+pub type DigestsAndEntries = (Vec<u64>, Vec<(u8, Vec<BucketEntry>)>);
 
 /// Records buffered by [`digests_and_entries`] before it falls back to a
 /// second pass: 32 bytes each, so about 32 MiB.
@@ -249,7 +248,7 @@ pub async fn digests_and_entries(
     pid: Pid,
     theirs: Vec<u64>,
     buffer_max: usize,
-) -> AeResult<(Vec<u64>, Vec<(u8, Vec<BucketEntry>)>)> {
+) -> AeResult<DigestsAndEntries> {
     read_partition(store, pid, ReadMode::Auto, move |src| {
         digests_and_entries_of(src, pid, &theirs, buffer_max)
     })
@@ -262,7 +261,7 @@ fn digests_and_entries_of(
     pid: Pid,
     theirs: &[u64],
     buffer_max: usize,
-) -> AeResult<(Vec<u64>, Vec<(u8, Vec<BucketEntry>)>)> {
+) -> AeResult<DigestsAndEntries> {
     let prefix = ikey::partition_prefix(pid);
     let mut digests = vec![0u64; BUCKETS];
     let mut buffered: Option<Vec<(u8, BucketEntry)>> = Some(Vec::new());
@@ -314,26 +313,6 @@ fn digests_and_entries_of(
         .map(|(i, e)| (i as u8, e))
         .collect();
     Ok((digests, entries))
-}
-
-/// (ikey_hash, hlc, value_hash) for every record in one bucket.
-pub async fn bucket_entries(
-    store: &Arc<Store>,
-    pid: Pid,
-    bucket: u8,
-) -> AeResult<Vec<BucketEntry>> {
-    read_partition(store, pid, ReadMode::Auto, move |src| {
-        let mut entries = Vec::new();
-        src.scan(&ikey::partition_prefix(pid), &mut |k, v| {
-            if bucket_of(k) == Some(bucket) {
-                entries.push(bucket_entry(k, v));
-            }
-            true
-        })?;
-        Ok(entries)
-    })
-    .await
-    .map(|(r, _)| r)
 }
 
 /// Compare a peer's bucket entries against ours.
