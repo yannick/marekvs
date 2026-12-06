@@ -37,10 +37,9 @@ pub const SEED_STATE_KEY: &[u8] = b"seed:state";
 /// Operator-written one-shot marker next to an adopted `db/` directory.
 pub const ADOPT_FILE: &str = "seed.adopt";
 
-const STATE_VERSION: u8 = 1;
-const BITMAP_BYTES: usize = marekvs_core::ikey::PARTITIONS as usize / 8;
-/// version + source + cut + restore + bytes + bitmap.
-const STATE_LEN: usize = 1 + 2 + 8 + 8 + 8 + BITMAP_BYTES;
+const STATE_VERSION: u8 = 2;
+/// version + source + cut + restore + bytes.
+const HEADER_LEN: usize = 1 + 2 + 8 + 8 + 8;
 const UNKNOWN_NODE: u16 = u16::MAX;
 
 /// Seed-mode state persisted in `meta` under [`SEED_STATE_KEY`].
@@ -54,40 +53,52 @@ pub struct SeedState {
     pub restored_unix_ms: u64,
     /// Bytes downloaded or adopted (0 = unknown).
     pub restored_bytes: u64,
-    /// Partitions already verified against a co-owner.
-    pub verified: Vec<u16>,
+    /// Partitions in sync with a live co-owner, with the Unix ms they were
+    /// last brought in sync (verified, or streamed). Seed mode receives no
+    /// replication, so a partition is current only as of that time: one
+    /// synced too long ago is synced again before the node serves it.
+    pub verified: Vec<(u16, u64)>,
 }
 
 impl SeedState {
+    /// Version, header, then a u16 count and `(pid u16, ms u64)` pairs.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(STATE_LEN);
+        let mut out = Vec::with_capacity(HEADER_LEN + 2 + self.verified.len() * 10);
         out.push(STATE_VERSION);
         out.extend_from_slice(&self.source_node.unwrap_or(UNKNOWN_NODE).to_be_bytes());
         out.extend_from_slice(&self.cut_unix_ms.to_be_bytes());
         out.extend_from_slice(&self.restored_unix_ms.to_be_bytes());
         out.extend_from_slice(&self.restored_bytes.to_be_bytes());
-        let mut bitmap = [0u8; BITMAP_BYTES];
-        for &pid in &self.verified {
-            if (pid as usize) < BITMAP_BYTES * 8 {
-                bitmap[pid as usize / 8] |= 1 << (pid % 8);
-            }
+        out.extend_from_slice(&(self.verified.len() as u16).to_be_bytes());
+        for &(pid, ms) in &self.verified {
+            out.extend_from_slice(&pid.to_be_bytes());
+            out.extend_from_slice(&ms.to_be_bytes());
         }
-        out.extend_from_slice(&bitmap);
         out
     }
 
     /// `None` for anything this version did not write. The caller treats an
     /// undecodable state as "seed mode, nothing verified" — never as "no seed".
     pub fn decode(b: &[u8]) -> Option<SeedState> {
-        if b.len() != STATE_LEN || b[0] != STATE_VERSION {
+        if b.len() < HEADER_LEN + 2 || b[0] != STATE_VERSION {
             return None;
         }
         let u64_at = |i: usize| u64::from_be_bytes(b[i..i + 8].try_into().unwrap());
         let node = u16::from_be_bytes([b[1], b[2]]);
-        let bitmap = &b[27..];
-        let verified = (0..BITMAP_BYTES * 8)
-            .filter(|p| bitmap[p / 8] & (1 << (p % 8)) != 0)
-            .map(|p| p as u16)
+        let n = u16::from_be_bytes([b[HEADER_LEN], b[HEADER_LEN + 1]]) as usize;
+        let body = &b[HEADER_LEN + 2..];
+        if body.len() != n * 10 {
+            return None;
+        }
+        let verified = body
+            .chunks_exact(10)
+            .map(|c| {
+                (
+                    u16::from_be_bytes([c[0], c[1]]),
+                    u64::from_be_bytes(c[2..10].try_into().unwrap()),
+                )
+            })
+            .filter(|(pid, _)| *pid < marekvs_core::ikey::PARTITIONS)
             .collect();
         Some(SeedState {
             source_node: (node != UNKNOWN_NODE).then_some(node),
@@ -275,9 +286,16 @@ mod tests {
             cut_unix_ms: 1_765_000_000_000,
             restored_unix_ms: 1_765_000_100_000,
             restored_bytes: 12345,
-            verified: vec![0, 7, 8, 4095],
+            verified: vec![(0, 1), (7, 1_765_000_200_000), (8, 9), (4095, u64::MAX)],
         };
         assert_eq!(SeedState::decode(&s.encode()).unwrap(), s);
+        // A truncated or older-version state is undecodable (the caller then
+        // treats every partition as unverified, never as "no seed").
+        let enc = s.encode();
+        assert!(SeedState::decode(&enc[..enc.len() - 1]).is_none());
+        let mut v1 = enc.clone();
+        v1[0] = 1;
+        assert!(SeedState::decode(&v1).is_none());
         let unknown = SeedState {
             source_node: None,
             verified: Vec::new(),
