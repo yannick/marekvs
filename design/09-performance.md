@@ -85,7 +85,7 @@ Verified per release by the benchmark plan below; regressions >10 % fail CI.
 | Knob | Value | Why |
 |---|---|---|
 | `sync_mode` | `Interval` 128 ms | fsync-per-commit (`Full`) costs ~10× on writes; AP + N replicas make a ≤128 ms single-node window acceptable (data survives on peers). `None` is too loose for a database server. |
-| `compression` | lz4 | cheap CPU, ~2× disk saving; zstd per-level is future tuning |
+| `compression` | lz4 (`MAREKVS_COMPRESSION`) | `data` family codec layout, opt-in per level, new data directories only; `meta` is always lz4. Measured below: zstd at L2+ saves 13-23% over lz4 |
 | `klog_value_threshold` | 512 B (default) | WiscKey keeps big values out of compaction |
 | `enable_bloom_filter` | on, fpr 0.01 | point-read heavy workload |
 | `block_cache_size` | ~50 % of container memory | main read accelerator; env-tunable |
@@ -123,6 +123,96 @@ one-way capability bit that removes the rollback path to ondaDB < 0.9.0.
 
 Worth re-measuring if `compression` ever moves to `None`, where lz4 is not
 doing that work.
+
+**Per-level compression: opt-in knob, measured, stage 2 not justified by
+the plan's bar.** `MAREKVS_COMPRESSION` (plan 07) selects the `data` family's
+codec layout when the family is created: `lz4` (default, unchanged),
+`graduated` (L0 raw, L1 lz4, L2+ zstd: ondaDB's default), `lz4,lz4,zstd`,
+`zstd`, `none`, or any per-level list. ondaDB 0.23 cannot change an existing
+family's layout, so on an existing directory the persisted layout stays in
+force and `cf_config` reports the drift (`cf_data_compression_requested`,
+`marekvs_db_cf_config_mismatch{field="compression"}`).
+
+ondaDB's headline "68% less disk" compares `graduated` against uniform
+`None`, with mmap reads. marekvs already runs lz4, so only the zstd-over-lz4
+delta is on offer. Measured with `tests/compression_bench.rs`: storage layer,
+release build, Apple M-series laptop with 12 cores, 1.25 GiB of logical
+key+value bytes per run loaded in 128-record transactions by 4 threads with
+real marekvs keys and envelopes. Each run used a fresh directory and reached
+L2 (roughly 60% of the bytes). The table shows medians of 3 repetitions with
+the arm order rotated; disk sizes were identical to within 0.3% across
+repetitions. `miss` is 200k uniform random point reads on 4 threads after a
+reopen, so nearly every read misses the block cache. `warm` repeats the same
+keys with the cache above the data set. The OS page cache was not dropped,
+because that needs root on macOS, so `miss` measures block decode cost and
+not device latency.
+
+| Corpus | Arm | Disk vs lz4 | Load MiB/s | CPU s/GiB (load + drain) | Drain s | Miss kops/s | Miss p99 µs | Warm kops/s |
+|---|---|---|---|---|---|---|---|---|
+| JSON 150-250 B | lz4 | 779 MiB | 32.6 | 33.8 | 4.6 | 490 | 22 | 873 |
+| | graduated | **-12.5%** | 32.2 | 33.7 | 5.0 | 398 | 20 | 909 |
+| | lz4,lz4,zstd | **-16.5%** | 32.4 | 35.1 | 4.9 | 374 | 32 | 918 |
+| | zstd | -26.5% | 30.8 | 51.1 | 15.5 | 358 | 24 | 956 |
+| | none | +73% | 34.3 | 25.5 | 2.8 | 575 | 14 | 883 |
+| Text 1-4 KiB (vlog) | lz4 | 1090 MiB | 162 | 20.3 | 22.9 | 209 | 25 | 234 |
+| | graduated | **-22.3%** | 154 | 20.6 | 25.5 | 188 | 31 | 194 |
+| | lz4,lz4,zstd | **-22.9%** | 155 | 22.9 | 25.9 | 173 | 71 | 198 |
+| | zstd | -30.8% | 163 | 39.3 | 45.6 | 161 | 38 | 188 |
+| | none | +20% | 128 | 13.0 | 12.7 | 242 | 11 | 244 |
+| Hash, 200 short fields | lz4 | 585 MiB | 11.8 | 89.9 | 8.2 | 582 | 13 | 1076 |
+| | graduated | **-13.9%** | 11.9 | 90.2 | 8.6 | 449 | 20 | 1092 |
+| | lz4,lz4,zstd | **-15.4%** | 12.0 | 91.0 | 9.0 | 449 | 17 | 1091 |
+| | zstd | -27.6% | 11.4 | 131.3 | 35.2 | 383 | 25 | 1143 |
+| | none | +154% | 13.1 | 66.5 | 5.5 | 626 | 12 | 1056 |
+| Random 256-1024 B | lz4 | 1285 MiB | 74.5 | 17.7 | 13.6 | 539 | 17 | 755 |
+| | graduated | -0.1% | 75.7 | 21.4 | 19.0 | 542 | 18 | 682 |
+| | lz4,lz4,zstd | -0.3% | 77.0 | 21.8 | 19.2 | 349 | 134 | 688 |
+| | zstd | -0.4% | 84.7 | 35.0 | 34.5 | 330 | 137 | 670 |
+| | none | +2.4% | 72.4 | 15.5 | 10.1 | 546 | 16 | 677 |
+
+What the numbers say:
+
+- **The saving is the zstd-over-lz4 delta at L2+, and it is modest.** The two
+  graduated layouts save 12.5-16.5% on klog-sized values and hashes, and 22-23%
+  on 1-4 KiB vlog values. Uniform zstd saves 26-31%, at 1.5-2x the CPU per GiB
+  ingested and 2-4x the drain time. `lz4,lz4,zstd` beats `graduated` on every
+  corpus: it saves slightly more disk because L0 stays lz4, at the same CPU.
+- **Point reads that miss the block cache cost more.** Throughput is 15-25%
+  lower under the graduated layouts and 25-35% lower under zstd. The p99 figures
+  are noisy: a few runs of every codec on the random corpus show background
+  stalls of about 130 µs. A cache hit costs the same under every codec, except
+  for vlog values, which are decompressed on every read (`warm` drops about 15%
+  on the text corpus). The page-cache advantage of smaller files, the one case
+  where zstd could win on reads, is not measured here.
+- **Load throughput is unchanged** within noise, because the foreground write
+  path does not compress. Flush and compaction run in the background. Write
+  amplification, measured as process bytes written per logical byte, is about
+  the same or lower under zstd (3.0-3.4 against 3.5-4.5), because compaction
+  rewrites smaller files.
+- **Incompressible data gains nothing and costs CPU**: 20-100% more CPU per GiB
+  for under 0.5% disk.
+
+**Against the plan's bar for stage 2** (alter API plus reconcile): the bar is
+that `graduated` or `lz4,lz4,zstd` saves at least 25% against lz4 on two of
+corpora 1-3, with cold-read p99 no worse than 1.25x and write throughput
+within 5%. **Not met.** The best layout reaches 16.5%, 22.9% and 15.4%. Write
+throughput passes. The miss-path p99 is mixed: 0.9-1.5x on JSON and hash,
+2.8x for `lz4,lz4,zstd` on the text corpus. Only uniform zstd clears 25%, and
+it is not the layout the bar names. The results also do not trigger the
+plan's "stop below 15%" rule: two of three corpora are above 15% with
+`lz4,lz4,zstd`. Whether to build stage 2 anyway is a decision for the user.
+These numbers come from a laptop and a storage-level harness; the plan asks
+for Linux bare metal with a memory-limited cold read before any layout is
+recommended. `bench/compression.sh` runs the server-level version natively
+(`redis-cli --pipe` load, `redis-benchmark` GETs).
+
+**Stage 2, when ondaDB's alter API ships** (`DB::alter_column_family`,
+upstream request `ondadb:docs/requests/2026-12-06-alter-column-family-config.md`):
+the `compression` row of `store::cf_config::CREATE_ONLY_FIELDS` is already
+marked `alterable`, and the requested config already carries the parsed
+layout. Stage 2 is therefore the alter call inside `cf_config::reconcile`.
+Existing tables convert as compaction rewrites them. `DEBUG RECLAIM ALL`
+(plan 04) forces the conversion now, and it rewrites nearly the whole store.
 
 **MultiGet: adopted, and the win is small.** MGET resolves each shard's keys
 through `Txn::multi_get` (`store::read_lww_batch`) instead of one point read per
