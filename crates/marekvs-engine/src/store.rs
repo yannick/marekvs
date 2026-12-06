@@ -1208,7 +1208,9 @@ pub const SCRATCH_RETAIN_BYTES: usize = 256 * 1024;
 /// The buffer is taken out of [`ShardCtx::scratch`] for the read and put back
 /// cleared, so `f` sees exactly one record's bytes, and a point read nested
 /// inside `f` finds an empty buffer and allocates its own instead of
-/// panicking on a second borrow.
+/// panicking on a second borrow. The outer call's put-back then replaces the
+/// buffer the inner call returned, so the inner allocation is dropped:
+/// nesting is correct but forgoes the reuse. No caller nests today.
 pub fn with_raw<T>(
     ctx: &ShardCtx,
     ikey: &[u8],

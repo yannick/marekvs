@@ -188,10 +188,12 @@ pub async fn set(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             }
             let need_old = nx || xx || keepttl || get_old;
             // Only SET ... GET needs the old value; NX/XX/KEEPTTL need its
-            // envelope, which is read without copying the payload.
+            // envelope, which is read without copying the payload. The old
+            // value is materialized like GET's: a counter replies with its
+            // decimal, not its stored state.
             let ik = ikey::string_key(&key);
             let old: Option<(Envelope, Option<Vec<u8>>)> = if get_old {
-                read_lww(ctx, &ik, 0).map(|(env, v)| (env, Some(v)))
+                read_lww(ctx, &ik, 0).map(|(env, v)| (env, materialize_string(env.rtype(), v)))
             } else if need_old {
                 miss_on_error(read_envelope(ctx, &ik, 0)).map(|env| (env, None))
             } else {

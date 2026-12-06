@@ -122,6 +122,9 @@ fn write_matrix() -> Vec<Vec<Vec<u8>>> {
     vec![
         a(&[b"SETNX", b"small", b"no"]),
         a(&[b"SETNX", b"ctr", b"no"]),
+        // The old value of a counter is its decimal, as GET shows it.
+        a(&[b"SET", b"ctr", b"reset", b"GET"]),
+        a(&[b"GET", b"ctr"]),
         a(&[b"SETNX", b"dead", b"yes"]),
         a(&[b"MSETNX", b"big", b"no", b"fresh", b"no"]),
         a(&[b"SET", b"med", b"no", b"NX"]),
@@ -257,6 +260,8 @@ async fn reply_transcript() {
     has("plain EXPIRETIME ttl => :4102444800\\x0d\\x0a");
     has("write PEXPIRETIME ttl => :4102444800000\\x0d\\x0a");
     has("write SET small new GET => $2\\x0d\\x0ahi\\x0d\\x0a");
+    has("write SET ctr reset GET => $5\\x0d\\x0a12345\\x0d\\x0a");
+    has("write GET ctr => $5\\x0d\\x0areset\\x0d\\x0a");
     has("write SET med no NX GET => $700\\x0d\\x0ammmm");
     has("write SETNX dead yes => :1\\x0d\\x0a");
     has("write GET empty => $4\\x0d\\x0a\\x00\\x00ab\\x0d\\x0a");
