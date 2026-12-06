@@ -119,8 +119,9 @@ run *ARGS:
 run-cluster: build
     ./tests/local_cluster.sh target/debug/marekvs-server 3
 
-# backup/restore against a local 3-node cluster (ports 17400-17432): ring
-# repair, cluster-mode restore, node-mode restore past gc_grace
+# whole-cluster backup/restore against a local 3-node cluster (ports
+# 17400-17432): ring:hw repair, restore of cuts taken at different times,
+# node mode refused
 [group('run')]
 backup-cluster-test *SCENARIOS: build
     ./tests/backup_cluster.sh "${CARGO_TARGET_DIR:-target}/debug/marekvs-server" {{SCENARIOS}}

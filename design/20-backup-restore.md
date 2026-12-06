@@ -3,7 +3,7 @@
 Operator documentation: [docs/backup.md](../docs/backup.md). Code:
 `crates/marekvs-engine/src/backup/` (runner, destinations, sink, catalog,
 restore), the repairs in `crates/marekvs-repl/src/lib.rs`
-(`apply_restore_repairs`, `purge_non_owned_after_restore`), and the wiring in
+(`apply_restore_repairs`), and the wiring in
 `crates/marekvs-server/src/main.rs`.
 
 ## What a backup is
@@ -67,6 +67,13 @@ runtime worker. So:
 
 ## Restore and the state a rollback breaks
 
+Restore is whole-cluster recovery (`MAREKVS_RESTORE_MODE=cluster`): every node
+restored together, each from its own backup. Restoring one node into a live
+cluster (`node` mode) is refused for now; it will be bootstrap-from-checkpoint's
+(plan 02) seed mode with the node's own backup as the source, which already
+scrubs `meta`, purges partitions the node no longer owns and syncs in one pass.
+`RestoreMode` is the extension point.
+
 Restore runs before `Store::open`, only into a data directory with no database,
 and leaves `restore.pending`. `Store::open` exposes it as `Store::restored`;
 the replication layer repairs, before it reads them:
@@ -75,20 +82,20 @@ the replication layer repairs, before it reads them:
 |---|---|---|
 | `ring:hw` | The ring restarts just above the backup's value, below the cursors peers hold for this node: the pump ships nothing until the sequence passes them. | Raise to `max(restored, now_ms × 1000)`. |
 | `cur:<origin>` | Stale. | None: `ResumeFrom` below a peer's ring tail takes the existing gap-to-anti-entropy path. |
-| `alive:last` | Decides the gc_grace rejoin; absent from a backup taken before the node's first heartbeat, which would make the node bootstrap as a fresh member and merge purged deletes back in. | Node mode: set to the backup's cut (a backup older than gc_grace rejoins pull-only; 1 if neither the cut nor a heartbeat is known). Cluster mode: set to now. |
+| `alive:last` | Decides the gc_grace rejoin. | Set to now (below). |
 | Budget escrow | The data directory is not empty, so the boot grant-fence would be skipped, yet grants acked after the cut are missing. | Fence whenever `Store::restored` is set. The epoch is kept. |
-| Non-owned partitions | The backup may hold partitions that moved away; the rejoin keeps non-home data, and the stranded-record exchange would offer it to the owners, purged deletes included. | Node mode with a backup older than gc_grace: range-delete every partition outside the current view's future ownership when the rejoin scope is resolved, before the node goes Active. |
 
-Cluster mode resets `alive:last` because, with every node past gc_grace, the
+`alive:last` is reset because, with every node past gc_grace, the
 cohort would cold-start, the first node to go Active would become the sync
 source, and the others would drop whatever it lacks.
 
 `tests/backup_cluster.sh` (`just backup-cluster-test`) checks these on a local
-3-node cluster: writes on a node-mode-restored node replicate through the ring
-within seconds (fails without the `ring:hw` repair), a cluster-mode restore
-of backups cut at different times converges to their union without the
-pull-only rejoin, and a node-mode restore older than gc_grace takes the
-pull-only rejoin and resurrects no deleted key.
+3-node cluster: after a cluster restore, writes on a node whose backup is
+older than its peers' (so they hold cursors for it above its restored
+`ring:hw`) replicate through the ring within seconds (fails without the
+`ring:hw` repair); a restore of backups cut at different times converges to
+their union without the pull-only rejoin; and `MAREKVS_RESTORE_MODE=node` is
+refused.
 
 The marker is removed when the node finishes joining, so a crash during the
 rejoin re-applies the (idempotent) repairs and keeps the budget fence.
@@ -99,7 +106,6 @@ rejoin re-applies the (idempotent) repairs and keeps the budget fence.
   pruning) are not implemented; generations are the granularity.
 - Whether a restore should mint a new store epoch (design/13) is undecided; the
   epoch is kept and the grant-fence applied.
-- Node-mode restore could become plan 02's seed mode with source = self.
 - ondaDB requests: per-request deadline, cancellation and progress in the
   checkpoint, multipart or streaming upload, parallel restore, a configurable
   staging directory.

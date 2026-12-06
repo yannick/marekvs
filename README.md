@@ -236,7 +236,7 @@ Online per-node backups to S3 or a filesystem path; see
 | `MAREKVS_BACKUP_PRUNE_GRACE_SECS` | `86400` | keep objects an incremental dropped this long (at least one interval) |
 | `MAREKVS_BACKUP_MAX_OBJECT_BYTES` | `5368709120` | refuse when a table file is larger (single-PUT uploads) |
 | `MAREKVS_RESTORE_FROM` | unset | `latest` or a generation name; restores only into an empty data directory |
-| `MAREKVS_RESTORE_MODE` | `node` | `node` (one node into a live cluster) or `cluster` (every node together) |
+| `MAREKVS_RESTORE_MODE` | unset | `cluster` (every node restored together; required with `MAREKVS_RESTORE_FROM`). `node` is not supported yet |
 | `MAREKVS_RESTORE_ONLY` | `false` | exit after restoring, without serving |
 
 Reader memory is the one to watch: before ondaDB 0.7 it was unbounded and grew

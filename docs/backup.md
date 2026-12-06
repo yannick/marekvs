@@ -14,8 +14,9 @@ they only wait for the seal.
 Backups are **per node**. There is no cluster-wide snapshot: each node cuts
 its own database, and a restore of every node converges through ordinary
 replication and anti-entropy. Use it for disaster recovery (operator mistakes,
-lost volumes, more than `N-1` nodes gone) and as a warm seed when replacing a
-single node. It is not point-in-time recovery: you restore the latest backup
+lost volumes, more than `N-1` nodes gone). Restoring a single node into a
+live cluster from its backup (a warm seed) is not supported yet; a replaced
+node bootstraps from its peers. It is not point-in-time recovery: you restore the latest backup
 of a retained generation, not an arbitrary moment.
 
 The design rationale is in
@@ -120,12 +121,18 @@ write stop:
 
 ## Restore
 
-Set `MAREKVS_RESTORE_FROM` to `latest` or a generation name and start the node
-on an **empty** data directory. Before the store opens, the node downloads the
-generation into `<data_dir>/db` and writes `<data_dir>/restore.pending`. The
-variable is safe to leave in a StatefulSet template: a node whose data
-directory already holds a database ignores it, so only pods with an empty
-volume restore.
+Restore recovers the **whole cluster**: every node is restored together, each
+from its own backup. Set `MAREKVS_RESTORE_FROM` to `latest` or a generation
+name and `MAREKVS_RESTORE_MODE=cluster`, and start the node on an **empty**
+data directory. Before the store opens, the node downloads the generation into
+`<data_dir>/db` and writes `<data_dir>/restore.pending`. A node whose data
+directory already holds a database ignores the variables, so only pods with an
+empty volume restore.
+
+`MAREKVS_RESTORE_MODE` has no default. `node` (one node into a live cluster) is
+refused at start with "not yet supported": it is planned as
+bootstrap-from-checkpoint, which scrubs the replication state, drops
+partitions the node no longer owns and syncs against the peers in one pass.
 
 The restore refuses a generation taken by another node id or another cluster
 (from its catalog), one written with ondaDB format features this binary cannot
@@ -142,15 +149,10 @@ rollback would otherwise break:
   so the node's replication sequence space starts above every cursor its peers
   still hold. Without this, writes accepted right after the restore would not
   reach the other replicas until the sequence caught up.
-- **`alive:last`** is reset to now in `cluster` mode (see below) and set to
-  the backup's cut in `node` mode, so the node's absence counts from the
-  backup, not from its last heartbeat before the failure.
+- **`alive:last`** is reset to now, so the nodes do not run the gc_grace
+  rejoin (see below).
 - **Budgets** (`BG.*`): the boot grant-fence applies as on a fresh volume,
   because grants acked after the backup's cut are missing locally.
-- **Node mode, backup older than `gc_grace`**: before the node may go
-  `Active`, every partition it does not own in the current view is dropped, so
-  stale copies of partitions that moved away cannot be pushed back to their
-  owners.
 
 The marker is removed once the node has finished joining.
 `marekvs_restored_timestamp_seconds` is non-zero for the rest of that boot.
@@ -161,20 +163,6 @@ A restore onto a different node id is not supported. A backup can be restored
 only by a marekvs whose ondaDB reads its format, that is the same or a newer
 release.
 
-### Runbook: replace one node
-
-1. Give the node a new, empty volume (delete the PVC and the pod).
-2. Set `MAREKVS_RESTORE_FROM=latest`, leave `MAREKVS_RESTORE_MODE=node`.
-3. Start it. It restores, then rejoins. A backup older than `gc_grace` (the
-   common case with the 1 h default) takes the pull-only rejoin: the node syncs
-   each home partition against a healthy owner, sheds records only it holds,
-   and goes `Active` when done (`marekvs_rejoin_active` goes 1, then 0). A
-   younger backup rejoins as a returning member and anti-entropy fills the gap.
-
-Correctness comes from the peers; the backup only saves transfer. With the
-default `gc_grace` most node restores take the full-sync path, so compare its
-cost with a plain bootstrap from empty before relying on it for speed.
-
 ### Runbook: recover the whole cluster
 
 1. Stop every node and give every one an empty volume.
@@ -182,8 +170,9 @@ cost with a plain bootstrap from empty before relying on it for speed.
    **every** node, and start them together.
 3. Each node comes back at its own cut; replication and anti-entropy merge the
    copies. Expect under-replication metrics until anti-entropy converges.
-4. Remove `MAREKVS_RESTORE_MODE=cluster` (or the whole restore configuration)
-   once the cluster is healthy.
+4. Remove the restore configuration once the cluster is healthy. Left in
+   place, a pod later replaced on an empty volume would restore as an
+   authority into the live cluster.
 
 What you get is the merge of the per-node backups. Writes after the oldest
 participating cut may or may not survive (they do if another node's later cut
@@ -197,7 +186,8 @@ Restore every node from the same round when you can.
 Never restore a single node in `cluster` mode into a live cluster. Cluster mode
 tells the node it is an authority (it skips the gc_grace rejoin), so a node
 restored from an old backup can resurrect deletes the rest of the cluster has
-already purged.
+already purged. To replace one node, start it on an empty volume without the
+restore variables; it bootstraps from its peers.
 ```
 
 ## Configuration
@@ -217,7 +207,7 @@ already purged.
 | `MAREKVS_BACKUP_PRUNE_GRACE_SECS` | `86400` | How long an object an incremental dropped is kept (at least one interval). Must exceed your longest restore. |
 | `MAREKVS_BACKUP_MAX_OBJECT_BYTES` | `5368709120` (5 GiB) | Refuse to start when a table file is larger. |
 | `MAREKVS_RESTORE_FROM` | unset | `latest` or a generation name. Needs `MAREKVS_BACKUP_URL`. |
-| `MAREKVS_RESTORE_MODE` | `node` | `node` or `cluster`. |
+| `MAREKVS_RESTORE_MODE` | unset (required with `MAREKVS_RESTORE_FROM`) | `cluster`. `node` is refused: not yet supported. |
 | `MAREKVS_RESTORE_ONLY` | `false` | Exit after restoring, without serving. |
 
 **Credentials.** marekvs has no secret settings of its own. The S3 client uses

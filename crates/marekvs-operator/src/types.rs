@@ -85,8 +85,10 @@ pub struct MarekvsClusterSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupSpec>,
 
-    /// Restore pods that start on an empty volume from `backup.destination`.
-    /// Safe to leave set: pods whose volume already holds a database ignore it.
+    /// Restore pods that start on an empty volume from `backup.destination`
+    /// (pods whose volume holds a database ignore it). Whole-cluster recovery
+    /// only: remove it once the cluster is healthy, or a pod later replaced on
+    /// an empty volume would restore as an authority into the live cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<RestoreSpec>,
 
@@ -139,10 +141,10 @@ pub struct BackupS3Spec {
 pub struct RestoreSpec {
     /// `latest` or a generation name (`gen-20261206T120000Z`).
     pub from: String,
-    /// `node` (default: replace nodes of a live cluster) or `cluster` (every
-    /// node restored together). Remove `cluster` once the cluster is healthy.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
+    /// `cluster`: every node restored together. Restoring one node into a
+    /// live cluster (`node`) is not supported yet and is refused by the
+    /// nodes; a replaced node bootstraps from its peers instead.
+    pub mode: String,
 }
 
 /// core/v1 Toleration, restated locally: the CRD schema needs JsonSchema,
@@ -371,6 +373,6 @@ mod tests {
         let b = spec.backup.expect("example demonstrates backups");
         assert!(b.destination.starts_with("s3://"));
         assert_eq!(b.interval_seconds, Some(3600));
-        assert!(spec.restore.is_some());
+        assert!(spec.restore.is_none(), "the example must not restore");
     }
 }

@@ -1,27 +1,29 @@
 #!/usr/bin/env bash
-# Backup/restore against a local 3-node cluster (plan 01, step 6 cluster tests).
+# Whole-cluster backup/restore against a local 3-node cluster (plan 01).
 #
 # Usage: tests/backup_cluster.sh <marekvs-server binary> [scenario...]
-# Scenarios (default: all): ring, cluster, gcgrace
+# Scenarios (default: all): ring, cluster, nodemode
 #
-#   ring     node-mode restore of a backup younger than gc_grace, after the
-#            source node had restarted twice (each restart jumps its ring
-#            sequence by 1M): writes accepted by the restored node right after
-#            it is Active must reach the other replicas through the ring,
-#            i.e. well before an anti-entropy round could heal them. This is
-#            the ring:hw regression test.
-#   cluster  back up the nodes at DIFFERENT cuts (node 0 first, then writes,
-#            then nodes 1 and 2), wipe every volume, restore all in cluster
-#            mode: every key any backup holds is present on every node.
-#   gcgrace  node-mode restore of a backup older than gc_grace: keys deleted
-#            after the backup must not come back anywhere.
+#   ring      node 0 is backed up, then restarts twice (each restart moves its
+#             ring sequence 1M up, and the peers' cursors for it follow), then
+#             nodes 1 and 2 are backed up. After a cluster restore, the peers'
+#             restored cursors for node 0 sit above node 0's restored ring:hw.
+#             Writes on node 0 right after the restore must still reach them
+#             through the ring, well before anti-entropy could. This is the
+#             ring:hw regression test: it fails without the repair.
+#   cluster   back up the nodes at DIFFERENT cuts (node 0 first, then writes,
+#             then nodes 1 and 2), wipe every volume, restore all: every key
+#             any backup holds is present on every node, and no node takes
+#             the gc_grace pull-only rejoin.
+#   nodemode  MAREKVS_RESTORE_MODE=node is refused at start (not yet
+#             supported; planned as bootstrap-from-checkpoint).
 #
 # Needs redis-cli and curl. Uses ports 1740x-1743x and a temp directory.
 set -euo pipefail
 
 BIN=${1:?usage: backup_cluster.sh <binary> [scenario...]}
 shift
-SCENARIOS=${*:-ring cluster gcgrace}
+SCENARIOS=${*:-ring cluster nodemode}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/mkv-backup-cluster.XXXXXX")
 DEST="$WORK/backups"
 LOGS="$WORK/logs"
@@ -123,25 +125,38 @@ up_all() {
   settled
 }
 
-scenario_ring() {
-  echo "=== ring: node-mode restore, writes right after Active must replicate"
-  wipe_all; up_all
-  for k in $(seq 1 50); do r 1 SET "pre:$k" v >/dev/null; done
-  backup 1
-  # Two restarts of node 1 after the backup: its ring sequence jumps 2M
-  # above the backup's ring:hw, and the peers' cursors follow.
-  for round in 1 2; do
-    stop 1; start 1; ready 1
-    for k in $(seq 1 20); do r 1 SET "mid$round:$k" v >/dev/null; done
-    converge "mid$round writes reach node 0" v 60 r 0 GET "mid$round:20"
+restore_all() {
+  for i in 0 1 2; do stop "$i"; done
+  rm -rf "$WORK"/n0 "$WORK"/n1 "$WORK"/n2
+  for i in 0 1 2; do start "$i" MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=cluster; done
+  for i in 0 1 2; do ready "$i"; done
+  settled
+  for i in 0 1 2; do
+    grep -q "applied restore repairs" "$LOGS/$SCEN-n$i.log" || { echo "FAIL: node $i logged no repair"; fail=1; }
+    if grep -q "pull-only rejoin" "$LOGS/$SCEN-n$i.log"; then
+      echo "FAIL: node $i entered the gc_grace rejoin after a cluster restore"; fail=1
+    fi
   done
-  stop 1; rm -rf "$WORK/n1"
-  start 1 MAREKVS_RESTORE_FROM=latest; ready 1; settled
-  grep -q "applied restore repairs" "$LOGS/$SCEN-n1.log" || { echo "FAIL: no repair logged"; fail=1; }
-  converge "restored node serves backed-up keys" v 10 r 1 GET pre:50
-  r 1 SET after:restore yes >/dev/null
+}
+
+scenario_ring() {
+  echo "=== ring: after a cluster restore, a node whose backup is older than its peers' replicates at once"
+  wipe_all; up_all
+  for k in $(seq 1 50); do r 0 SET "pre:$k" v >/dev/null; done
+  converge "pre keys on node 1" v 60 r 1 GET pre:50
+  backup 0
+  for round in 1 2; do
+    stop 0; start 0; ready 0 300; settled 300
+    for k in $(seq 1 20); do r 0 SET "mid$round:$k" v >/dev/null; done
+    converge "mid$round writes reach node 1" v 60 r 1 GET "mid$round:20"
+    converge "mid$round writes reach node 2" v 60 r 2 GET "mid$round:20"
+  done
+  backup 1; backup 2
+  restore_all
+  converge "node 0 serves its backed-up keys" v 10 r 0 GET pre:50
+  r 0 SET after:restore yes >/dev/null
   # The ring delivers in milliseconds; anti-entropy would take 5 s or more.
-  converge "write on the restored node reaches node 0 via the ring" yes 3 r 0 GET after:restore
+  converge "write on node 0 reaches node 1 via the ring" yes 3 r 1 GET after:restore
   converge "...and node 2" yes 3 r 2 GET after:restore
 }
 
@@ -156,16 +171,7 @@ scenario_cluster() {
   converge "late keys on node 1" v 60 r 1 GET late:100
   backup 1; backup 2
   for k in $(seq 1 20); do r 0 SET "lost:$k" v >/dev/null; done  # after every cut
-  for i in 0 1 2; do stop "$i"; done
-  rm -rf "$WORK"/n0 "$WORK"/n1 "$WORK"/n2
-  for i in 0 1 2; do start "$i" MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=cluster; done
-  for i in 0 1 2; do ready "$i"; done
-  settled
-  for i in 0 1 2; do
-    if grep -q "pull-only rejoin" "$LOGS/$SCEN-n$i.log"; then
-      echo "FAIL: node $i entered the gc_grace rejoin in cluster mode"; fail=1
-    fi
-  done
+  restore_all
   for i in 0 1 2; do
     converge "node $i has the keys only nodes 1-2 backed up" v 60 r "$i" GET late:100
     converge "node $i has the early keys" v 60 r "$i" GET early:1
@@ -177,26 +183,22 @@ scenario_cluster() {
   done
 }
 
-scenario_gcgrace() {
-  echo "=== gcgrace: node-mode restore of a backup older than gc_grace"
-  wipe_all
-  GC_GRACE=8 up_all
-  for k in $(seq 1 50); do r 0 SET "g:$k" v >/dev/null; done
-  converge "keys on node 1" v 60 r 1 GET g:50
+scenario_nodemode() {
+  echo "=== nodemode: restoring one node into a live cluster is refused"
+  wipe_all; up_all
   backup 1
-  for k in $(seq 1 25); do r 0 DEL "g:$k" >/dev/null; done
-  converge "delete reached node 1" "" 60 r 1 GET g:1
   stop 1; rm -rf "$WORK/n1"
-  sleep 12   # past gc_grace: the tombstones may now be purged everywhere
-  GC_GRACE=8 start 1 MAREKVS_RESTORE_FROM=latest
-  ready 1 180
-  grep -q "pull-only rejoin" "$LOGS/$SCEN-n1.log" && echo "ok: restored node took the pull-only rejoin" \
-    || { echo "FAIL: no pull-only rejoin"; fail=1; }
-  sleep 6
-  for i in 0 1 2; do
-    converge "deleted key stays deleted on node $i" "" 10 r "$i" GET g:1
-    converge "surviving key present on node $i" v 10 r "$i" GET g:50
-  done
+  start 1 MAREKVS_RESTORE_FROM=latest MAREKVS_RESTORE_MODE=node
+  local code=0
+  wait "${PIDS[1]}" || code=$?
+  PIDS[1]=""
+  if [ "$code" != 0 ] && grep -q "not yet supported" "$LOGS/$SCEN-n1.log"; then
+    echo "ok: node mode refused (exit $code)"
+  else
+    echo "FAIL: node mode was not refused (exit $code)"; fail=1
+  fi
+  [ -e "$WORK/n1/db/MANIFEST" ] && { echo "FAIL: node mode wrote a database"; fail=1; }
+  true
 }
 
 for s in $SCENARIOS; do SCEN=$s; "scenario_$s"; done

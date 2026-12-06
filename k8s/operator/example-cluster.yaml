@@ -53,9 +53,11 @@ spec:
     intervalSeconds: 3600
     fullIntervalSeconds: 604800
     retainGenerations: 2
-  # Pods that start on an EMPTY volume restore from the latest backup first;
-  # pods with data ignore it. mode: cluster only when restoring every node.
-  restore:
-    from: latest
-    mode: node
+  # Whole-cluster recovery (docs/backup.md): with every volume empty, each
+  # pod restores its own latest backup before starting. Remove the block once
+  # the cluster is healthy. Restoring a single node is not supported yet; a
+  # replaced node bootstraps from its peers.
+  # restore:
+  #   from: latest
+  #   mode: cluster
   # serviceAccountName: marekvs

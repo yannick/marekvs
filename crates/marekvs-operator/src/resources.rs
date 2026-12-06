@@ -44,9 +44,7 @@ pub fn statefulset(cr: &MarekvsCluster, replicas: i32, partition: i32) -> Statef
         env.extend(backup_env(b, &ns, &name));
         if let Some(r) = &spec.restore {
             env.push(json!({"name": "MAREKVS_RESTORE_FROM", "value": r.from}));
-            if let Some(mode) = &r.mode {
-                env.push(json!({"name": "MAREKVS_RESTORE_MODE", "value": mode}));
-            }
+            env.push(json!({"name": "MAREKVS_RESTORE_MODE", "value": r.mode}));
         }
     }
     for (k, v) in &spec.extra_env {
@@ -342,7 +340,7 @@ mod tests {
         });
         c.spec.restore = Some(crate::types::RestoreSpec {
             from: "latest".into(),
-            mode: Some("cluster".into()),
+            mode: "cluster".into(),
         });
         c.spec.service_account_name = Some("mkv".into());
         let sts = statefulset(&c, 3, 0);
@@ -366,7 +364,7 @@ mod tests {
         let mut c = cr();
         c.spec.restore = Some(crate::types::RestoreSpec {
             from: "latest".into(),
-            mode: None,
+            mode: "cluster".into(),
         });
         assert!(!env_of(&statefulset(&c, 3, 0)).contains_key("MAREKVS_RESTORE_FROM"));
     }

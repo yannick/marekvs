@@ -186,8 +186,10 @@ spec:
                 type: object
               restore:
                 description: |-
-                  Restore pods that start on an empty volume from `backup.destination`.
-                  Safe to leave set: pods whose volume already holds a database ignore it.
+                  Restore pods that start on an empty volume from `backup.destination`
+                  (pods whose volume holds a database ignore it). Whole-cluster recovery
+                  only: remove it once the cluster is healthy, or a pod later replaced on
+                  an empty volume would restore as an authority into the live cluster.
                 nullable: true
                 properties:
                   from:
@@ -195,12 +197,13 @@ spec:
                     type: string
                   mode:
                     description: |-
-                      `node` (default: replace nodes of a live cluster) or `cluster` (every
-                      node restored together). Remove `cluster` once the cluster is healthy.
-                    nullable: true
+                      `cluster`: every node restored together. Restoring one node into a
+                      live cluster (`node`) is not supported yet and is refused by the
+                      nodes; a replaced node bootstraps from its peers instead.
                     type: string
                 required:
                 - from
+                - mode
                 type: object
               serviceAccountName:
                 description: |-
