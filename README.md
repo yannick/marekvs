@@ -83,6 +83,8 @@ via the [ondaDB](https://github.com/yannick/ondadb) LSM engine — no in-memory 
 📖 **Documentation** lives at **[marekvs.com](https://marekvs.com)** (source in
 [`docs/`](docs/), built by `crates/docsgen` and published to GitHub Pages).
 Lower-level design internals live in [`design/`](design/README.md).
+What changed in each release is in [`CHANGELOG.md`](CHANGELOG.md), also
+published at [marekvs.com/docs/changelog](https://marekvs.com/docs/changelog/).
 
 ## Quickstart
 
