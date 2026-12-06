@@ -20,19 +20,49 @@ Verified per release by the benchmark plan below; regressions >10 % fail CI.
 
 ### RESP → storage → RESP
 
-- Parser yields argument **slices** into the connection read buffer; no arg
-  copies until the storage job needs owned bytes (single memcpy into the
-  ondaDB txn arena — which ondaDB requires anyway).
+- The parser copies each argument into an owned `Vec<u8>` (one allocation per
+  argument) and the handler clones the key it moves into the shard job.
+  Slices into the read buffer remain a possible improvement; they are not
+  what the code does.
 - Shard routing by `pid % S` → **no locks on the data path**; per-key
   operations are serialized by the shard thread, giving free atomic RMW.
 - Shard queues are bounded MPSC (crossbeam); a full queue applies backpressure
   to the connection task (stop reading — TCP does the rest).
-- Replies: shard job returns owned `Bytes`; reply builder writes into a
-  per-connection 64 KiB output buffer, vectored flush once per burst.
-  Pipelines amortize syscalls on both directions.
-- v1.1: zero-copy value pass-through — ondaDB pinned-block borrows end-to-end
-  into `writev`, skipping the owned-Bytes copy for large GETs (needs careful
-  lifetime plumbing across the shard/tokio boundary; explicitly deferred).
+- Point reads (plan 06): every shard thread owns one scratch buffer
+  (`ShardCtx::scratch`) and reads records into it with ondaDB's
+  `DB::get_into` (`store::with_raw`). The 19-byte envelope is decoded in
+  place. Commands that need only the envelope — EXISTS, TYPE, TTL/PTTL/
+  EXPIRETIME, SETNX/MSETNX, SET NX/XX/KEEPTTL, STRLEN, and the
+  `check_type`/`key_type` gate in front of every collection command — make
+  no allocation for the value. Commands that return a value copy the
+  payload out of the scratch buffer into one exact-size allocation (GETRANGE
+  copies only the slice). MGET keeps `multi_get` and strips the envelope in
+  place. The buffer is released after a read
+  that grew it past 256 KiB (`SCRATCH_RETAIN_BYTES`), so a shard pins at
+  most that much.
+- Replies: the shard job returns a `Reply` (a bulk reply owns its `Vec`);
+  the connection serializes it into a per-connection reply buffer and
+  writes the buffer once per burst of pipelined commands. The buffer keeps
+  its capacity between flushes up to 64 KiB (`REPLY_RETAIN_BYTES`) instead
+  of regrowing from empty for every flush.
+- After parsing, a GET hit on a flushed, cached 100-byte value makes 7 heap
+  allocations (11 before plan 06; `crates/marekvs-engine/tests/read_allocs.rs`
+  asserts the counts). They include the upper- and lower-cased command
+  name strings, the key clone, the internal key, the boxed shard job, its
+  oneshot, and the returned value. A memtable hit adds ondaDB's owned probe key; a flushed
+  value over 512 bytes lives in the vlog, where ondaDB allocates the frame
+  it reads. The parser adds one allocation per argument plus the argument
+  list. Inside the shard the read helpers got 5 to 16 % faster on cached
+  small values (macOS, system allocator); end to end, the shard round trip
+  dominates a pipeline-1 GET.
+- Writing a GET reply straight into the connection's buffer on the shard
+  thread (moving the buffer into the job) would remove the last value
+  allocation. Not built: one allocation of seven does not move a
+  pipeline-1 GET, whose cost is the shard hop, and the buffer hand-off
+  across threads is a new way to lose pipelined replies.
+- Zero-copy value pass-through (ondaDB pinned-block borrows carried into
+  `writev`) is **blocked**: ondaDB 0.23 has no pinned-slice read, only the
+  caller-buffer `get_into` used above. Revisit if ondaDB grows one.
 
 ### Replication
 
