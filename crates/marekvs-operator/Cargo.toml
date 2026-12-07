@@ -4,6 +4,7 @@ description = "Kubernetes operator for marekvs: MarekvsCluster CRD, safe scaling
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license-file.workspace = true
 
 [dependencies]
 kube = { version = "4", features = ["runtime", "derive"] }

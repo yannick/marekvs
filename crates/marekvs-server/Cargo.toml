@@ -3,6 +3,7 @@ name = "marekvs-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license-file.workspace = true
 
 [[bin]]
 name = "marekvs-server"

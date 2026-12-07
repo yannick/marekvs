@@ -3,6 +3,7 @@ name = "marekvs-engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license-file.workspace = true
 
 [features]
 # Object-store (S3) backup destinations (`MAREKVS_BACKUP_URL=s3://...`). Pulls

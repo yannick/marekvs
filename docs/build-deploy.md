@@ -9,7 +9,7 @@ container: no OS, no shell, no libc in the image — just the binary. This page
 covers the build (workspace, static link, release profile, Dockerfile), the CI
 image pipeline, and the full environment-variable reference.
 
-marekvs is version **0.5.0** ([release notes](../releases/0.5.0/)). It is proprietary software — all rights reserved.
+marekvs is version **0.5.0** ([release notes](../releases/0.5.0/)). It is source-available under the Elastic License 2.0.
 
 ## Cargo workspace
 
@@ -214,9 +214,11 @@ rolled back by the next start, and the original is never written to.
 ```
 
 ```note title="Licensing"
-marekvs is **proprietary — Copyright © 2026 Yannick Koechlin, all rights
-reserved**. It is not open-source licensed: `Cargo.toml` carries no `license`
-field and there is no `LICENSE` file at the repo root.
+marekvs is **Copyright © 2026 Yannick Koechlin** and source-available under the
+**Elastic License 2.0** (ELv2), in `LICENSE` at the repo root. You may use,
+modify and redistribute it, but not offer it to third parties as a hosted or
+managed service. ELv2 has no crates.io SPDX id, so `Cargo.toml` uses
+`license-file = "LICENSE"`.
 ```
 
 ## Where to go next

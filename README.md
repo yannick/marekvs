@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/rust-1.89%2B-CE422B?logo=rust&logoColor=white" alt="Rust 1.89+">
   <img src="https://img.shields.io/badge/API-Redis%20RESP2%2F3-DC382D?logo=redis&logoColor=white" alt="Redis RESP2/3">
   <img src="https://img.shields.io/badge/Kubernetes-operator-326CE5?logo=kubernetes&logoColor=white" alt="Kubernetes operator">
-  <img src="https://img.shields.io/badge/license-proprietary-lightgrey" alt="License: proprietary">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-ELv2-blue" alt="License: Elastic License 2.0"></a>
 </p>
 
 <p align="center">
@@ -374,3 +374,11 @@ across nodes are never lost (an explicit SET resets). Lua scripts are atomic
 per node/shard when all KEYS share a partition — they are NOT a distributed
 lock primitive; see [11-lua-scripting.md](design/11-lua-scripting.md). See
 [00-overview.md](design/00-overview.md#published-guarantees-what-we-tell-users).
+
+## License
+
+marekvs is **source-available** under the [Elastic License 2.0](LICENSE) (ELv2).
+You may use, modify and redistribute it, including commercially and inside your
+own products. You may **not** offer it to third parties as a hosted or managed
+service (for example, "marekvs as a service"). ELv2 is not an OSI-approved
+open-source license.

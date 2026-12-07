@@ -3,6 +3,7 @@ name = "marekvs-repl"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license-file.workspace = true
 
 [dependencies]
 marekvs-core.workspace = true
