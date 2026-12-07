@@ -17,7 +17,9 @@ version = "0.5.0"
 edition = "2021"
 # 1.89: ondaDB ≥0.7 uses std::fs::File advisory locking for its DB LOCK file.
 rust-version = "1.89"
-# Proprietary — all rights reserved. Not open-source licensed; no `license` field.
+# Elastic License 2.0 (source-available). ELv2 has no SPDX id on crates.io, so
+# point at the file instead of using `license`.
+license-file = "LICENSE"
 
 [workspace.dependencies]
 # Canonical source; a sibling checkout at ../ondadb overrides it via the
