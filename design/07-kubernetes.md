@@ -105,7 +105,8 @@ apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata: { name: marekvs }
 spec:
-  minAvailable: 3            # = min_nodes = N; blocks voluntary eviction below floor
+  maxUnavailable: 1          # one voluntary eviction at a time (minAvailable
+                             # lets several go at once on larger clusters)
   selector: { matchLabels: { app: marekvs } }
 ```
 

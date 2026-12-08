@@ -1,6 +1,8 @@
-# Blocks voluntary evictions (node drains, cluster upgrades) from taking the
-# cluster below the safe floor. With MAREKVS_REPLICAS_N=2, two live nodes are
-# the minimum that keeps every partition replicated.
+# Allows at most one voluntary eviction (node drain, cluster upgrade) at a
+# time. A partition has MAREKVS_REPLICAS_N copies on distinct nodes, so losing
+# one node never takes out every copy. `minAvailable` would be wrong here: on a
+# larger cluster it lets several pods go at once, and those can be exactly the
+# nodes that hold all copies of some partition.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -8,7 +10,7 @@ metadata:
   labels:
     app: marekvs
 spec:
-  minAvailable: 2 # keep ≥ MAREKVS_REPLICAS_N pods up at all times
+  maxUnavailable: 1 # never more than one pod voluntarily down
   selector:
     matchLabels:
       app: marekvs

@@ -184,8 +184,8 @@ These are signals, not stoppage:
 - gauges `marekvs_underreplicated_partitions`, `marekvs_effective_rf_min`;
 - `INFO replication` → `cluster_degraded:1`;
 - readiness stays green (degraded ≠ down);
-- a PodDisruptionBudget with `minAvailable: 3` blocks *voluntary* evictions
-  below the floor.
+- a PodDisruptionBudget with `maxUnavailable: 1` allows only one *voluntary*
+  eviction at a time.
 
 ## Membership-view divergence
 
