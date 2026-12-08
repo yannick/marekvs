@@ -13,10 +13,20 @@ pub type Pid = u16;
 
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 
+/// Largest message (encoded) that may be carried as [`PeerMsg::Fragment`]s.
+/// Sits above the 512 MiB RESP bulk limit so one maximal value plus its key
+/// and envelope still replicates; also bounds what a peer can make us buffer.
+pub const MAX_MESSAGE: usize = 640 * 1024 * 1024;
+
+/// Payload bytes per fragment frame (comfortably below [`MAX_FRAME`]).
+pub const FRAGMENT_CHUNK: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProtoError {
     #[error("frame exceeds MAX_FRAME: {0} bytes")]
     TooLarge(usize),
+    #[error("bad fragment stream: {0}")]
+    BadFragment(&'static str),
     #[error("postcard: {0}")]
     Codec(#[from] postcard::Error),
 }
@@ -75,7 +85,13 @@ pub mod features {
     /// a joiner sends them only to peers announcing this bit and streams the
     /// partition (`BootstrapReq`) from anyone else.
     pub const SEED_SYNC: u32 = 1 << 2;
-    pub const ALL: u32 = COUNTER_FIELD | COLD_PROOF | SEED_SYNC;
+    /// The peer reassembles [`PeerMsg::Fragment`]s into one message. A
+    /// message whose encoding exceeds [`MAX_FRAME`](crate::MAX_FRAME) (one
+    /// record carrying a multi-MiB value) is split across fragment frames,
+    /// but only for a peer announcing this bit; an older peer would drop the
+    /// connection on the unknown variant.
+    pub const FRAGMENT: u32 = 1 << 3;
+    pub const ALL: u32 = COUNTER_FIELD | COLD_PROOF | SEED_SYNC | FRAGMENT;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -299,6 +315,28 @@ pub enum PeerMsg {
         id: u64,
         reason: String,
     },
+    /// One slice of a message whose encoding is larger than [`MAX_FRAME`].
+    /// Fragments of one message are written back to back on one connection,
+    /// ending with `last`; the receiver concatenates the `data` and decodes
+    /// the result as a [`PeerMsg`]. Gated on [`features::FRAGMENT`].
+    Fragment {
+        id: u64,
+        last: bool,
+        data: Vec<u8>,
+    },
+    /// Mesh authentication (opt-in, `MAREKVS_CLUSTER_SECRET`): a fresh random
+    /// nonce, sent by the dialer right after its `Hello` and answered by the
+    /// acceptor with its own. Only ever sent by a node that has a secret; a
+    /// cluster without one never emits it, so mixed-version clusters keep
+    /// working. See `marekvs-repl` `auth`.
+    AuthChallenge {
+        nonce: [u8; 32],
+    },
+    /// HMAC-SHA256 over both nonces, both node ids and the connection kind,
+    /// keyed by the cluster secret and bound to the sender's role.
+    AuthProof {
+        mac: [u8; 32],
+    },
 }
 
 /// One range of a [`PeerMsg::SeedDigests`] batch.
@@ -355,6 +393,85 @@ pub fn encode(msg: &PeerMsg) -> Result<Vec<u8>, ProtoError> {
     frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
     frame.extend_from_slice(&body);
     Ok(frame)
+}
+
+/// A message encoded for the wire.
+pub enum Encoded {
+    /// A complete frame (length prefix + body), at most `MAX_FRAME`.
+    Frame(Vec<u8>),
+    /// The body is larger than `MAX_FRAME`: it must go out as fragments (see
+    /// [`fragment_frames`]) and only to a peer announcing
+    /// [`features::FRAGMENT`].
+    Oversize(Vec<u8>),
+}
+
+/// Like [`encode`], but an over-`MAX_FRAME` message is returned as
+/// [`Encoded::Oversize`] instead of an error. Fails only above [`MAX_MESSAGE`].
+pub fn encode_any(msg: &PeerMsg) -> Result<Encoded, ProtoError> {
+    let body = postcard::to_allocvec(msg)?;
+    if body.len() > MAX_MESSAGE {
+        return Err(ProtoError::TooLarge(body.len()));
+    }
+    if body.len() > MAX_FRAME {
+        return Ok(Encoded::Oversize(body));
+    }
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&body);
+    Ok(Encoded::Frame(frame))
+}
+
+/// Split an encoded message body into ready-to-write fragment frames.
+pub fn fragment_frames(id: u64, body: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
+    let n = body.len().div_ceil(FRAGMENT_CHUNK).max(1);
+    body.chunks(FRAGMENT_CHUNK).enumerate().map(move |(i, c)| {
+        encode(&PeerMsg::Fragment {
+            id,
+            last: i + 1 == n,
+            data: c.to_vec(),
+        })
+        .expect("a fragment is always below MAX_FRAME")
+    })
+}
+
+/// Receiver side of fragmentation: at most one message is in flight per
+/// connection (the writer emits a message's fragments contiguously), so a
+/// peer cannot make us hold more than [`MAX_MESSAGE`].
+#[derive(Default)]
+pub struct Reassembler {
+    cur: Option<(u64, Vec<u8>)>,
+}
+
+impl Reassembler {
+    /// Feed one fragment; returns the complete message after the last one.
+    /// Any inconsistency (interleaved ids, over-size, nested fragment) is an
+    /// error: the connection must be dropped.
+    pub fn push(
+        &mut self,
+        id: u64,
+        last: bool,
+        data: Vec<u8>,
+    ) -> Result<Option<PeerMsg>, ProtoError> {
+        let (cur_id, buf) = self.cur.get_or_insert_with(|| (id, Vec::new()));
+        if *cur_id != id {
+            self.cur = None;
+            return Err(ProtoError::BadFragment("interleaved fragment ids"));
+        }
+        if buf.len() + data.len() > MAX_MESSAGE {
+            self.cur = None;
+            return Err(ProtoError::BadFragment("reassembled message too large"));
+        }
+        buf.extend_from_slice(&data);
+        if !last {
+            return Ok(None);
+        }
+        let (_, body) = self.cur.take().expect("set above");
+        let msg: PeerMsg = postcard::from_bytes(&body)?;
+        if matches!(msg, PeerMsg::Fragment { .. }) {
+            return Err(ProtoError::BadFragment("nested fragment"));
+        }
+        Ok(Some(msg))
+    }
 }
 
 /// Try to decode one frame from `buf`. Returns (msg, consumed) or None if
@@ -487,6 +604,8 @@ mod proto_tests {
     /// a peer trusting it would send data this node mis-merges. Update this
     /// only together with the code that honours the new bit.
     ///
+    /// `FRAGMENT` is honoured by [`Reassembler`] and the mesh reader/writer.
+    ///
     /// `COUNTER_FIELD` is honoured by `RecordType::CounterField` +
     /// `merge::counter_field_value` (marekvs-core) and gated for writing by
     /// `Engine::counter_fields` (set from `update_counter_field_gate`).
@@ -494,7 +613,10 @@ mod proto_tests {
     fn announced_features_are_implemented() {
         assert_eq!(
             features::ALL,
-            features::COUNTER_FIELD | features::COLD_PROOF | features::SEED_SYNC,
+            features::COUNTER_FIELD
+                | features::COLD_PROOF
+                | features::SEED_SYNC
+                | features::FRAGMENT,
             "a capability bit was added to ALL — confirm the code that honours \
              it landed in the same change"
         );
@@ -597,5 +719,101 @@ mod seed_sync_wire_tests {
         assert_eq!(bytes[0], 28, "ColdProofResponse moved");
         let bytes = postcard::to_allocvec(&PeerMsg::SeedSyncReq { pid: 0, id: 0 }).unwrap();
         assert_eq!(bytes[0], 29);
+    }
+}
+
+#[cfg(test)]
+mod fragment_tests {
+    use super::*;
+
+    fn big_repl(bytes: usize) -> PeerMsg {
+        PeerMsg::Repl(ReplBatch {
+            origin: 1,
+            first_seq: 1,
+            last_seq: 1,
+            ops: vec![ReplOp {
+                ikey: vec![7; 8],
+                value: (0..bytes).map(|i| (i % 251) as u8).collect(),
+            }],
+            implicit_sub: false,
+        })
+    }
+
+    #[test]
+    fn plain_encode_rejects_oversize_but_encode_any_defers_it() {
+        let msg = big_repl(MAX_FRAME + 1);
+        assert!(matches!(encode(&msg), Err(ProtoError::TooLarge(_))));
+        assert!(matches!(encode_any(&msg), Ok(Encoded::Oversize(_))));
+        assert!(matches!(encode_any(&big_repl(1024)), Ok(Encoded::Frame(_))));
+    }
+
+    #[test]
+    fn oversize_message_round_trips_through_fragments() {
+        let msg = big_repl(MAX_FRAME * 2 + 12345);
+        let Encoded::Oversize(body) = encode_any(&msg).unwrap() else {
+            panic!("expected oversize");
+        };
+        let mut wire = Vec::new();
+        for f in fragment_frames(9, &body) {
+            assert!(f.len() <= MAX_FRAME + 4);
+            wire.extend_from_slice(&f);
+        }
+        let mut re = Reassembler::default();
+        let mut got = None;
+        let mut buf = wire.as_slice();
+        while let Some((m, used)) = decode(buf).unwrap() {
+            buf = &buf[used..];
+            let PeerMsg::Fragment { id, last, data } = m else {
+                panic!("not a fragment");
+            };
+            assert!(got.is_none(), "message completed before the last fragment");
+            got = re.push(id, last, data).unwrap();
+        }
+        assert_eq!(got, Some(msg));
+    }
+
+    #[test]
+    fn reassembler_rejects_interleaving_and_nesting() {
+        let mut re = Reassembler::default();
+        assert!(re.push(1, false, vec![1]).unwrap().is_none());
+        assert!(matches!(
+            re.push(2, false, vec![1]),
+            Err(ProtoError::BadFragment(_))
+        ));
+        let nested = postcard::to_allocvec(&PeerMsg::Fragment {
+            id: 1,
+            last: true,
+            data: vec![],
+        })
+        .unwrap();
+        assert!(matches!(
+            Reassembler::default().push(5, true, nested),
+            Err(ProtoError::BadFragment(_))
+        ));
+    }
+
+    #[test]
+    fn appending_fragment_keeps_existing_discriminants() {
+        let seed_abort = postcard::to_allocvec(&PeerMsg::SeedSyncAbort {
+            pid: 0,
+            id: 0,
+            reason: String::new(),
+        })
+        .unwrap();
+        let frag = postcard::to_allocvec(&PeerMsg::Fragment {
+            id: 0,
+            last: true,
+            data: vec![],
+        })
+        .unwrap();
+        assert_eq!(
+            frag[0],
+            seed_abort[0] + 1,
+            "Fragment must follow the seed messages"
+        );
+        let challenge = postcard::to_allocvec(&PeerMsg::AuthChallenge { nonce: [0; 32] }).unwrap();
+        let proof = postcard::to_allocvec(&PeerMsg::AuthProof { mac: [0; 32] }).unwrap();
+        assert_eq!(challenge[0], frag[0] + 1);
+        assert_eq!(proof[0], frag[0] + 2);
     }
 }

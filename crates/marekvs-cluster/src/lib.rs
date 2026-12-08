@@ -337,8 +337,7 @@ impl Cluster {
                     .map(String::from),
             });
         }
-        members.sort_by_key(|m| m.node);
-        members.dedup_by_key(|m| m.node);
+        let members = one_member_per_node(members);
 
         // Placement config must be uniform: a node computing ownership under a
         // different RF or zone-awareness setting disagrees about who owns what,
@@ -485,4 +484,57 @@ pub struct ClusterStats {
     pub underreplicated_partitions: usize,
     pub effective_rf_min: usize,
     pub degraded: bool,
+}
+
+/// Collapse gossip entries to one [`Member`] per node id, keeping the newest
+/// incarnation (highest chitchat generation).
+///
+/// chitchat 0.9 does not prune an old generation the moment a restarted node
+/// reappears, so for a while the live set holds both. `ChitchatId` orders by
+/// `(node_id, generation_id, addr)`, so keeping the *first* entry per node —
+/// what a plain sort + `dedup_by_key` does — selects the OLDEST incarnation
+/// and peers keep dialing the dead address and reading its stale phase.
+fn one_member_per_node(mut members: Vec<Member>) -> Vec<Member> {
+    members.sort_by_key(|m| (m.node, m.generation));
+    // `dedup_by_key` keeps the first of a run; reverse so the newest leads
+    // each run, then restore ascending node order.
+    members.reverse();
+    members.dedup_by_key(|m| m.node);
+    members.reverse();
+    members
+}
+
+#[cfg(test)]
+mod member_tests {
+    use super::*;
+
+    fn member(node: NodeId, generation: u64, port: u16, phase: NodePhase) -> Member {
+        Member {
+            node,
+            mesh_addr: SocketAddr::from(([10, 0, 0, 1], port)),
+            gossip_addr: SocketAddr::from(([10, 0, 0, 1], port + 1)),
+            resp_addr: None,
+            generation,
+            phase,
+            zone: None,
+        }
+    }
+
+    #[test]
+    fn newest_generation_wins_per_node() {
+        let out = one_member_per_node(vec![
+            // gossip iterates ChitchatId order: older generation first
+            member(1, 100, 1100, NodePhase::Active),
+            // node 2 restarted: the old incarnation is still in the live set
+            member(2, 100, 2100, NodePhase::Leaving),
+            member(2, 200, 2200, NodePhase::Active),
+            member(3, 5, 3000, NodePhase::Joining),
+        ]);
+        let got: Vec<(NodeId, u64, u16)> = out
+            .iter()
+            .map(|m| (m.node, m.generation, m.mesh_addr.port()))
+            .collect();
+        assert_eq!(got, vec![(1, 100, 1100), (2, 200, 2200), (3, 5, 3000)]);
+        assert_eq!(out[1].phase, NodePhase::Active);
+    }
 }

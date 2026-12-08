@@ -1880,6 +1880,8 @@ name = "marekvs-repl"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "getrandom 0.3.4",
+ "hmac",
  "marekvs-cluster",
  "marekvs-core",
  "marekvs-engine",
@@ -1888,7 +1890,9 @@ dependencies = [
  "parking_lot",
  "prometheus",
  "serde_json",
+ "sha2",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "xxhash-rust",

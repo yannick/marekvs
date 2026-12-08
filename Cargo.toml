@@ -42,6 +42,10 @@ proptest = "1"
 prometheus = { version = "0.14", default-features = false }
 mlua = { version = "0.10", features = ["lua54", "vendored", "serialize"] }
 sha1_smol = "1"
+# Mesh peer authentication (MAREKVS_CLUSTER_SECRET): HMAC-SHA256 + nonces.
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.3"
 serde_json = "1"
 serde_json_path = "0.7"
 # Protobuf stack (design/17): protox pins the prost/prost-reflect pairing.
