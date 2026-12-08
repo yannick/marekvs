@@ -137,7 +137,7 @@ fn incr_counter_field(
         (Some(pos), neg.checked_add(delta.unsigned_abs()))
     };
     let (Some(pos), Some(neg)) = (pos, neg) else {
-        return Err("ERR increment or decrement would overflow".into());
+        return Err("ERR increment or decrement would overflow");
     };
     let mine = CounterState {
         base_hlc: folded.base_hlc,
