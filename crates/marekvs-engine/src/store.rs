@@ -1115,6 +1115,13 @@ impl Store {
             fault::report(job_fault);
             return out;
         }
+        // Inside a script's poll-once driver a queued job would still be sent
+        // and run (pops, deletes...) before the poll returns Pending, and the
+        // script would see "command suspended" for an effect that happened.
+        // Refuse before sending: stay Pending forever (the driver drops us).
+        if NO_SUSPEND.with(|n| n.get() > 0) {
+            return std::future::pending().await;
+        }
         let f = f.take().unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let job: Job = Box::new(move |ctx| {
@@ -1166,6 +1173,31 @@ thread_local! {
     /// driver as an error instead of a deadlock.
     static CURRENT_SHARD_CTX: std::cell::RefCell<Option<std::rc::Rc<ShardCtx>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// Nesting depth of [`forbid_suspend`] scopes on this thread.
+    static NO_SUSPEND: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Guard returned by [`forbid_suspend`]; the scope ends when it drops.
+#[must_use = "the scope ends as soon as the guard is dropped"]
+pub struct NoSuspend(());
+
+impl Drop for NoSuspend {
+    fn drop(&mut self) {
+        NO_SUSPEND.with(|n| n.set(n.get() - 1));
+    }
+}
+
+/// While the guard lives, [`Store::run`] on this thread never queues a job
+/// for another shard: a call that is not inline stays `Pending` without
+/// sending anything. Lua scripts poll command handlers exactly once on their
+/// shard thread and treat `Pending` as "would suspend"; without this the job
+/// was already on its way (and would execute) by the time they found out.
+pub fn forbid_suspend() -> NoSuspend {
+    NO_SUSPEND.with(|n| n.set(n.get() + 1));
+    NoSuspend(())
 }
 
 /// Run `f` with the current thread's ShardCtx if this thread is the shard

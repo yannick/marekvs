@@ -9,11 +9,12 @@
 
 use std::sync::Arc;
 
-use crate::cmd::{eq_ignore_case, fmt_f64, parse_f64, parse_i64, parse_u64};
+use crate::cmd::generic::clear_collection_under_string;
+use crate::cmd::{eq_ignore_case, fmt_f64, invalid_expire, parse_f64, parse_i64, set_ttl_deadline};
 use crate::reply::Reply;
 use crate::store::{
-    check_type, fault_on_error, new_lww, new_tombstone, now_ms, read_envelope, read_lww, with_lww,
-    write_merged, ShardCtx,
+    check_type, fault_on_error, key_type, new_lww, new_tombstone, now_ms, read_envelope, read_lww,
+    with_lww, write_merged, ShardCtx,
 };
 use crate::Engine;
 use marekvs_core::counter::CounterState;
@@ -117,6 +118,21 @@ pub async fn get(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         .await
 }
 
+/// `EX|PX|EXAT|PXAT` -> (ms per unit, absolute).
+pub(crate) fn ttl_option(a: &[u8]) -> Option<(u64, bool)> {
+    if eq_ignore_case(a, "EX") {
+        Some((1000, false))
+    } else if eq_ignore_case(a, "PX") {
+        Some((1, false))
+    } else if eq_ignore_case(a, "EXAT") {
+        Some((1000, true))
+    } else if eq_ignore_case(a, "PXAT") {
+        Some((1, true))
+    } else {
+        None
+    }
+}
+
 pub async fn set(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if let Err(reply) = crate::cmd::diff::keys::guard(args.get(1).map(Vec::as_slice)) {
         return reply;
@@ -145,22 +161,17 @@ pub async fn set(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             keepttl = true;
         } else if eq_ignore_case(a, "GET") {
             get_old = true;
-        } else if eq_ignore_case(a, "EX") || eq_ignore_case(a, "PX") {
-            let Some(n) = args.get(i + 1).and_then(|b| parse_u64(b)) else {
+        } else if let Some((mult, absolute)) = ttl_option(a) {
+            let Some(raw) = args.get(i + 1) else {
+                return Reply::syntax();
+            };
+            let Some(n) = parse_i64(raw) else {
                 return Reply::not_int();
             };
-            if n == 0 {
-                return Reply::err("ERR invalid expire time in 'set' command");
-            }
-            let mult = if eq_ignore_case(a, "EX") { 1000 } else { 1 };
-            ttl = Some(now + n * mult);
-            i += 1;
-        } else if eq_ignore_case(a, "EXAT") || eq_ignore_case(a, "PXAT") {
-            let Some(n) = args.get(i + 1).and_then(|b| parse_u64(b)) else {
-                return Reply::not_int();
+            let Some(d) = set_ttl_deadline(n, mult, absolute, now) else {
+                return invalid_expire("set");
             };
-            let mult = if eq_ignore_case(a, "EXAT") { 1000 } else { 1 };
-            ttl = Some(n * mult);
+            ttl = Some(d);
             i += 1;
         } else {
             return Reply::syntax();
@@ -179,40 +190,43 @@ pub async fn set(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     engine
         .store
         .run_key(&args[1], move |ctx| {
-            // SET overwrites any type in Redis (our string record shadows
-            // collections via key_type priority), so the plain form needs
-            // NO reads at all — the type gate only matters for SET ... GET,
-            // and the old value only for NX/XX/KEEPTTL/GET.
+            // SET overwrites any type in Redis. NX/XX therefore ask "does the
+            // key exist as ANY type" (key_type), and the write below deletes a
+            // collection it replaces (a string record alone would only shadow
+            // it). SET ... GET is the exception: it is WRONGTYPE on non-strings.
             if get_old && check_type(ctx, &key, b's').is_err() {
                 return Reply::wrongtype();
             }
-            let need_old = nx || xx || keepttl || get_old;
-            // Only SET ... GET needs the old value; NX/XX/KEEPTTL need its
-            // envelope, which is read without copying the payload. The old
-            // value is materialized like GET's: a counter replies with its
-            // decimal, not its stored state.
+            // Only SET ... GET needs the old value; KEEPTTL needs the live
+            // TTL, whichever type carries it. Both are read without more
+            // work than they need.
             let ik = ikey::string_key(&key);
             let old: Option<(Envelope, Option<Vec<u8>>)> = if get_old {
                 read_lww(ctx, &ik, 0).map(|(env, v)| (env, materialize_string(env.rtype(), v)))
-            } else if need_old {
-                fault_on_error(read_envelope(ctx, &ik, 0)).map(|env| (env, None))
             } else {
                 None
             };
             let old_reply = |old: Option<(Envelope, Option<Vec<u8>>)>| {
                 old.and_then(|(_, v)| v).map_or(Reply::Null, Reply::Bulk)
             };
-            if need_old {
-                let exists = old.is_some();
+            if nx || xx {
+                let exists = key_type(ctx, &key).is_some();
                 if (nx && exists) || (xx && !exists) {
                     return if get_old { old_reply(old) } else { Reply::Null };
                 }
             }
             let deadline = if keepttl {
-                old.as_ref().map_or(0, |(env, _)| env.ttl_deadline_ms)
+                crate::cmd::generic::ttl_envelope(ctx, &key).map_or(0, |env| env.ttl_deadline_ms)
             } else {
                 ttl.unwrap_or(0)
             };
+            // A flagged SET has already read the key, so it can afford to
+            // delete the collection it replaces. The plain form stays blind
+            // (no reads at all, see storage_faults.rs): the string merely
+            // shadows the collection and DEL/GETDEL of the string clean it up.
+            if nx || xx || keepttl {
+                clear_collection_under_string(ctx, &key);
+            }
             write_string(ctx, &key, &value, deadline);
             if get_old {
                 old_reply(old)
@@ -254,14 +268,13 @@ pub async fn setex(engine: &Arc<Engine>, args: &[Vec<u8>], mult: u64) -> Reply {
     if args.len() != 4 {
         return Reply::wrong_args("setex");
     }
-    let Some(secs) = parse_u64(&args[2]) else {
+    let Some(secs) = parse_i64(&args[2]) else {
         return Reply::not_int();
     };
-    if secs == 0 {
-        return Reply::err("ERR invalid expire time in 'setex' command");
-    }
+    let Some(deadline) = set_ttl_deadline(secs, mult, false, now_ms()) else {
+        return invalid_expire(if mult == 1000 { "setex" } else { "psetex" });
+    };
     let (key, value) = (args[1].clone(), args[3].clone());
-    let deadline = now_ms() + secs * mult;
     engine
         .store
         .run_key(&args[1], move |ctx| {
@@ -308,6 +321,7 @@ pub async fn getdel(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             Ok(Some(v)) => {
                 let tomb = new_tombstone(ctx, RecordType::String);
                 write_merged(ctx, &ikey::string_key(&key), &tomb);
+                clear_collection_under_string(ctx, &key);
                 Reply::Bulk(v)
             }
             Ok(None) => Reply::Null,
@@ -330,19 +344,17 @@ pub async fn getex(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         let a = &args[i];
         if eq_ignore_case(a, "PERSIST") {
             new_deadline = Some(0);
-        } else if eq_ignore_case(a, "EX") || eq_ignore_case(a, "PX") {
-            let Some(n) = args.get(i + 1).and_then(|b| parse_u64(b)) else {
+        } else if let Some((mult, absolute)) = ttl_option(a) {
+            let Some(raw) = args.get(i + 1) else {
+                return Reply::syntax();
+            };
+            let Some(n) = parse_i64(raw) else {
                 return Reply::not_int();
             };
-            let mult = if eq_ignore_case(a, "EX") { 1000 } else { 1 };
-            new_deadline = Some(now + n * mult);
-            i += 1;
-        } else if eq_ignore_case(a, "EXAT") || eq_ignore_case(a, "PXAT") {
-            let Some(n) = args.get(i + 1).and_then(|b| parse_u64(b)) else {
-                return Reply::not_int();
+            let Some(d) = set_ttl_deadline(n, mult, absolute, now) else {
+                return invalid_expire("getex");
             };
-            let mult = if eq_ignore_case(a, "EXAT") { 1000 } else { 1 };
-            new_deadline = Some(n * mult);
+            new_deadline = Some(d);
             i += 1;
         } else {
             return Reply::syntax();
@@ -356,13 +368,30 @@ pub async fn getex(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             Err(()) => Reply::wrongtype(),
             Ok(Some(v)) => {
                 if let Some(d) = new_deadline {
-                    write_string(ctx, &key, &v, d);
+                    // The EXPIRE/PERSIST path: it re-stamps the record in
+                    // place, so a PN counter stays a counter (rewriting it as
+                    // a plain string would drop its per-node slots).
+                    crate::cmd::generic::set_deadline(ctx, &key, d);
                 }
                 Reply::Bulk(v)
             }
             Ok(None) => Reply::Null,
         })
         .await
+}
+
+/// Redis `proto-max-bulk-len` default: no string may grow past 512 MiB.
+pub const MAX_STRING_LEN: usize = 512 * 1024 * 1024;
+
+/// `ERR string exceeds maximum allowed size (proto-max-bulk-len)` unless a
+/// string of `len` bytes is allowed. `None` (arithmetic overflow) is too big.
+fn check_string_len(len: Option<usize>) -> Result<usize, Reply> {
+    match len {
+        Some(n) if n <= MAX_STRING_LEN => Ok(n),
+        _ => Err(Reply::err(
+            "ERR string exceeds maximum allowed size (proto-max-bulk-len)",
+        )),
+    }
 }
 
 pub async fn append(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
@@ -381,6 +410,9 @@ pub async fn append(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             Ok(old) => {
                 let keep_ttl = current_ttl_deadline(ctx, &key);
                 let mut v = old.unwrap_or_default();
+                if let Err(r) = check_string_len(v.len().checked_add(suffix.len())) {
+                    return r;
+                }
                 v.extend_from_slice(&suffix);
                 let len = v.len();
                 write_string(ctx, &key, &v, keep_ttl);
@@ -420,14 +452,18 @@ pub async fn incrby_cmd(
     if args.len() != want {
         return Reply::wrong_args("incr");
     }
-    let delta = if takes_arg {
+    let raw = if takes_arg {
         match parse_i64(&args[2]) {
             Some(d) => d,
             None => return Reply::not_int(),
         }
     } else {
         1
-    } * sign;
+    };
+    // `-i64::MIN` is not representable (DECRBY k -9223372036854775808).
+    let Some(delta) = raw.checked_mul(sign) else {
+        return Reply::err("ERR decrement would overflow");
+    };
     let key = args[1].clone();
     // The fold below needs the current record: without it a cluster-remote
     // plain string would be re-based at 0 and its value lost on merge.
@@ -466,7 +502,10 @@ pub async fn incrby_cmd(
                     CounterState::on_base(env.hlc, env.origin, parsed)
                 }
             };
-            state.bump(ctx.node_id, delta);
+            // Checked before any slot is touched; nothing is written on error.
+            if state.try_bump(ctx.node_id, delta).is_err() {
+                return Reply::err("ERR increment or decrement would overflow");
+            }
             let Some(new) = state.value() else {
                 return Reply::err("ERR increment or decrement would overflow");
             };
@@ -644,9 +683,7 @@ pub async fn msetnx(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         let key = pair[0].clone();
         let exists = engine
             .store
-            .run_key(&pair[0], move |ctx| {
-                fault_on_error(read_envelope(ctx, &ikey::string_key(&key), 0)).is_some()
-            })
+            .run_key(&pair[0], move |ctx| key_type(ctx, &key).is_some())
             .await;
         if exists {
             return Reply::Int(0);
@@ -656,7 +693,10 @@ pub async fn msetnx(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         let (key, value) = (pair[0].clone(), pair[1].clone());
         engine
             .store
-            .run_key(&pair[0], move |ctx| write_string(ctx, &key, &value, 0))
+            .run_key(&pair[0], move |ctx| {
+                clear_collection_under_string(ctx, &key);
+                write_string(ctx, &key, &value, 0);
+            })
             .await;
     }
     Reply::Int(1)
@@ -675,7 +715,7 @@ pub async fn setrange(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if offset < 0 {
         return Reply::err("ERR offset is out of range");
     }
-    let offset = offset as usize;
+    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
     let (key, patch) = (args[1].clone(), args[3].clone());
     engine.ensure_local(&key).await;
     engine
@@ -687,10 +727,15 @@ pub async fn setrange(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                 if patch.is_empty() {
                     return Reply::Int(v.len() as i64);
                 }
-                if v.len() < offset + patch.len() {
-                    v.resize(offset + patch.len(), 0);
+                // Checked BEFORE the resize: a hostile offset must not allocate.
+                let end = match check_string_len(offset.checked_add(patch.len())) {
+                    Ok(end) => end,
+                    Err(r) => return r,
+                };
+                if v.len() < end {
+                    v.resize(end, 0);
                 }
-                v[offset..offset + patch.len()].copy_from_slice(&patch);
+                v[offset..end].copy_from_slice(&patch);
                 let len = v.len();
                 let keep_ttl = current_ttl_deadline(ctx, &key);
                 write_string(ctx, &key, &v, keep_ttl);
@@ -734,4 +779,16 @@ pub async fn getrange(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             }
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_length_cap_is_512_mib_inclusive() {
+        assert_eq!(check_string_len(Some(MAX_STRING_LEN)), Ok(MAX_STRING_LEN));
+        assert!(check_string_len(Some(MAX_STRING_LEN + 1)).is_err());
+        assert!(check_string_len(None).is_err());
+    }
 }

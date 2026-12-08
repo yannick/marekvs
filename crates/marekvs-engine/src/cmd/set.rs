@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::cmd::{eq_ignore_case, parse_i64, parse_u64};
+use crate::cmd::{eq_ignore_case, parse_u64};
 use crate::pubsub::glob_match;
 use crate::reply::Reply;
 use crate::store::{
@@ -312,7 +312,14 @@ pub async fn srandmember(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("srandmember");
     }
     let key = args[1].clone();
-    let count = args.get(2).and_then(|b| parse_i64(b));
+    let count = match args
+        .get(2)
+        .map(|b| crate::cmd::parse_rand_count(b, i64::MAX))
+    {
+        None => None,
+        Some(Ok(n)) => Some(n),
+        Some(Err(r)) => return r,
+    };
     engine.ensure_local(&key).await;
     engine
         .store
@@ -338,7 +345,7 @@ pub async fn srandmember(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                 None => Reply::Bulk(members[0].clone()),
                 Some(n) => {
                     let take = if n < 0 { want } else { want.min(members.len()) };
-                    let mut out = Vec::with_capacity(take);
+                    let mut out = Vec::with_capacity(crate::cmd::bounded_capacity(take));
                     for i in 0..take {
                         out.push(Reply::Bulk(members[i % members.len()].clone()));
                     }
@@ -354,18 +361,10 @@ pub async fn sscan(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("sscan");
     }
     let key = args[1].clone();
-    let mut pattern: Option<Vec<u8>> = None;
-    let mut i = 3;
-    while i < args.len() {
-        if eq_ignore_case(&args[i], "MATCH") {
-            pattern = args.get(i + 1).cloned();
-            i += 2;
-        } else if eq_ignore_case(&args[i], "COUNT") {
-            i += 2;
-        } else {
-            return Reply::syntax();
-        }
-    }
+    let crate::cmd::ScanOpts { pattern, .. } = match crate::cmd::parse_scan_opts(args, false) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
     engine.ensure_local(&key).await;
     engine
         .store
@@ -388,8 +387,39 @@ pub async fn smove(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("smove");
     }
     let (src, dst, member) = (args[1].clone(), args[2].clone(), args[3].clone());
-    // Remove from src on its shard, then add to dst on its shard.
     engine.ensure_local(&src).await;
+    // Both sets on one shard: the whole move is ONE shard job, so the
+    // destination's type cannot change between the check and the removal.
+    let same_shard = engine.store.shard_of(marekvs_core::pid_of(&src))
+        == engine.store.shard_of(marekvs_core::pid_of(&dst));
+    if same_shard {
+        let (s, d, m) = (src.clone(), dst.clone(), member.clone());
+        return engine
+            .store
+            .run_key(&src, move |ctx| {
+                let src_del = set_del_hlc(ctx, &s);
+                if set_del_hlc(ctx, &d).is_err() {
+                    // Redis answers 0 for a missing source before it looks at
+                    // the destination's type.
+                    return match src_del {
+                        Ok(del) if set_members_limited(ctx, &s, del, 1).is_empty() => Reply::Int(0),
+                        _ => Reply::wrongtype(),
+                    };
+                }
+                let Ok(del) = src_del else {
+                    return Reply::wrongtype();
+                };
+                if !remove_member(ctx, &s, &m, del) {
+                    return Reply::Int(0);
+                }
+                ensure_head(ctx, &d, head::CTYPE_SET);
+                add_member(ctx, &d, &m);
+                Reply::Int(1)
+            })
+            .await;
+    }
+    // Different shards: remove from src on its shard, then add to dst on its
+    // shard, restoring the member if dst changed type in between.
     // Validate dst first (Redis order): a WRONGTYPE or storage fault on dst
     // must fail the command before the member leaves src.
     let d = dst.clone();
@@ -432,17 +462,33 @@ pub async fn smove(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         Some(false) => Reply::Int(0),
         Some(true) => {
             let (d, m) = (dst.clone(), member.clone());
-            engine
+            let added = engine
                 .store
                 .run_key(&dst, move |ctx| {
                     if set_del_hlc(ctx, &d).is_err() {
-                        return Reply::wrongtype();
+                        return false;
                     }
                     ensure_head(ctx, &d, head::CTYPE_SET);
                     add_member(ctx, &d, &m);
-                    Reply::Int(1)
+                    true
                 })
-                .await
+                .await;
+            if added {
+                return Reply::Int(1);
+            }
+            // dst became another type after the pre-check: do not lose the
+            // member with the error, put it back.
+            let (s, m) = (src.clone(), member.clone());
+            engine
+                .store
+                .run_key(&src, move |ctx| {
+                    if set_del_hlc(ctx, &s).is_ok() {
+                        ensure_head(ctx, &s, head::CTYPE_SET);
+                        add_member(ctx, &s, &m);
+                    }
+                })
+                .await;
+            Reply::wrongtype()
         }
     }
 }
@@ -538,10 +584,9 @@ pub async fn sintercard(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     let Some(numkeys) = parse_u64(&args[1]) else {
         return Reply::not_int();
     };
-    let numkeys = numkeys as usize;
-    if numkeys == 0 || args.len() < 2 + numkeys {
+    let Some(numkeys) = crate::cmd::numkeys_fit(numkeys, 2, args.len()).filter(|n| *n > 0) else {
         return Reply::syntax();
-    }
+    };
     let mut limit = usize::MAX;
     if args.len() > 2 + numkeys {
         if !eq_ignore_case(&args[2 + numkeys], "LIMIT") {

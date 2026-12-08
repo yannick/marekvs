@@ -199,6 +199,15 @@ enum IdSpec {
     Explicit(u64, u64),
 }
 
+/// The id after `(ms, seq)`: `seq + 1`, or `(ms + 1, 0)` once `seq` is
+/// exhausted; `None` for the last possible id (Redis `streamIncrID`).
+fn next_id((ms, seq): (u64, u64)) -> Option<(u64, u64)> {
+    match seq.checked_add(1) {
+        Some(seq) => Some((ms, seq)),
+        None => ms.checked_add(1).map(|ms| (ms, 0)),
+    }
+}
+
 fn parse_id_spec(b: &[u8]) -> Option<IdSpec> {
     if b == b"*" {
         return Some(IdSpec::Auto);
@@ -378,6 +387,8 @@ pub async fn xadd(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             }
             let meta = head_state.map(|(_, _, m)| m).unwrap_or_default();
             let last = effective_last_id(ctx, &key, meta);
+            const SMALLER: &str =
+                "ERR The ID specified in XADD is equal or smaller than the target stream top item";
             let (ms, seq) = match spec {
                 IdSpec::Auto => {
                     let mut ms = now_ms();
@@ -387,34 +398,42 @@ pub async fn xadd(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                             ms = lms;
                         }
                         if ms == lms && seq <= ls {
-                            seq = ls + 1;
+                            // Next id after the last one; carries into the
+                            // millisecond when the sequence is exhausted.
+                            match next_id((lms, ls)) {
+                                Some(id) => (ms, seq) = id,
+                                None => {
+                                    return Reply::err(
+                                        "ERR The stream has exhausted the last possible ID, \
+                                         unable to add more items",
+                                    )
+                                }
+                            }
                         }
                     }
                     (ms, seq)
                 }
                 IdSpec::MsAuto(ms) => {
                     let seq = match last {
-                        Some((lms, _)) if lms > ms => {
-                            return Reply::err(
-                                "ERR The ID specified in XADD is equal or smaller than the target stream top item",
-                            );
-                        }
-                        Some((lms, ls)) if lms == ms => ls + 1,
+                        Some((lms, _)) if lms > ms => return Reply::err(SMALLER),
+                        // `ms-*` may not carry into the next millisecond.
+                        Some((lms, ls)) if lms == ms => match ls.checked_add(1) {
+                            Some(seq) => seq,
+                            None => return Reply::err(SMALLER),
+                        },
+                        // 0-0 is not a valid id: the first `0-*` is 0-1.
+                        _ if ms == 0 => 1,
                         _ => 0,
                     };
                     (ms, seq)
                 }
                 IdSpec::Explicit(ms, seq) => {
                     if ms == 0 && seq == 0 {
-                        return Reply::err(
-                            "ERR The ID specified in XADD must be greater than 0-0",
-                        );
+                        return Reply::err("ERR The ID specified in XADD must be greater than 0-0");
                     }
                     if let Some(l) = last {
                         if (ms, seq) <= l {
-                            return Reply::err(
-                                "ERR The ID specified in XADD is equal or smaller than the target stream top item",
-                            );
+                            return Reply::err(SMALLER);
                         }
                     }
                     (ms, seq)
@@ -555,6 +574,12 @@ pub async fn xread(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     let n = tail.len() / 2;
     let keys = tail[..n].to_vec();
     let ids = tail[n..].to_vec();
+    // Every ID is validated before any stream is read, as Redis does.
+    for id in &ids {
+        if id != b"$" && parse_range_id(id, true).is_none() {
+            return Reply::err("ERR Invalid stream ID specified as stream command argument");
+        }
+    }
 
     let mut out = Vec::new();
     for (key, id_arg) in keys.into_iter().zip(ids) {
@@ -811,6 +836,14 @@ mod tests {
         let mut enc = encode_fields(&[(b"f".to_vec(), b"vvvv".to_vec())]);
         enc.pop();
         assert_eq!(decode_fields(&enc), None);
+    }
+
+    #[test]
+    fn next_id_carries_and_stops_at_the_end() {
+        assert_eq!(next_id((5, 3)), Some((5, 4)));
+        assert_eq!(next_id((5, u64::MAX)), Some((6, 0)));
+        assert_eq!(next_id((u64::MAX, u64::MAX)), None);
+        assert_eq!(next_id((u64::MAX, 0)), Some((u64::MAX, 1)));
     }
 
     #[test]

@@ -432,12 +432,16 @@ fn bridge_call(engine: &Arc<Engine>, declared: &[Vec<u8>], argv: Vec<Vec<u8>>) -
         let reply = crate::cmd::dispatch(engine, &mut sess, &name, argv, &mut out).await;
         (reply, out)
     };
+    // Refuse cross-shard work before a job is sent, not after (see
+    // store::forbid_suspend): "suspended" must mean "nothing happened".
+    let _no_suspend = crate::store::forbid_suspend();
     match poll_once(fut) {
         Some((reply, out)) if out.is_empty() => reply,
         Some(_) => Reply::err("ERR command produced out-of-band output in script"),
         None => Reply::err(
             "ERR command suspended inside script (key on another shard, remote fetch, \
-             or blocking op) — co-locate keys with hash tags {...}",
+             or blocking op) — co-locate keys with hash tags {...}; the command \
+             did not run",
         ),
     }
 }
@@ -455,12 +459,11 @@ fn parse_eval(args: &[Vec<u8>]) -> Result<KeysArgv, Reply> {
     if numkeys < 0 {
         return Err(Reply::err("ERR Number of keys can't be negative"));
     }
-    let numkeys = numkeys as usize;
-    if args.len() < 3 + numkeys {
+    let Some(numkeys) = crate::cmd::numkeys_fit(numkeys.unsigned_abs(), 3, args.len()) else {
         return Err(Reply::err(
             "ERR Number of keys can't be greater than number of args",
         ));
-    }
+    };
     let keys: Vec<Vec<u8>> = args[3..3 + numkeys].to_vec();
     let argv: Vec<Vec<u8>> = args[3 + numkeys..].to_vec();
     Ok((keys, argv))
