@@ -220,7 +220,13 @@ pub async fn set(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             } else {
                 ttl.unwrap_or(0)
             };
-            clear_collection_under_string(ctx, &key);
+            // A flagged SET has already read the key, so it can afford to
+            // delete the collection it replaces. The plain form stays blind
+            // (no reads at all, see storage_faults.rs): the string merely
+            // shadows the collection and DEL/GETDEL of the string clean it up.
+            if nx || xx || keepttl {
+                clear_collection_under_string(ctx, &key);
+            }
             write_string(ctx, &key, &value, deadline);
             if get_old {
                 old_reply(old)
@@ -272,7 +278,6 @@ pub async fn setex(engine: &Arc<Engine>, args: &[Vec<u8>], mult: u64) -> Reply {
     engine
         .store
         .run_key(&args[1], move |ctx| {
-            clear_collection_under_string(ctx, &key);
             write_string(ctx, &key, &value, deadline);
             Reply::ok()
         })
@@ -316,6 +321,7 @@ pub async fn getdel(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             Ok(Some(v)) => {
                 let tomb = new_tombstone(ctx, RecordType::String);
                 write_merged(ctx, &ikey::string_key(&key), &tomb);
+                clear_collection_under_string(ctx, &key);
                 Reply::Bulk(v)
             }
             Ok(None) => Reply::Null,
@@ -640,9 +646,6 @@ pub async fn mset(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             engine
                 .store
                 .run(pid, move |ctx| {
-                    for (k, _) in &pairs {
-                        clear_collection_under_string(ctx, k);
-                    }
                     let items: Vec<(Vec<u8>, Vec<u8>)> = pairs
                         .iter()
                         .map(|(k, v)| {

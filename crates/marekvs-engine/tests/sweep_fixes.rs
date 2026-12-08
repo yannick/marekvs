@@ -281,9 +281,18 @@ async fn set_nx_xx_and_msetnx_treat_any_type_as_existing() {
     assert_eq!(cmd(&e, &["GET", "h"]).await, Reply::Bulk(b"x".to_vec()));
     assert_eq!(cmd(&e, &["TYPE", "h"]).await, Reply::Simple("string"));
     // The old hash is gone for good, not shadowed: DEL leaves nothing behind.
+    // (SET XX read the key and deleted the hash; a blind plain SET leaves it
+    // shadowed and DEL cleans it up, covered below.)
     assert_eq!(int(cmd(&e, &["DEL", "h"]).await), 1);
     assert_eq!(int(cmd(&e, &["EXISTS", "h"]).await), 0);
     assert_eq!(cmd(&e, &["HGETALL", "h"]).await, Reply::Map(vec![]));
+    // A plain SET is blind (no reads), so it only shadows a collection; deleting
+    // the string must not resurrect it.
+    cmd(&e, &["HSET", "h2", "f", "1"]).await;
+    assert_eq!(cmd(&e, &["SET", "h2", "x"]).await, Reply::ok());
+    assert_eq!(cmd(&e, &["GETDEL", "h2"]).await, Reply::Bulk(b"x".to_vec()));
+    assert_eq!(int(cmd(&e, &["EXISTS", "h2"]).await), 0);
+    assert_eq!(cmd(&e, &["HGETALL", "h2"]).await, Reply::Map(vec![]));
     // Plain SET over a list replaces it too.
     assert_eq!(cmd(&e, &["SET", "l", "s"]).await, Reply::ok());
     assert_eq!(int(cmd(&e, &["DEL", "l"]).await), 1);

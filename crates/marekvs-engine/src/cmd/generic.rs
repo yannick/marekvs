@@ -34,6 +34,9 @@ pub fn del_key_hlc(ctx: &ShardCtx, key: &[u8]) -> Option<u64> {
             let hlc = ctx.hlc.now();
             let tomb = Envelope::tombstone(RecordType::String, hlc, ctx.node_id).encode_with(&[]);
             write_merged(ctx, &ikey::string_key(key), &tomb);
+            // Plain SET is a blind write, so it may have only shadowed a
+            // collection; deleting the string must not bring that back.
+            clear_collection_under_string(ctx, key);
             Some(hlc)
         }
         // Lists are head-gated collections (ctype 5); they take the head-
@@ -57,10 +60,11 @@ fn tombstone_head(ctx: &ShardCtx, key: &[u8], ctype: u8) -> u64 {
     hlc
 }
 
-/// Make room for a string write: a live collection under `key` is deleted
-/// outright. `key_type` lets a string record shadow a collection head, so
-/// without this a `SET` over a hash would merely hide it and a later `DEL`,
-/// `GETDEL` or expiry of the string would resurrect the old members. One
+/// Delete a live collection under `key` that a string record covers.
+/// `key_type` lets a string shadow a collection head, so a `SET` over a hash
+/// merely hides it and a later `DEL` of the string would resurrect the old
+/// members. Called by the SET forms that read the key anyway (NX/XX/KEEPTTL),
+/// MSETNX, and by DEL/GETDEL of the string (the plain SET stays blind). One
 /// head point read.
 pub(crate) fn clear_collection_under_string(ctx: &ShardCtx, key: &[u8]) {
     if let Some((env, ctype, _)) = get_head(ctx, key) {
