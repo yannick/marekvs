@@ -44,7 +44,7 @@ pub fn hello(
                 return Reply::syntax();
             };
             let rp = engine.requirepass.read();
-            if !rp.is_empty() && pass != rp.as_bytes() {
+            if !rp.is_empty() && !crate::cmd::ct_eq(pass, rp.as_bytes()) {
                 return Reply::err("WRONGPASS invalid username-password pair or user is disabled.");
             }
             drop(rp);
@@ -90,7 +90,7 @@ pub fn auth(engine: &Arc<Engine>, sess: &mut Session, args: &[Vec<u8>]) -> Reply
     if rp.is_empty() {
         return Reply::err("ERR Client sent AUTH, but no password is set.");
     }
-    if pass == rp.as_bytes() {
+    if crate::cmd::ct_eq(pass, rp.as_bytes()) {
         sess.authenticated = true;
         Reply::ok()
     } else {

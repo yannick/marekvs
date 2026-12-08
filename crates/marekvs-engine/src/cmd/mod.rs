@@ -482,6 +482,24 @@ pub fn set_ttl_deadline(n: i64, mult: u64, absolute: bool, now: u64) -> Option<u
     expire_deadline(n, mult, absolute, now)
 }
 
+/// Constant-time byte-string equality for secrets (AUTH passwords).
+///
+/// `==` on slices returns at the first differing byte, which lets a remote
+/// client recover a password one byte at a time from response timing. This
+/// always walks `max(a.len(), b.len())` bytes and folds every difference (the
+/// lengths included) into one accumulator, so the time depends on the lengths
+/// only, never on where the inputs differ. `black_box` keeps the optimizer
+/// from turning the loop back into an early exit.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// Upper bound for `Vec::with_capacity` fed by a client-chosen count (COUNT
 /// of LPOP/ZPOPMIN/SRANDMEMBER...). The collection may hold far fewer
 /// elements than asked for, and `with_capacity(usize::MAX)` is a
@@ -605,5 +623,23 @@ pub fn norm_index(idx: i64, len: usize) -> i64 {
         idx + len as i64
     } else {
         idx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ct_eq_matches_slice_equality() {
+        assert!(ct_eq(b"", b""));
+        assert!(ct_eq(b"hunter2", b"hunter2"));
+        assert!(!ct_eq(b"hunter2", b"hunter3"));
+        assert!(!ct_eq(b"hunter2", b"Hunter2"));
+        // A prefix, a superstring and a NUL-padded value are all different.
+        assert!(!ct_eq(b"hunter", b"hunter2"));
+        assert!(!ct_eq(b"hunter2", b"hunter"));
+        assert!(!ct_eq(b"hunter2", b"hunter2\0"));
+        assert!(!ct_eq(b"", b"\0"));
     }
 }

@@ -577,3 +577,85 @@ async fn no_suspend_scope_refuses_cross_shard_jobs_before_sending_them() {
         .await;
     assert!(ran.load(Ordering::SeqCst));
 }
+
+// ---- 16: SMOVE / LMOVE with a wrong-typed destination --------------------------------
+
+#[tokio::test]
+async fn smove_and_lmove_never_lose_the_element_on_a_wrongtype_destination() {
+    let (_d, e) = engine();
+    let (a, b) = keys_on_different_shards(&e);
+    // Same-shard pair via a shared hash tag, cross-shard pair from above.
+    for (src, dst) in [("{x}src", "{x}dst"), (a.as_str(), b.as_str())] {
+        // SMOVE
+        cmd(&e, &["DEL", src]).await;
+        cmd(&e, &["DEL", dst]).await;
+        cmd(&e, &["SADD", src, "m", "n"]).await;
+        cmd(&e, &["SET", dst, "str"]).await;
+        assert!(err(cmd(&e, &["SMOVE", src, dst, "m"]).await).starts_with("WRONGTYPE"));
+        assert_eq!(int(cmd(&e, &["SISMEMBER", src, "m"]).await), 1, "{src}->{dst}");
+        assert_eq!(int(cmd(&e, &["SCARD", src]).await), 2);
+        cmd(&e, &["DEL", dst]).await;
+        assert_eq!(int(cmd(&e, &["SMOVE", src, dst, "m"]).await), 1);
+        assert_eq!(int(cmd(&e, &["SISMEMBER", dst, "m"]).await), 1);
+        assert_eq!(int(cmd(&e, &["SISMEMBER", src, "m"]).await), 0);
+        // A missing source answers 0 before the destination's type is looked at.
+        cmd(&e, &["DEL", src]).await;
+        cmd(&e, &["SET", dst, "str"]).await;
+        assert_eq!(int(cmd(&e, &["SMOVE", src, dst, "m"]).await), 0);
+
+        // LMOVE
+        cmd(&e, &["DEL", src]).await;
+        cmd(&e, &["DEL", dst]).await;
+        cmd(&e, &["RPUSH", src, "1", "2", "3"]).await;
+        cmd(&e, &["SET", dst, "str"]).await;
+        assert!(err(cmd(&e, &["LMOVE", src, dst, "LEFT", "RIGHT"]).await).starts_with("WRONGTYPE"));
+        assert!(err(cmd(&e, &["RPOPLPUSH", src, dst]).await).starts_with("WRONGTYPE"));
+        assert_eq!(int(cmd(&e, &["LLEN", src]).await), 3, "{src}->{dst}");
+        cmd(&e, &["DEL", dst]).await;
+        assert_eq!(
+            cmd(&e, &["LMOVE", src, dst, "LEFT", "RIGHT"]).await,
+            Reply::Bulk(b"1".to_vec())
+        );
+        assert_eq!(cmd(&e, &["LRANGE", dst, "0", "-1"]).await, Reply::Array(vec![Reply::Bulk(b"1".to_vec())]));
+        assert_eq!(int(cmd(&e, &["LLEN", src]).await), 2);
+        // Empty source wins over a bad destination (nil).
+        cmd(&e, &["DEL", src]).await;
+        cmd(&e, &["SET", dst, "str"]).await;
+        assert_eq!(cmd(&e, &["LMOVE", src, dst, "LEFT", "LEFT"]).await, Reply::Null);
+    }
+}
+
+// ---- 17: AUTH / HELLO AUTH ---------------------------------------------------------
+
+#[tokio::test]
+async fn auth_and_hello_auth_accept_exactly_the_password() {
+    let (_d, e) = engine();
+    *e.requirepass.write() = "hunter2".to_string();
+    let run = |args: &'static [&'static str]| {
+        let e = e.clone();
+        async move {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut sess = Session::new(9, tx);
+            sess.authenticated = false;
+            let mut out = ReplyBuf::new(false);
+            let name = args[0].to_uppercase();
+            let v = args.iter().map(|a| a.as_bytes().to_vec()).collect();
+            let r = marekvs_engine::cmd::dispatch(&e, &mut sess, &name, v, &mut out).await;
+            (r, sess.authenticated)
+        }
+    };
+    assert_eq!(run(&["AUTH", "hunter2"]).await, (Reply::ok(), true));
+    assert_eq!(run(&["AUTH", "someone", "hunter2"]).await, (Reply::ok(), true));
+    for bad in ["hunter3", "hunter", "hunter22", "Hunter2", ""] {
+        let args: &'static [&'static str] = Box::leak(Box::new(["AUTH", Box::leak(bad.to_string().into_boxed_str())]));
+        let (r, authed) = run(args).await;
+        assert!(err(r).starts_with("WRONGPASS"), "{bad:?}");
+        assert!(!authed);
+    }
+    let (r, authed) = run(&["HELLO", "3", "AUTH", "u", "hunter2"]).await;
+    assert!(matches!(r, Reply::Map(_)));
+    assert!(authed);
+    let (r, authed) = run(&["HELLO", "3", "AUTH", "u", "nope"]).await;
+    assert!(err(r).starts_with("WRONGPASS"));
+    assert!(!authed);
+}
