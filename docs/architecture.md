@@ -220,7 +220,8 @@ external crates: `tokio`, `chitchat` (gossip), `postcard` (wire encoding),
 ```note
 The `:9121` endpoint serves `GET /metrics` (Prometheus text), `GET /ready`
 (200 while the phase is `Active` / `Leaving`, else 503), `GET /alive`, and
-`GET /drain` (sets the phase to `Leaving`, used as the preStop hook). It is plain
+`GET`/`POST /drain` (sets the phase to `Leaving`, used as the preStop hook) and
+`/undrain` (back to `Active`; both optionally gated by `MAREKVS_ADMIN_TOKEN`). It is plain
 HTTP — the production image is `FROM scratch`, so probes and the operator speak
 minimal HTTP/1.1 with no TLS.
 ```
