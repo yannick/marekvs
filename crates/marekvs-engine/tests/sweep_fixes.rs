@@ -2,6 +2,7 @@
 //! command dispatcher (the same path a client takes) and asserts the Redis 7
 //! reply. A panic anywhere here would abort a release server.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use marekvs_engine::reply::Reply;
@@ -494,4 +495,85 @@ async fn xadd_id_increment_never_wraps() {
     assert_eq!(int(cmd(&e, &["XLEN", "t"]).await), 1);
     // 0-* on an empty stream is 0-1, never the invalid 0-0.
     assert_eq!(cmd(&e, &["XADD", "u", "0-*", "f", "v"]).await, Reply::Bulk(b"0-1".to_vec()));
+}
+
+// ---- 7: scripts and movable keys / cross-shard refusal ---------------------------------
+
+/// Two keys that live on different shards of the 2-shard test store.
+fn keys_on_different_shards(e: &Arc<Engine>) -> (String, String) {
+    let shard = |k: &str| e.store.shard_of(marekvs_core::pid_of(k.as_bytes()));
+    let a = "a0".to_string();
+    for i in 1..1000 {
+        let b = format!("b{i}");
+        if shard(&b) != shard(&a) {
+            return (a, b);
+        }
+    }
+    panic!("no two keys on different shards");
+}
+
+#[tokio::test]
+async fn script_cannot_touch_undeclared_keys_through_movable_key_commands() {
+    let (_d, e) = engine();
+    let (a, b) = keys_on_different_shards(&e);
+    cmd(&e, &["RPUSH", &b, "1", "2", "3"]).await;
+    // Every command below names `b` through numkeys/STREAMS, not a fixed
+    // position; `b` is not in KEYS, so none may run.
+    let scripts = [
+        format!("return redis.call('LMPOP','1','{b}','LEFT')"),
+        format!("return redis.call('ZMPOP','1','{b}','MIN')"),
+        format!("return redis.call('ZUNIONSTORE','{a}','1','{b}')"),
+        format!("return redis.call('ZUNION','1','{b}')"),
+        format!("return redis.call('ZINTERCARD','1','{b}')"),
+        format!("return redis.call('SINTERCARD','1','{b}')"),
+        format!("return redis.call('XREAD','COUNT','1','STREAMS','{b}','0')"),
+        // Declared destination, undeclared source of a 2-key ZUNIONSTORE.
+        format!("return redis.call('ZUNIONSTORE',KEYS[1],'2',KEYS[1],'{b}')"),
+    ];
+    for s in &scripts {
+        let r = cmd(&e, &["EVAL", s, "1", &a]).await;
+        let m = err(r);
+        assert!(m.contains("undeclared key"), "{s}: {m}");
+    }
+    // Nothing was popped or stored.
+    assert_eq!(int(cmd(&e, &["LLEN", &b]).await), 3);
+    assert_eq!(int(cmd(&e, &["EXISTS", &a]).await), 0);
+    // Declared movable keys work, on the same shard.
+    cmd(&e, &["RPUSH", "{t}l", "x", "y"]).await;
+    let r = cmd(&e, &["EVAL", "return redis.call('LMPOP','1',KEYS[1],'LEFT')", "1", "{t}l"]).await;
+    assert_eq!(arr_len(r), 2);
+    cmd(&e, &["ZADD", "{t}z", "1", "m"]).await;
+    let r = cmd(
+        &e,
+        &["EVAL", "return redis.call('ZUNIONSTORE',KEYS[2],'1',KEYS[1])", "2", "{t}z", "{t}d"],
+    )
+    .await;
+    assert_eq!(r, Reply::Int(1));
+}
+
+#[tokio::test]
+async fn no_suspend_scope_refuses_cross_shard_jobs_before_sending_them() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_d, e) = engine();
+    let (_, b) = keys_on_different_shards(&e);
+    let ran = Arc::new(AtomicBool::new(false));
+    let flag = ran.clone();
+    // The test thread is not a shard thread, so this run would go through the
+    // queue. Inside a no-suspend scope it must stay Pending WITHOUT sending.
+    {
+        let _scope = marekvs_engine::store::forbid_suspend();
+        let mut fut = Box::pin(e.store.run_key(b.as_bytes(), move |_| {
+            flag.store(true, Ordering::SeqCst);
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!ran.load(Ordering::SeqCst), "the job was sent before the refusal");
+    // Outside the scope the same call runs normally.
+    let flag = ran.clone();
+    e.store
+        .run_key(b.as_bytes(), move |_| flag.store(true, Ordering::SeqCst))
+        .await;
+    assert!(ran.load(Ordering::SeqCst));
 }

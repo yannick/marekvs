@@ -1166,6 +1166,56 @@ fn arg_reply(a: &Arg) -> Reply {
     Reply::Map(m)
 }
 
+/// Keys of a `movablekeys` command, whose positions depend on a `numkeys`
+/// argument (or, for XREAD, on where `STREAMS` sits) rather than on the
+/// first/last/step spec. Tolerant of malformed input: a `numkeys` that does
+/// not parse or overruns the arguments yields the keys that are present (the
+/// command itself rejects the call), so the script bridge can never be talked
+/// into skipping a key check by a count it did not understand.
+fn movable_keys<'a>(d: &CommandDoc, argv: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
+    // (index of the numkeys argument, destination key position, if any)
+    let (numkeys_at, dest): (usize, Option<usize>) = match d.name {
+        "sintercard" | "zunion" | "zinter" | "zdiff" | "zintercard" | "lmpop" | "zmpop" => {
+            (1, None)
+        }
+        "zunionstore" | "zinterstore" | "zdiffstore" => (2, Some(1)),
+        "blmpop" | "bzmpop" | "eval" | "evalsha" => (2, None),
+        "xread" => return xread_keys(argv),
+        _ => return Vec::new(),
+    };
+    let mut keys: Vec<&[u8]> = dest
+        .and_then(|i| argv.get(i))
+        .map(|k| vec![k.as_slice()])
+        .unwrap_or_default();
+    let first = numkeys_at + 1;
+    let n = argv
+        .get(numkeys_at)
+        .and_then(|b| std::str::from_utf8(b).ok()?.parse::<u64>().ok())
+        .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    let avail = argv.len().saturating_sub(first);
+    keys.extend(argv.iter().skip(first).take(n.min(avail)).map(Vec::as_slice));
+    keys
+}
+
+/// XREAD [COUNT n] [BLOCK ms] STREAMS key... id...: the first half of what
+/// follows STREAMS. Options are walked exactly like the command does, so a
+/// stream that happens to be named "STREAMS" is not mistaken for the keyword.
+fn xread_keys(argv: &[Vec<u8>]) -> Vec<&[u8]> {
+    let mut i = 1;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a.eq_ignore_ascii_case(b"COUNT") || a.eq_ignore_ascii_case(b"BLOCK") {
+            i += 2;
+        } else if a.eq_ignore_ascii_case(b"STREAMS") {
+            let tail = &argv[i + 1..];
+            return tail[..tail.len() / 2].iter().map(Vec::as_slice).collect();
+        } else {
+            break;
+        }
+    }
+    Vec::new()
+}
+
 /// Raw key extraction via the first/last/step spec — shared by
 /// COMMAND GETKEYS and the script bridge's declared-key enforcement.
 pub fn extract_keys<'a>(d: &CommandDoc, argv: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
@@ -1180,7 +1230,7 @@ pub fn extract_keys<'a>(d: &CommandDoc, argv: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
     }
 
     if d.first_key == 0 {
-        return Vec::new();
+        return movable_keys(d, argv);
     }
     let argc = argv.len() as i64;
     let last = if d.last_key < 0 {
@@ -1220,7 +1270,7 @@ pub fn getkeys(argv: &[Vec<u8>]) -> Reply {
     if !arity_ok {
         return Reply::err("ERR Invalid number of arguments specified for command");
     }
-    if d.first_key == 0 {
+    if d.first_key == 0 && !d.flags.contains(&"movablekeys") {
         return Reply::err("ERR The command has no key arguments");
     }
     let keys: Vec<_> = extract_keys(d, argv)

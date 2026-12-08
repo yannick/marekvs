@@ -432,12 +432,16 @@ fn bridge_call(engine: &Arc<Engine>, declared: &[Vec<u8>], argv: Vec<Vec<u8>>) -
         let reply = crate::cmd::dispatch(engine, &mut sess, &name, argv, &mut out).await;
         (reply, out)
     };
+    // Refuse cross-shard work before a job is sent, not after (see
+    // store::forbid_suspend): "suspended" must mean "nothing happened".
+    let _no_suspend = crate::store::forbid_suspend();
     match poll_once(fut) {
         Some((reply, out)) if out.is_empty() => reply,
         Some(_) => Reply::err("ERR command produced out-of-band output in script"),
         None => Reply::err(
             "ERR command suspended inside script (key on another shard, remote fetch, \
-             or blocking op) — co-locate keys with hash tags {...}",
+             or blocking op) — co-locate keys with hash tags {...}; the command \
+             did not run",
         ),
     }
 }
