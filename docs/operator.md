@@ -117,7 +117,7 @@ The controller reconciles on every CR or StatefulSet change and every 30 s
 ([`main.rs`](https://github.com/yannick/marekvs/blob/main/crates/marekvs-operator/src/main.rs)):
 
 1. **Apply children.** Server-side apply (field manager `marekvs-operator`) of
-   the headless + client Services, the PDB (`minAvailable = replicationFactor`),
+   the headless + client Services, the PDB (`maxUnavailable: 1`),
    and the StatefulSet. All children carry owner references — deleting the CR
    garbage-collects everything **except** PVCs, so data outlives the API object
    on purpose.
