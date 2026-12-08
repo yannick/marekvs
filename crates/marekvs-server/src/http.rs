@@ -24,7 +24,7 @@ pub async fn serve(
     cluster: Arc<Cluster>,
 ) -> anyhow::Result<()> {
     loop {
-        let (socket, _) = listener.accept().await?;
+        let (socket, _) = crate::client::accept_retry(&listener, "http").await;
         let engine = engine.clone();
         let cluster = cluster.clone();
         tokio::spawn(async move {

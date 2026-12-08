@@ -1,11 +1,11 @@
 //! marekvs-server — process wiring: config, storage, cluster, replication,
 //! RESP frontend (design/01 §Startup sequence).
 
+mod client;
 mod http;
 mod redisrepl;
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,12 +13,9 @@ use marekvs_cluster::{Cluster, ClusterConfig, NodePhase};
 use marekvs_engine::backup::restore::{self, RestoreMode};
 use marekvs_engine::backup::BackupConfig;
 use marekvs_engine::store::{Store, StoreConfig};
-use marekvs_engine::{Engine, Session};
+use marekvs_engine::Engine;
 use marekvs_repl::ReplEngine;
-use marekvs_resp::{ReplyBuf, RespParser, REPLY_RETAIN_BYTES};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::net::TcpListener;
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
@@ -542,25 +539,7 @@ async fn run(scratch: Option<std::path::PathBuf>) -> anyhow::Result<()> {
         .tcp_port
         .store(resp_addr.port(), std::sync::atomic::Ordering::Relaxed);
     tracing::info!(%resp_addr, "ready to serve");
-    let session_ids = Arc::new(AtomicU64::new(1));
-    loop {
-        let (socket, addr) = listener.accept().await?;
-        let engine = engine.clone();
-        let id = session_ids.fetch_add(1, Ordering::Relaxed);
-        tokio::spawn(async move {
-            engine
-                .clients
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            engine.metrics.connections_accepted_total.inc();
-            if let Err(e) = serve_client(engine.clone(), socket, id).await {
-                tracing::debug!(%addr, ?e, "client connection ended");
-            }
-            engine
-                .clients
-                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            engine.metrics.connections_closed_total.inc();
-        });
-    }
+    client::serve(listener, engine, client::ClientLimits::from_env()?).await
 }
 
 /// Point `TMPDIR` at `<data_dir>/tmp` (unless the operator set it) and clear
@@ -590,7 +569,6 @@ fn prepare_scratch_dir(data_dir: &std::path::Path) -> anyhow::Result<Option<std:
     Ok(Some(dir))
 }
 
-/// Batchable = parallel-safe data command (see `Engine::parallel_safe`).
 /// Close ondaDB cleanly before the process exits.
 ///
 /// **Both exit paths in this binary are `std::process::exit`, which runs no
@@ -647,157 +625,4 @@ async fn close_storage(engine: &Arc<Engine>) {
             "storage close exceeded its budget; exiting and leaving the WAL to replay"
         ),
     }
-}
-
-fn is_batchable(args: &[Vec<u8>]) -> bool {
-    let Some(name) = args.first() else {
-        return false;
-    };
-    // Uppercase without allocating for the common already-upper case.
-    if name.len() > 16 {
-        return false;
-    }
-    let mut upper = [0u8; 16];
-    for (i, b) in name.iter().enumerate() {
-        upper[i] = b.to_ascii_uppercase();
-    }
-    let Ok(name) = std::str::from_utf8(&upper[..name.len()]) else {
-        return false;
-    };
-    Engine::parallel_safe(name)
-}
-
-/// Write everything in `out` to the client and empty it, keeping its
-/// allocation for the next write unless it grew past `max_retain`.
-async fn write_reply(
-    engine: &Engine,
-    socket: &mut TcpStream,
-    out: &mut ReplyBuf,
-    max_retain: usize,
-) -> std::io::Result<()> {
-    engine
-        .metrics
-        .net_output_bytes_total
-        .inc_by(out.len() as u64);
-    socket.write_all(out.as_slice()).await?;
-    out.reset(max_retain);
-    Ok(())
-}
-
-async fn serve_client(engine: Arc<Engine>, mut socket: TcpStream, id: u64) -> anyhow::Result<()> {
-    socket.set_nodelay(true)?;
-    let (push_tx, mut push_rx) = mpsc::unbounded_channel();
-    let mut sess = Session::new(id, push_tx);
-    sess.authenticated = engine.requirepass.read().is_empty();
-    let mut parser = RespParser::new();
-    let mut out = ReplyBuf::new(false);
-    let mut buf = vec![0u8; 64 * 1024];
-
-    loop {
-        tokio::select! {
-            n = socket.read(&mut buf) => {
-                let n = n?;
-                if n == 0 {
-                    break;
-                }
-                engine.metrics.net_input_bytes_total.inc_by(n as u64);
-                parser.feed(&buf[..n]);
-                // Drain every complete command first so pipelined batches
-                // can fan out across shards instead of paying one serial
-                // shard round-trip each (the pipeline-16 gap in bench/).
-                let mut pending: std::collections::VecDeque<Vec<Vec<u8>>> =
-                    std::collections::VecDeque::new();
-                loop {
-                    match parser.next_command() {
-                        Ok(Some(args)) => pending.push_back(args),
-                        Ok(None) => break,
-                        Err(e) => {
-                            out.error(&format!("ERR Protocol error: {e:?}"));
-                            write_reply(&engine, &mut socket, &mut out, REPLY_RETAIN_BYTES).await?;
-                            return Ok(());
-                        }
-                    }
-                }
-                while let Some(args) = pending.pop_front() {
-                    out.resp3 = sess.resp3;
-                    let batchable = sess.authenticated
-                        && sess.multi.is_none()
-                        && sess.sub_count() == 0
-                        && !pending.is_empty()
-                        && is_batchable(&args);
-                    if !batchable {
-                        engine.dispatch(&mut sess, args, &mut out).await;
-                        if sess.should_close {
-                            write_reply(&engine, &mut socket, &mut out, REPLY_RETAIN_BYTES).await?;
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    // Greedy batch: consecutive parallel-safe commands whose
-                    // argument sets are pairwise disjoint (same-key commands
-                    // stay ordered by cutting the batch — per-key ordering
-                    // and read-your-writes are preserved).
-                    let mut batch = vec![args];
-                    let mut seen: std::collections::HashSet<Vec<u8>> =
-                        batch[0][1..].iter().cloned().collect();
-                    while let Some(next) = pending.front() {
-                        if !is_batchable(next)
-                            || next[1..].iter().any(|a| seen.contains(a))
-                        {
-                            break;
-                        }
-                        seen.extend(next[1..].iter().cloned());
-                        batch.push(pending.pop_front().unwrap());
-                    }
-                    if batch.len() == 1 {
-                        engine.dispatch(&mut sess, batch.pop().unwrap(), &mut out).await;
-                        continue;
-                    }
-                    let mut tasks = tokio::task::JoinSet::new();
-                    for (i, cmd) in batch.into_iter().enumerate() {
-                        let engine = engine.clone();
-                        let resp3 = sess.resp3;
-                        tasks.spawn(async move { (i, engine.dispatch_data(resp3, cmd).await) });
-                    }
-                    let mut replies: Vec<Option<Vec<u8>>> = Vec::new();
-                    while let Some(Ok((i, bytes))) = tasks.join_next().await {
-                        if replies.len() <= i {
-                            replies.resize(i + 1, None);
-                        }
-                        replies[i] = Some(bytes);
-                    }
-                    for r in replies.into_iter().flatten() {
-                        out.extend_raw(&r);
-                    }
-                }
-                if !out.is_empty() {
-                    write_reply(&engine, &mut socket, &mut out, REPLY_RETAIN_BYTES).await?;
-                }
-            }
-            Some(msg) = push_rx.recv() => {
-                // Built per message and not retained: most connections never
-                // subscribe, and an idle one should not pin a second buffer.
-                let mut push = ReplyBuf::new(sess.resp3);
-                match &msg.pattern {
-                    None => {
-                        push.push(3);
-                        push.bulk_str("message");
-                        push.bulk(&msg.channel);
-                        push.bulk(&msg.payload);
-                    }
-                    Some(pat) => {
-                        push.push(4);
-                        push.bulk_str("pmessage");
-                        push.bulk(pat);
-                        push.bulk(&msg.channel);
-                        push.bulk(&msg.payload);
-                    }
-                }
-                write_reply(&engine, &mut socket, &mut push, 0).await?;
-            }
-        }
-    }
-
-    engine.pubsub.drop_session(sess.id, &sess.subs, &sess.psubs);
-    Ok(())
 }
