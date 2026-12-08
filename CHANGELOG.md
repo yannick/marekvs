@@ -23,7 +23,8 @@ dependency upgrades. ondaDB 0.23.1 → 0.23.4, with no on-disk format change.
   `FRAGMENT`). Until every node runs this version, sending such a message to
   an older peer fails at the sender.
 - **Kubernetes:** the PodDisruptionBudget is now `maxUnavailable: 1`
-  (previously `minAvailable` = replication factor). Re-apply `k8s/pdb.yaml`.
+  (previously `minAvailable` = replication factor, which let a drain evict
+  all but RF pods at once). Re-apply `k8s/pdb.yaml`.
 - **New client limits apply by default:**
   - `MAREKVS_MAXCLIENTS`: 10000
   - `MAREKVS_CLIENT_QUERY_BUFFER_LIMIT`: 1 GiB
@@ -60,11 +61,16 @@ dependency upgrades. ondaDB 0.23.1 → 0.23.4, with no on-disk format change.
   records or 1 MiB. Each stream is pinned to one connection, and streams and
   seed-sync run off the anti-entropy lane.
 - **Operator:**
-  - Scale-down, rollouts and PVC reclaim wait for a complete, converged
-    cluster, with a 60 s cooldown and a 5-minute PVC reclaim grace.
+  - A scale-down step waits until the StatefulSet has converged and every
+    pod's member count equals the replica count, with a 60 s cooldown. PVC
+    reclaim also waits 5 minutes after the last step.
   - Lease expiry is judged on the local monotonic clock.
-- `SET`, `MSET` and `SETEX` replace a key of any type, and
-  `NX`/`XX`/`MSETNX` see keys of every type, as in Redis.
+- `SET NX`/`XX` and `MSETNX` see keys of every type, as in Redis. The forms
+  that read the key (`NX`, `XX`, `KEEPTTL`, `MSETNX`) delete the collection
+  they replace. Plain `SET`, `SETEX` and `MSET` still only hide one, and
+  `DEL`/`GETDEL` of that string now delete the hidden collection too.
+- A TTL of 0 or below is an error for `SET`, `SETEX`, `PSETEX`, `GETEX` and
+  `PROTO.SET`; `EXAT 0` used to mean no TTL.
 - **Dependencies:**
   - Upgraded: mlua 0.12, chitchat 0.14, protox 0.10, pulldown-cmark 0.13,
     toml 1.
@@ -99,8 +105,9 @@ dependency upgrades. ondaDB 0.23.1 → 0.23.4, with no on-disk format change.
 - `AUTH`/`HELLO AUTH` compare passwords in constant time.
 - **Cluster and replication:**
   - The membership view keeps only the newest generation of a node.
-  - A large value could exceed the mesh frame limit and break the
-    connection.
+  - A value over about 8 MiB never replicated, and a bootstrap chunk over
+    8 MiB was dropped while the partition was marked complete.
+  - A failed command in a pipeline could shift the replies after it.
   - The `REPLICAOF` snapshot copy is consistent with the live stream.
 - **Operator:** status patches can clear optional fields; the metrics
   parser handles NaN and braces in label values.
