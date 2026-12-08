@@ -109,6 +109,11 @@ dependency upgrades. ondaDB 0.23.1 → 0.23.4, with no on-disk format change.
     8 MiB was dropped while the partition was marked complete.
   - A failed command in a pipeline could shift the replies after it.
   - The `REPLICAOF` snapshot copy is consistent with the live stream.
+  - After a node was paused past the mesh idle timeout (SIGSTOP, a VM
+    pause), one of the connections its peer had abandoned in the meantime
+    could take over and then drop the link. The node's writes then reached
+    that peer only through anti-entropy. A connection that replaces another
+    now closes it, so both sides reconnect cleanly. This predates 0.5.0.
 - **Operator:** status patches can clear optional fields; the metrics
   parser handles NaN and braces in label values.
 
