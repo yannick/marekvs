@@ -230,7 +230,7 @@ fn build_lua() -> mlua::Result<Lua> {
     )?;
     cjson.set(
         "decode",
-        lua.create_function(|lua, s: mlua::String| {
+        lua.create_function(|lua, s: mlua::LuaString| {
             let json: serde_json::Value =
                 serde_json::from_slice(&s.as_bytes()).map_err(mlua::Error::external)?;
             lua.to_value(&json)
@@ -347,7 +347,7 @@ fn execute(engine: &Arc<Engine>, lua: &Lua, run: ScriptRun) -> Reply {
         )?;
         redis.set(
             "sha1hex",
-            lua.create_function(|_, s: mlua::String| Ok(sha1_hex(&s.as_bytes())))?,
+            lua.create_function(|_, s: mlua::LuaString| Ok(sha1_hex(&s.as_bytes())))?,
         )?;
         // Effects replication is inherent; scripts calling this expect true.
         redis.set("replicate_commands", lua.create_function(|_, ()| Ok(true))?)?;
@@ -371,7 +371,7 @@ fn execute(engine: &Arc<Engine>, lua: &Lua, run: ScriptRun) -> Reply {
 
     // Instruction-budget hook: abort when the wall deadline passes.
     let deadline = Instant::now() + time_limit(engine);
-    lua.set_hook(
+    if let Err(e) = lua.set_hook(
         mlua::HookTriggers::new().every_nth_instruction(10_000),
         move |_lua, _debug| {
             if Instant::now() >= deadline {
@@ -382,7 +382,9 @@ fn execute(engine: &Arc<Engine>, lua: &Lua, run: ScriptRun) -> Reply {
                 Ok(VmState::Continue)
             }
         },
-    );
+    ) {
+        return Reply::err(format!("ERR script setup: {e}"));
+    }
 
     let result = lua
         .load(run.source.as_str())
