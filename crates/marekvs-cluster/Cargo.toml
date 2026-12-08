@@ -13,4 +13,3 @@ xxhash-rust.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
-serde.workspace = true

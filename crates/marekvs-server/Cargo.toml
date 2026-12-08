@@ -18,7 +18,6 @@ s3 = ["marekvs-engine/s3"]
 [dependencies]
 marekvs-core.workspace = true
 marekvs-resp.workspace = true
-marekvs-proto.workspace = true
 marekvs-engine.workspace = true
 marekvs-cluster.workspace = true
 marekvs-repl.workspace = true

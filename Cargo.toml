@@ -48,7 +48,7 @@ serde_json_path = "0.7"
 prost = "0.14"
 prost-types = "0.14"
 prost-reflect = { version = "0.16", features = ["serde"] }
-protox = "0.9"
+protox = "0.10"
 
 marekvs-diff = { path = "crates/marekvs-diff" }
 marekvs-core = { path = "crates/marekvs-core" }
