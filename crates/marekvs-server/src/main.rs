@@ -4,6 +4,8 @@
 mod client;
 mod http;
 mod redisrepl;
+#[cfg(test)]
+mod testutil;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

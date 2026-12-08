@@ -460,34 +460,8 @@ async fn serve_client(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use marekvs_engine::store::{Store, StoreConfig};
+    use crate::testutil::test_engine;
     use tokio::io::AsyncReadExt;
-
-    struct TestDir(std::path::PathBuf);
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn test_engine(tag: &str) -> (Arc<Engine>, TestDir) {
-        let dir = std::env::temp_dir().join(format!(
-            "marekvs-client-test-{tag}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let store = Store::open(&StoreConfig {
-            data_dir: dir.to_string_lossy().into_owned(),
-            node_id: 7,
-            shard_threads: 2,
-            ..StoreConfig::default()
-        })
-        .unwrap();
-        (Engine::new(store), TestDir(dir))
-    }
 
     async fn start(engine: Arc<Engine>, limits: ClientLimits) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
