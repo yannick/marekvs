@@ -177,3 +177,55 @@ async fn absolute_deadline_zero_never_means_persist() {
     assert!((99..=100).contains(&ttl), "ttl {ttl}");
     assert_eq!(int(cmd(&e, &["EXPIRE", "a", "50"]).await), 1);
 }
+
+// ---- 9: EXPIRE NX/XX/GT/LT -------------------------------------------------
+
+#[tokio::test]
+async fn expire_honours_nx_xx_gt_lt() {
+    let (_d, e) = engine();
+    // missing key
+    assert_eq!(int(cmd(&e, &["EXPIRE", "nokey", "10", "NX"]).await), 0);
+
+    cmd(&e, &["SET", "k", "v"]).await;
+    // no TTL: XX fails, GT fails (no TTL == infinite), LT and NX pass.
+    assert_eq!(int(cmd(&e, &["EXPIRE", "k", "100", "XX"]).await), 0);
+    assert_eq!(int(cmd(&e, &["EXPIRE", "k", "100", "GT"]).await), 0);
+    assert_eq!(int(cmd(&e, &["TTL", "k"]).await), -1);
+    assert_eq!(int(cmd(&e, &["EXPIRE", "k", "100", "NX"]).await), 1);
+    // now has a TTL: NX fails.
+    assert_eq!(int(cmd(&e, &["EXPIRE", "k", "200", "NX"]).await), 0);
+    assert_eq!(int(cmd(&e, &["EXPIRE", "k", "200", "GT"]).await), 1);
+    assert_eq!(int(cmd(&e, &["EXPIRE", "k", "150", "GT"]).await), 0);
+    assert_eq!(int(cmd(&e, &["EXPIRE", "k", "150", "LT"]).await), 1);
+    assert_eq!(int(cmd(&e, &["EXPIRE", "k", "300", "LT"]).await), 0);
+    assert_eq!(int(cmd(&e, &["PEXPIRE", "k", "100000", "XX"]).await), 1);
+    let ttl = int(cmd(&e, &["TTL", "k"]).await);
+    assert!((99..=100).contains(&ttl), "ttl {ttl}");
+    // LT on a key without TTL sets it.
+    cmd(&e, &["SET", "j", "v"]).await;
+    assert_eq!(int(cmd(&e, &["EXPIRE", "j", "50", "LT"]).await), 1);
+    // Combined options: GT + XX is fine.
+    assert_eq!(int(cmd(&e, &["EXPIRE", "j", "80", "XX", "GT"]).await), 1);
+    // A passing condition with a past time deletes the key.
+    assert_eq!(int(cmd(&e, &["EXPIREAT", "j", "1", "XX"]).await), 1);
+    assert_eq!(int(cmd(&e, &["EXISTS", "j"]).await), 0);
+    // A failing condition does not delete, even with a past time.
+    assert_eq!(int(cmd(&e, &["EXPIREAT", "k", "1", "NX"]).await), 0);
+    assert_eq!(int(cmd(&e, &["EXISTS", "k"]).await), 1);
+
+    // Errors.
+    let nx_msg = "ERR NX and XX, GT or LT options at the same time are not compatible";
+    assert_eq!(err(cmd(&e, &["EXPIRE", "k", "10", "NX", "XX"]).await), nx_msg);
+    assert_eq!(err(cmd(&e, &["EXPIRE", "k", "10", "NX", "GT"]).await), nx_msg);
+    assert_eq!(err(cmd(&e, &["EXPIRE", "k", "10", "LT", "NX"]).await), nx_msg);
+    assert_eq!(
+        err(cmd(&e, &["EXPIRE", "k", "10", "GT", "LT"]).await),
+        "ERR GT and LT options at the same time are not compatible"
+    );
+    assert_eq!(
+        err(cmd(&e, &["EXPIRE", "k", "10", "BOGUS"]).await),
+        "ERR Unsupported option BOGUS"
+    );
+    // Errors leave the TTL untouched.
+    assert!(int(cmd(&e, &["TTL", "k"]).await) > 0);
+}

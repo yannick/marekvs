@@ -363,13 +363,77 @@ fn expire_name(mult: u64, absolute: bool) -> &'static str {
     }
 }
 
+/// The NX/XX/GT/LT options of EXPIRE & co. (Redis 7). `NX` excludes the
+/// others; `GT` and `LT` exclude each other; `XX` combines with `GT`/`LT`.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct ExpireCond {
+    nx: bool,
+    xx: bool,
+    gt: bool,
+    lt: bool,
+}
+
+impl ExpireCond {
+    /// Whether moving a key from `current` (0 = no TTL = infinite) to
+    /// `new` (an absolute deadline) is permitted.
+    fn allows(self, current: u64, new: u64) -> bool {
+        let has_ttl = current != 0;
+        if (self.nx && has_ttl) || (self.xx && !has_ttl) {
+            return false;
+        }
+        // No TTL is an infinite one: nothing is greater, everything is less.
+        if self.gt && (!has_ttl || new <= current) {
+            return false;
+        }
+        if self.lt && has_ttl && new >= current {
+            return false;
+        }
+        true
+    }
+}
+
+fn parse_expire_conditions(opts: &[Vec<u8>]) -> Result<ExpireCond, Reply> {
+    let mut c = ExpireCond::default();
+    for o in opts {
+        if eq_ignore_case(o, "NX") {
+            c.nx = true;
+        } else if eq_ignore_case(o, "XX") {
+            c.xx = true;
+        } else if eq_ignore_case(o, "GT") {
+            c.gt = true;
+        } else if eq_ignore_case(o, "LT") {
+            c.lt = true;
+        } else {
+            return Err(Reply::Err(format!(
+                "ERR Unsupported option {}",
+                String::from_utf8_lossy(o)
+            )));
+        }
+    }
+    if c.nx && (c.xx || c.gt || c.lt) {
+        return Err(Reply::err(
+            "ERR NX and XX, GT or LT options at the same time are not compatible",
+        ));
+    }
+    if c.gt && c.lt {
+        return Err(Reply::err(
+            "ERR GT and LT options at the same time are not compatible",
+        ));
+    }
+    Ok(c)
+}
+
 pub async fn expire(engine: &Arc<Engine>, args: &[Vec<u8>], mult: u64, absolute: bool) -> Reply {
     if let Err(reply) = crate::cmd::diff::keys::guard(args.get(1).map(Vec::as_slice)) {
         return reply;
     }
     if args.len() < 3 {
-        return Reply::wrong_args("expire");
+        return Reply::wrong_args(expire_name(mult, absolute));
     }
+    let cond = match parse_expire_conditions(&args[3..]) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     let Some(n) = parse_i64(&args[2]) else {
         return Reply::not_int();
     };
@@ -388,6 +452,16 @@ pub async fn expire(engine: &Arc<Engine>, args: &[Vec<u8>], mult: u64, absolute:
             // are foldable only by their issuers (design/13). DEL works.
             if key_type(ctx, &key) == Some(head::CTYPE_BUDGET) {
                 return Reply::err("ERR EXPIRE is not supported for budget keys (use DEL)");
+            }
+            // Redis 7: NX/XX/GT/LT compare against the current TTL, where a
+            // key without one counts as infinite. A missing key is always 0.
+            if cond != ExpireCond::default() {
+                let Some(env) = ttl_envelope(ctx, &key) else {
+                    return Reply::Int(0);
+                };
+                if !cond.allows(env.ttl_deadline_ms, deadline) {
+                    return Reply::Int(0);
+                }
             }
             if deadline <= now_ms() {
                 return Reply::Int(if del_key(ctx, &key) { 1 } else { 0 });
