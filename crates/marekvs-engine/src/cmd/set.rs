@@ -358,18 +358,11 @@ pub async fn sscan(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("sscan");
     }
     let key = args[1].clone();
-    let mut pattern: Option<Vec<u8>> = None;
-    let mut i = 3;
-    while i < args.len() {
-        if eq_ignore_case(&args[i], "MATCH") {
-            pattern = args.get(i + 1).cloned();
-            i += 2;
-        } else if eq_ignore_case(&args[i], "COUNT") {
-            i += 2;
-        } else {
-            return Reply::syntax();
-        }
-    }
+    let crate::cmd::ScanOpts { pattern, .. } =
+        match crate::cmd::parse_scan_opts(args, false) {
+            Ok(o) => o,
+            Err(r) => return r,
+        };
     engine.ensure_local(&key).await;
     engine
         .store

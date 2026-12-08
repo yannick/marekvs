@@ -482,6 +482,51 @@ pub fn set_ttl_deadline(n: i64, mult: u64, absolute: bool, now: u64) -> Option<u
     expire_deadline(n, mult, absolute, now)
 }
 
+/// Validated options of HSCAN / SSCAN / ZSCAN: `key cursor [MATCH p]
+/// [COUNT n] [NOVALUES]`.
+pub struct ScanOpts {
+    pub pattern: Option<Vec<u8>>,
+    pub novalues: bool,
+}
+
+/// Parse the tail of a collection scan. The cursor must be an unsigned
+/// integer (`ERR invalid cursor`), COUNT a positive integer (`ERR value is not
+/// an integer or out of range` / `ERR syntax error`), MATCH and COUNT need
+/// their argument, and NOVALUES is only accepted when `allow_novalues`.
+///
+/// These scans are single-pass by design (design/03, v1): every call returns
+/// the whole collection with cursor 0, so COUNT is validated as the hint it is
+/// in Redis but does not page.
+pub fn parse_scan_opts(args: &[Vec<u8>], allow_novalues: bool) -> Result<ScanOpts, Reply> {
+    if parse_u64(&args[2]).is_none() {
+        return Err(Reply::err("ERR invalid cursor"));
+    }
+    let mut o = ScanOpts {
+        pattern: None,
+        novalues: false,
+    };
+    let mut i = 3;
+    while i < args.len() {
+        if eq_ignore_case(&args[i], "MATCH") {
+            o.pattern = Some(args.get(i + 1).ok_or_else(Reply::syntax)?.clone());
+            i += 2;
+        } else if eq_ignore_case(&args[i], "COUNT") {
+            let n = parse_i64(args.get(i + 1).ok_or_else(Reply::syntax)?)
+                .ok_or_else(Reply::not_int)?;
+            if n < 1 {
+                return Err(Reply::syntax());
+            }
+            i += 2;
+        } else if allow_novalues && eq_ignore_case(&args[i], "NOVALUES") {
+            o.novalues = true;
+            i += 1;
+        } else {
+            return Err(Reply::syntax());
+        }
+    }
+    Ok(o)
+}
+
 /// Constant-time byte-string equality for secrets (AUTH passwords).
 ///
 /// `==` on slices returns at the first differing byte, which lets a remote

@@ -659,3 +659,99 @@ async fn auth_and_hello_auth_accept_exactly_the_password() {
     assert!(err(r).starts_with("WRONGPASS"));
     assert!(!authed);
 }
+
+// ---- 18: lower-priority items -------------------------------------------------------
+
+#[tokio::test]
+async fn zrange_limit_with_negative_offset_is_empty() {
+    let (_d, e) = engine();
+    cmd(&e, &["ZADD", "z", "1", "a", "2", "b", "3", "c"]).await;
+    for args in [
+        vec!["ZRANGE", "z", "-inf", "+inf", "BYSCORE", "LIMIT", "-1", "10"],
+        vec!["ZRANGE", "z", "-", "+", "BYLEX", "LIMIT", "-1", "10"],
+        vec!["ZRANGEBYSCORE", "z", "-inf", "+inf", "LIMIT", "-1", "10"],
+        vec!["ZREVRANGEBYSCORE", "z", "+inf", "-inf", "LIMIT", "-1", "10"],
+        vec!["ZRANGEBYLEX", "z", "-", "+", "LIMIT", "-1", "10"],
+    ] {
+        assert_eq!(arr_len(cmd(&e, &args).await), 0, "{args:?}");
+    }
+    // Offset 0 and a negative COUNT (= all) still work.
+    assert_eq!(
+        arr_len(cmd(&e, &["ZRANGE", "z", "-inf", "+inf", "BYSCORE", "LIMIT", "1", "-1"]).await),
+        2
+    );
+}
+
+#[tokio::test]
+async fn xread_rejects_invalid_ids() {
+    let (_d, e) = engine();
+    cmd(&e, &["XADD", "s", "1-1", "f", "v"]).await;
+    let bad = "ERR Invalid stream ID specified as stream command argument";
+    assert_eq!(err(cmd(&e, &["XREAD", "STREAMS", "s", "garbage"]).await), bad);
+    assert_eq!(err(cmd(&e, &["XREAD", "STREAMS", "s", "1-x"]).await), bad);
+    // Validated before anything is read: a good stream before a bad id still errors.
+    assert_eq!(err(cmd(&e, &["XREAD", "STREAMS", "s", "s", "0", "nope"]).await), bad);
+    assert_eq!(arr_len(cmd(&e, &["XREAD", "STREAMS", "s", "0"]).await), 1);
+    assert_eq!(cmd(&e, &["XREAD", "STREAMS", "s", "$"]).await, Reply::NullArray);
+}
+
+#[tokio::test]
+async fn scan_family_validates_count_and_match() {
+    let (_d, e) = engine();
+    cmd(&e, &["HSET", "h", "a", "1", "b", "2"]).await;
+    cmd(&e, &["SADD", "s", "a", "b"]).await;
+    cmd(&e, &["ZADD", "z", "1", "a", "2", "b"]).await;
+    for k in ["HSCAN", "SSCAN", "ZSCAN"] {
+        let key = k[..1].to_lowercase();
+        assert_eq!(
+            err(cmd(&e, &[k, &key, "0", "COUNT", "x"]).await),
+            "ERR value is not an integer or out of range",
+            "{k}"
+        );
+        assert_eq!(err(cmd(&e, &[k, &key, "0", "COUNT", "0"]).await), "ERR syntax error", "{k}");
+        assert_eq!(err(cmd(&e, &[k, &key, "0", "COUNT"]).await), "ERR syntax error", "{k}");
+        assert_eq!(err(cmd(&e, &[k, &key, "0", "MATCH"]).await), "ERR syntax error", "{k}");
+        assert_eq!(
+            err(cmd(&e, &[k, &key, "x"]).await),
+            "ERR invalid cursor",
+            "{k}"
+        );
+        // A valid COUNT is only a hint: one pass returns everything, cursor 0.
+        match cmd(&e, &[k, &key, "0", "COUNT", "1"]).await {
+            Reply::Array(v) => {
+                assert_eq!(v[0], Reply::Bulk(b"0".to_vec()), "{k}");
+                assert_eq!(arr_len(v[1].clone()), if k == "SSCAN" { 2 } else { 4 }, "{k}");
+            }
+            other => panic!("{k}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn getex_keeps_a_counter_a_counter() {
+    use marekvs_core::envelope::{Envelope, RecordType};
+    let (_d, e) = engine();
+    cmd(&e, &["INCRBY", "c", "5"]).await;
+    assert_eq!(cmd(&e, &["GETEX", "c", "EX", "100"]).await, Reply::Bulk(b"5".to_vec()));
+    let ttl = int(cmd(&e, &["TTL", "c"]).await);
+    assert!((99..=100).contains(&ttl), "ttl {ttl}");
+    let rtype = e
+        .store
+        .run_key(b"c", |ctx| {
+            marekvs_engine::store::get_raw(ctx, &marekvs_core::ikey::string_key(b"c"))
+                .and_then(|raw| Envelope::decode(&raw).map(|(env, _)| env.rtype()))
+        })
+        .await;
+    assert_eq!(rtype, Some(RecordType::Counter), "GETEX flattened the PN counter");
+    // And PERSIST too; the value and further increments are intact.
+    assert_eq!(cmd(&e, &["GETEX", "c", "PERSIST"]).await, Reply::Bulk(b"5".to_vec()));
+    assert_eq!(int(cmd(&e, &["TTL", "c"]).await), -1);
+    assert_eq!(int(cmd(&e, &["INCR", "c"]).await), 6);
+    // Plain strings are unaffected.
+    cmd(&e, &["SET", "p", "v"]).await;
+    assert_eq!(cmd(&e, &["GETEX", "p", "PX", "50000"]).await, Reply::Bulk(b"v".to_vec()));
+    assert!(int(cmd(&e, &["PTTL", "p"]).await) > 0);
+    // GETEX on a missing key replies nil and creates nothing.
+    assert_eq!(cmd(&e, &["GETEX", "nokey", "EX", "10"]).await, Reply::Null);
+    assert_eq!(int(cmd(&e, &["EXISTS", "nokey"]).await), 0);
+}

@@ -324,7 +324,10 @@ fn apply_limit(v: Vec<(f64, Vec<u8>)>, limit: Option<(i64, i64)>) -> Vec<(f64, V
     match limit {
         None => v,
         Some((off, cnt)) => {
-            let off = off.max(0) as usize;
+            // Redis: a negative offset selects nothing.
+            let Ok(off) = usize::try_from(off) else {
+                return Vec::new();
+            };
             if off >= v.len() {
                 return Vec::new();
             }
@@ -1649,18 +1652,11 @@ pub async fn zscan(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("zscan");
     }
     let key = args[1].clone();
-    let mut pattern: Option<Vec<u8>> = None;
-    let mut i = 3;
-    while i < args.len() {
-        if eq_ignore_case(&args[i], "MATCH") {
-            pattern = args.get(i + 1).cloned();
-            i += 2;
-        } else if eq_ignore_case(&args[i], "COUNT") {
-            i += 2;
-        } else {
-            return Reply::syntax();
-        }
-    }
+    let crate::cmd::ScanOpts { pattern, .. } =
+        match crate::cmd::parse_scan_opts(args, false) {
+            Ok(o) => o,
+            Err(r) => return r,
+        };
     engine.ensure_local(&key).await;
     engine
         .store
