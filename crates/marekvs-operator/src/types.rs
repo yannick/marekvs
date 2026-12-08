@@ -400,8 +400,8 @@ mod tests {
     #[test]
     fn example_cluster_parses() {
         let raw = include_str!("../../../k8s/operator/example-cluster.yaml");
-        let doc: serde_yaml::Value = serde_yaml::from_str(raw).unwrap();
-        let spec: MarekvsClusterSpec = serde_yaml::from_value(doc["spec"].clone()).unwrap();
+        let doc: serde_json::Value = serde_saphyr::from_str(raw).unwrap();
+        let spec: MarekvsClusterSpec = serde_json::from_value(doc["spec"].clone()).unwrap();
         assert_eq!(spec.replication_factor, 2);
         let a = spec.autoscale.expect("example demonstrates autoscaling");
         assert_eq!((a.min_nodes, a.max_nodes), (3, 8));

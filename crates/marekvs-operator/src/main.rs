@@ -542,7 +542,7 @@ fn error_policy(_cr: Arc<MarekvsCluster>, err: &Error, _ctx: Arc<Ctx>) -> Action
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("crd") {
-        print!("{}", serde_yaml::to_string(&MarekvsCluster::crd())?);
+        print!("{}", serde_saphyr::to_string(&MarekvsCluster::crd())?);
         return Ok(());
     }
     tracing_subscriber::fmt()
