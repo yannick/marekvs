@@ -32,8 +32,9 @@ use kube::{Client, CustomResourceExt, ResourceExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use scale::{
-    autoscale_target, next_replicas, ops_rate, rollout_step, BlockReason, Observed, Rollout,
-    RolloutObserved, Step,
+    autoscale_target, gate_underreplicated, may_reclaim, membership_converged, next_replicas,
+    ops_rate, retired_ordinal, rollout_step, sts_converged, BlockReason, Observed, ReclaimObserved,
+    Rollout, RolloutObserved, Step, StsObserved,
 };
 use types::{Condition, MarekvsCluster, MarekvsClusterStatus};
 
@@ -50,6 +51,19 @@ struct Ctx {
     client: Client,
 }
 
+/// Upper bound on a scraped response (the real body is a few tens of KiB).
+const MAX_METRICS_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The body of a `200` response; `None` for any other status or a response
+/// without a header terminator. A 503 error page must not count as a scrape.
+fn parse_http_body(resp: &str) -> Option<&str> {
+    let (head, body) = resp.split_once("\r\n\r\n")?;
+    let status = head.lines().next()?;
+    let mut parts = status.split_whitespace();
+    let proto = parts.next()?;
+    (proto.starts_with("HTTP/") && parts.next() == Some("200")).then_some(body)
+}
+
 /// Plain HTTP GET against a pod IP (the image is scratch; the metrics
 /// endpoint speaks minimal HTTP/1.1 — no TLS, no client library needed).
 async fn fetch_metrics(ip: &str, port: u16) -> Option<String> {
@@ -61,10 +75,13 @@ async fn fetch_metrics(ip: &str, port: u16) -> Option<String> {
         .await
         .ok()?;
         let mut buf = Vec::with_capacity(64 * 1024);
-        s.read_to_end(&mut buf).await.ok()?;
-        let text = String::from_utf8_lossy(&buf);
-        text.split_once("\r\n\r\n")
-            .map(|(_, body)| body.to_string())
+        // Bounded: a misbehaving endpoint must not exhaust operator memory.
+        (&mut s)
+            .take(MAX_METRICS_BYTES)
+            .read_to_end(&mut buf)
+            .await
+            .ok()?;
+        parse_http_body(&String::from_utf8_lossy(&buf)).map(str::to_string)
     };
     tokio::time::timeout(Duration::from_secs(3), fut)
         .await
@@ -73,9 +90,10 @@ async fn fetch_metrics(ip: &str, port: u16) -> Option<String> {
 
 struct ClusterMetrics {
     ops_total: Option<f64>,
-    /// Worst (max) underreplicated count across responding nodes; None when
-    /// no node responded at all.
-    underreplicated: Option<i64>,
+    /// Per scraped pod: `marekvs_cluster_underreplicated_partitions`.
+    under_samples: Vec<Option<i64>>,
+    /// Per scraped pod: `marekvs_cluster_members` (its gossip view size).
+    member_samples: Vec<Option<i64>>,
     scraped: usize,
     /// Pods that were eligible to scrape (have an IP). `scraped` out of this
     /// many answered — the difference is what the MetricsAvailable condition
@@ -100,7 +118,8 @@ async fn scrape(client: &Client, cr: &MarekvsCluster) -> ClusterMetrics {
             tracing::warn!(%e, "listing pods for metrics scrape failed");
             return ClusterMetrics {
                 ops_total: None,
-                underreplicated: None,
+                under_samples: Vec::new(),
+                member_samples: Vec::new(),
                 scraped: 0,
                 eligible: 0,
                 list_error: Some(e.to_string()),
@@ -110,12 +129,18 @@ async fn scrape(client: &Client, cr: &MarekvsCluster) -> ClusterMetrics {
     };
     let mut ops = 0.0;
     let mut got_ops = false;
-    let mut under: Option<i64> = None;
+    let mut under_samples = Vec::new();
+    let mut member_samples = Vec::new();
     let mut scraped = 0;
     let mut eligible = 0;
     let mut backup_last_success = Vec::new();
     for pod in &list.items {
         let Some(ip) = pod.status.as_ref().and_then(|s| s.pod_ip.clone()) else {
+            // A terminating pod that lost its IP still holds data and a
+            // membership slot until it is gone: it must block, not vanish.
+            if pod.metadata.deletion_timestamp.is_some() {
+                eligible += 1;
+            }
             continue;
         };
         eligible += 1;
@@ -127,9 +152,11 @@ async fn scrape(client: &Client, cr: &MarekvsCluster) -> ClusterMetrics {
             ops += v;
             got_ops = true;
         }
-        if let Some(u) = promtext::gauge(&body, "marekvs_cluster_underreplicated_partitions") {
-            under = Some(under.unwrap_or(0).max(u));
-        }
+        under_samples.push(promtext::gauge(
+            &body,
+            "marekvs_cluster_underreplicated_partitions",
+        ));
+        member_samples.push(promtext::gauge(&body, "marekvs_cluster_members"));
         backup_last_success.push((
             pod.name_any(),
             promtext::gauge(&body, "marekvs_backup_last_success_timestamp_seconds"),
@@ -137,7 +164,8 @@ async fn scrape(client: &Client, cr: &MarekvsCluster) -> ClusterMetrics {
     }
     ClusterMetrics {
         ops_total: got_ops.then_some(ops),
-        underreplicated: under,
+        under_samples,
+        member_samples,
         scraped,
         eligible,
         list_error: None,
@@ -261,6 +289,27 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
         .unwrap_or(0);
 
     let m = scrape(client, &cr).await;
+    // The safety gate: every pod that should exist must have answered (see
+    // `gate_underreplicated`). A partial scrape is "unknown", never "0".
+    let underreplicated = gate_underreplicated(current, m.eligible, m.scraped, &m.under_samples);
+    let sts_ok = existing.as_ref().is_some_and(|s| {
+        let st = s.status.as_ref();
+        sts_converged(&StsObserved {
+            generation: s.metadata.generation,
+            observed_generation: st.and_then(|x| x.observed_generation),
+            spec_replicas: current,
+            status_replicas: st.map_or(0, |x| x.replicas),
+            ready_replicas: ready,
+            revision_pending: match st {
+                Some(x) => match (&x.update_revision, &x.current_revision) {
+                    (Some(u), Some(c)) => u != c,
+                    _ => true,
+                },
+                None => true,
+            },
+        })
+    });
+    let members_ok = membership_converged(current, m.eligible, m.scraped, &m.member_samples);
     let now = now_epoch();
     let prev = cr.status.clone().unwrap_or_default();
     let rate = match m.ops_total {
@@ -271,10 +320,12 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
     let obs = Observed {
         current,
         ready,
-        underreplicated: m.underreplicated,
+        underreplicated,
         ops_per_second: rate,
         now_epoch: now,
         last_scale_epoch: prev.last_scale_epoch,
+        sts_converged: sts_ok,
+        membership_converged: members_ok,
     };
 
     // ── decide ───────────────────────────────────────────────────────────
@@ -310,14 +361,24 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
             let msg = match why {
                 BlockReason::Underreplicated => format!(
                     "scale-down to {target} deferred: {} partitions under-replicated",
-                    m.underreplicated.unwrap_or(-1)
+                    underreplicated.unwrap_or(-1)
                 ),
                 BlockReason::NotAllReady => {
                     format!("scale-down to {target} deferred: {ready}/{current} pods ready")
                 }
+                BlockReason::StatefulSetSettling => format!(
+                    "scale-down to {target} deferred: StatefulSet has not converged on its spec"
+                ),
+                BlockReason::MembershipSettling => format!(
+                    "scale-down to {target} deferred: a removed node is still in a peer's membership view"
+                ),
+                BlockReason::Cooldown => format!(
+                    "scale-down to {target} deferred: previous scale step less than {}s ago",
+                    scale::SCALE_DOWN_STEP_COOLDOWN_SECS
+                ),
                 BlockReason::NoMetrics => format!(
-                    "scale-down to {target} deferred: metrics unreachable ({} pods scraped)",
-                    m.scraped
+                    "scale-down to {target} deferred: metrics incomplete ({}/{} pods scraped, {current} expected)",
+                    m.scraped, m.eligible
                 ),
             };
             (current, "Blocked", msg)
@@ -332,7 +393,7 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
     let ro = RolloutObserved {
         replicas,
         ready,
-        underreplicated: m.underreplicated,
+        underreplicated,
         revision_changed: match (
             sts_status.and_then(|s| s.update_revision.as_deref()),
             sts_status.and_then(|s| s.current_revision.as_deref()),
@@ -363,12 +424,12 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
             ),
         ),
         Rollout::Blocked(p) => {
-            let why = if m.underreplicated.is_none() {
+            let why = if underreplicated.is_none() {
                 "metrics unreachable".to_string()
-            } else if m.underreplicated != Some(0) {
+            } else if underreplicated != Some(0) {
                 format!(
                     "{} partitions under-replicated",
-                    m.underreplicated.unwrap_or(-1)
+                    underreplicated.unwrap_or(-1)
                 )
             } else if ready < replicas {
                 format!("{ready}/{replicas} pods ready")
@@ -397,23 +458,25 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
     let mut reclaim_failures: Vec<String> = Vec::new();
     if cr.spec.reclaim_pvcs
         && matches!(step, Step::Hold)
-        && m.underreplicated == Some(0)
-        && ready == current
+        && may_reclaim(&ReclaimObserved {
+            replicas,
+            ready,
+            underreplicated,
+            sts_converged: sts_ok,
+            membership_converged: members_ok,
+            now_epoch: now,
+            last_scale_epoch: prev.last_scale_epoch,
+        })
     {
         let pvcs: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), &ns);
         let lp = ListParams::default().labels(&format!("app={name}"));
         for pvc in pvcs.list(&lp).await?.items {
             let pn = pvc.name_any();
-            let ordinal = pn
-                .strip_prefix(&format!("data-{name}-"))
-                .and_then(|s| s.parse::<i32>().ok());
-            if let Some(o) = ordinal {
-                if o >= replicas {
-                    tracing::info!(pvc = %pn, "reclaiming PVC of retired ordinal");
-                    if let Err(e) = pvcs.delete(&pn, &Default::default()).await {
-                        tracing::warn!(pvc = %pn, %e, "PVC reclaim failed");
-                        reclaim_failures.push(format!("{pn}: {e}"));
-                    }
+            if retired_ordinal(&name, &pn, replicas).is_some() {
+                tracing::info!(pvc = %pn, "reclaiming PVC of retired ordinal");
+                if let Err(e) = pvcs.delete(&pn, &Default::default()).await {
+                    tracing::warn!(pvc = %pn, %e, "PVC reclaim failed");
+                    reclaim_failures.push(format!("{pn}: {e}"));
                 }
             }
         }
@@ -458,7 +521,7 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
     if !matches!(rollout, Rollout::Idle) {
         conds.push(Condition::new(
             Condition::ROLLOUT_HEALTHY,
-            !matches!(rollout, Rollout::Blocked(_)) || m.underreplicated == Some(0),
+            !matches!(rollout, Rollout::Blocked(_)) || underreplicated == Some(0),
             match rollout {
                 Rollout::Done => "Complete",
                 Rollout::Advance(_) => "Progressing",
@@ -498,7 +561,7 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
         message: Some(message.clone()),
         desired_nodes: Some(target),
         ready_nodes: Some(ready),
-        underreplicated_partitions: m.underreplicated,
+        underreplicated_partitions: underreplicated,
         ops_per_second: rate.map(|r| format!("{r:.1}")),
         last_scale_epoch: if scaled {
             Some(now)
@@ -653,5 +716,24 @@ mod backup_health_tests {
             (c.status.as_str(), c.reason.as_deref()),
             ("True", Some("Unscheduled"))
         );
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::parse_http_body;
+
+    #[test]
+    fn only_a_200_is_a_scrape() {
+        assert_eq!(
+            parse_http_body("HTTP/1.1 200 OK\r\nA: b\r\n\r\nx 1\n"),
+            Some("x 1\n")
+        );
+        assert_eq!(
+            parse_http_body("HTTP/1.1 503 Service Unavailable\r\n\r\nmarekvs_cluster_underreplicated_partitions 0\n"),
+            None
+        );
+        assert_eq!(parse_http_body("HTTP/1.1 200 OK\r\nno terminator"), None);
+        assert_eq!(parse_http_body(""), None);
     }
 }

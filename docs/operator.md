@@ -126,20 +126,36 @@ The controller reconciles on every CR or StatefulSet change and every 30 s
    endpoint the probes use — no TLS, no client library). It sums
    `marekvs_commands_total` across pods for the ops counter and takes the
    **worst** (max) per-node `marekvs_cluster_underreplicated_partitions` — each
-   node computes its own view, and the conservative merge is the maximum.
+   node computes its own view, and the conservative merge is the maximum. The
+   value only counts when **every** expected pod answered: if fewer pods were
+   scraped than exist (or fewer pods exist than `replicas`), the reading is
+   "unknown" and all safety gates stay closed. It also reads each pod's
+   `marekvs_cluster_members` (gossip view size) and the StatefulSet status.
 3. **Decide the target.** `spec.nodes` (fixed) or the autoscaler (below). Either
    way the floor is `replicationFactor + 1`.
 4. **Step toward the target** — the safety stepper (`scale.rs::next_replicas`,
    unit-tested):
    - target **>** current → jump straight there (adding nodes never removes data
      copies; `podManagementPolicy: Parallel` boots them concurrently);
-   - target **<** current → **one** ordinal per reconcile, and only if
+   - target **<** current → **one** ordinal per step, and only if
      `underreplicated == 0` **and** every pod is ready **and** metrics were
-     actually scraped. Otherwise the CR reports `phase: Blocked` with the reason,
-     and the next reconcile retries.
+     scraped from every pod **and** the StatefulSet has converged on its spec
+     (`observedGeneration` caught up, `status.replicas == spec.replicas`, no
+     template rollout pending) **and** every peer's membership view already
+     excludes the previously removed node (`marekvs_cluster_members ==
+     replicas` everywhere) **and** at least 60 s passed since the last scale
+     step (`status.lastScaleEpoch`). Patching `replicas` triggers an immediate
+     reconcile in which readiness and the gauge still describe the old state;
+     these gates stop it from stepping down again before the first step took
+     effect (with `podManagementPolicy: Parallel` two pods would otherwise
+     terminate together). Otherwise the CR reports `phase: Blocked` with the
+     reason, and the next reconcile retries.
 5. **Reclaim PVCs** (only when `reclaimPvcs: true`): once the cluster is at
-   target, fully ready, and fully replicated, PVCs of ordinals `≥ replicas` are
-   deleted. Default keeps them.
+   target, fully ready, StatefulSet-converged, fully scraped, fully replicated,
+   every peer's view excludes the retired node, **and** 5 minutes have passed
+   since the last scale step, PVCs of ordinals `≥ replicas` are deleted
+   (the gauge shows ownership, not finished data copying; the grace covers the
+   gap). Default keeps them.
 6. **Publish status** and requeue.
 
 ## Safe scaling
@@ -212,7 +228,7 @@ every uncertain situation blocks a scale-down rather than risking data.
 
 | Failure | Behavior |
 |---|---|
-| Metrics unreachable | Scale-downs blocked (`Blocked: metrics unreachable`); scale-ups and fixed-size reconciliation unaffected. |
+| Metrics unreachable, or only some pods answered | Scale-downs, rollout steps and PVC reclaim blocked (`Blocked: metrics incomplete`); scale-ups and fixed-size reconciliation unaffected. |
 | Operator down | Nothing scales; the data plane is untouched. |
 | Operator restarts mid-scale-down | State lives in the CR status + the cluster, not in memory; it re-observes and continues. |
 | Pod restart during sampling | Counter sum drops → sample discarded, re-baselined. |
