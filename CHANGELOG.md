@@ -10,7 +10,7 @@ New entries go under **Unreleased** in the same pull request as the change.
 
 A sweep of crash and correctness fixes, client and replication resource
 limits, opt-in mesh authentication, safer operator scale-downs, and
-dependency upgrades. No on-disk format change.
+dependency upgrades. ondaDB 0.23.1 → 0.23.4, with no on-disk format change.
 
 ### Before you upgrade
 
@@ -43,6 +43,10 @@ dependency upgrades. No on-disk format change.
   and both endpoints can require a bearer token (`MAREKVS_ADMIN_TOKEN`).
 - `MAREKVS_REPL_TIMEOUT_SECS` (Redis `repl-timeout`) for `REPLICAOF`
   upstream links.
+- Read profile counters for SSTable opens (ondaDB 0.23.2):
+  `marekvs_db_read_profile_table_open_requests_total`, `_table_open_bytes_total`
+  and `_table_open_overread_bytes_total`, also in `DEBUG READPROFILE` and
+  `INFO readprofile`.
 
 ### Changed
 
@@ -64,6 +68,10 @@ dependency upgrades. No on-disk format change.
 - **Dependencies:**
   - Upgraded: mlua 0.12, chitchat 0.14, protox 0.10, pulldown-cmark 0.13,
     toml 1.
+  - ondaDB 0.23.4 moves its S3 client to rust-s3 0.39, which clears the
+    RustSec advisories against rustls 0.21, rustls-webpki 0.101, quick-xml
+    0.32 and lru 0.12. It also picks up 0.23.2–0.23.3: an object-store table
+    opens in one read.
   - serde_yaml (unmaintained) is replaced by serde-saphyr.
   - Unused dependencies are dropped.
 

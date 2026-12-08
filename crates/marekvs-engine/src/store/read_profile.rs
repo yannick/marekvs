@@ -27,8 +27,8 @@ use super::Store;
 use crate::metrics::Metrics;
 
 /// Number of counters in a [`ReadStats`]: four operation counts and the
-/// nineteen `PerfContext` fields.
-pub const FIELDS: usize = 23;
+/// twenty-two `PerfContext` fields.
+pub const FIELDS: usize = 26;
 
 /// Field names, in [`flatten`] order. Also the metric name stems:
 /// `marekvs_db_read_profile_<name>_total`.
@@ -56,6 +56,9 @@ pub const NAMES: [&str; FIELDS] = [
     "range_masked",
     "multiget_parallel_reads",
     "multiget_io_waits",
+    "table_open_requests",
+    "table_open_bytes",
+    "table_open_overread_bytes",
 ];
 
 /// The counters as an array in [`NAMES`] order. Destructures exhaustively, so
@@ -89,6 +92,9 @@ pub fn flatten(s: &ReadStats) -> [u64; FIELDS] {
         range_masked,
         multiget_parallel_reads,
         multiget_io_waits,
+        table_open_requests,
+        table_open_bytes,
+        table_open_overread_bytes,
     } = perf;
     [
         point_reads,
@@ -114,6 +120,9 @@ pub fn flatten(s: &ReadStats) -> [u64; FIELDS] {
         range_masked,
         multiget_parallel_reads,
         multiget_io_waits,
+        table_open_requests,
+        table_open_bytes,
+        table_open_overread_bytes,
     ]
 }
 
@@ -229,12 +238,14 @@ mod tests {
         };
         s.perf.multiget_io_waits = 23;
         s.perf.bloom_probes = 5;
+        s.perf.table_open_overread_bytes = 26;
         let f = flatten(&s);
         let at = |n: &str| f[NAMES.iter().position(|x| *x == n).unwrap()];
         assert_eq!(at("point_reads"), 1);
         assert_eq!(at("multi_get_keys"), 3);
         assert_eq!(at("bloom_probes"), 5);
         assert_eq!(at("multiget_io_waits"), 23);
+        assert_eq!(at("table_open_overread_bytes"), 26);
         let uniq: std::collections::HashSet<_> = NAMES.iter().collect();
         assert_eq!(uniq.len(), FIELDS);
     }

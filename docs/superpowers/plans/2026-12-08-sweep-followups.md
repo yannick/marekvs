@@ -43,13 +43,13 @@ At the time of writing, the full workspace suite passes: 926 tests, plus fmt and
 
 ## Release prerequisites (do before tagging the next marekvs)
 
-- [ ] **R1 — ondaDB: rust-s3 0.35 → 0.39 and lru 0.12 → latest.**
-  - Branch `deps/rust-s3-0.39` in ondaDB.
-  - The remaining 8 marekvs advisories (rustls 0.21, rustls-webpki 0.101, quick-xml 0.32) and the `lru` unsoundness warnings all come from there.
-  - Steps: merge it, tag ondaDB (after v0.23.2), bump the `ondadb` tag in marekvs `Cargo.toml`, then confirm `cargo audit` shows no vulnerabilities.
-  - Also align ondaDB's `zstd` with chitchat's `zstd` 0.14, so the binary links only one zstd C library.
-  - Done on the branch: the 9 `s3_tier` integration tests pass against RustFS (`docker.io/rustfs/rustfs`; `minio/minio` can no longer be pulled publicly). They cover range GETs, PUT, delete and the checkpoint round trip. Object tagging isn't exercised by any test.
-  - Also investigate `onda09::yolodb_upgrades_a_09_directory_with_byte_order_fragments`. Under `--features unsafe-fastpath` it intermittently fails with "built without `legacy-onda`" (2 of ~4 full runs). It's unrelated to S3, but it's a flaky test in ondaDB's gate.
+- [x] **R1 — ondaDB: rust-s3 0.35 → 0.39 and lru 0.12 → 0.19.** Done.
+  - ondaDB PR #68 is merged, released as v0.23.4 (PR #69, annotated tag), and pinned in marekvs.
+  - `cargo audit` reports no vulnerabilities. The remaining warnings are heapless 0.7 and atomic-polyfill, both via postcard 1 (see D4).
+  - Verified against RustFS: the 9 `s3_tier` tests pass. Object tagging isn't exercised by any test.
+  - Still open:
+    - [ ] Align ondaDB's `zstd` (0.13) with chitchat's 0.14, so the binary links one zstd C library. chitchat 0.14 also pulls a second `lru` (0.18).
+    - [ ] Investigate the flaky `onda09::yolodb_upgrades_a_09_directory_with_byte_order_fragments` under `--features unsafe-fastpath`. It intermittently fails with "built without `legacy-onda`". The gate passed cleanly on the release branch.
 - [ ] **R1b — Build the release image from the sweep branch** (static musl, `FROM scratch`), so the new dependencies are known to link: hmac/sha2/getrandom, the second zstd from chitchat 0.14, and rust-s3 0.39 once R1 lands.
   - Stage the CI layout: parent directory with `marekvs/` and `ondadb/` at the locked revision, plus `.cargo/config.toml` patching `ondadb` to `../ondadb`.
   - The Apple `container` builder's default 2 CPU / 2 GB VM ran out of memory in the final LTO link and wedged the runtime. Use Docker, or start the builder with `container builder start --cpus 8 --memory 16g`.

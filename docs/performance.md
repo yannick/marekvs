@@ -179,7 +179,7 @@ profiling is on. marekvs exposes the switch per node and leaves it **off**:
   while it is on keeps the counters, so two operators cannot reset each
   other's window.
 - `DEBUG READPROFILE` replies with `enabled`, the four operation counts and
-  the nineteen mechanism counters, in the same `[name, value, ...]` shape as
+  the twenty-two mechanism counters, in the same `[name, value, ...]` shape as
   `DEBUG PERFCTX`. `DEBUG READPROFILE RESET` zeroes them (profiling must be
   on). `DEBUG READPROFILE SAMPLE <seconds>` switches on for a window, switches
   off and replies with that window, and refuses if profiling is already on.
