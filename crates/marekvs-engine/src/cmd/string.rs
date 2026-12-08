@@ -373,6 +373,20 @@ pub async fn getex(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         .await
 }
 
+/// Redis `proto-max-bulk-len` default: no string may grow past 512 MiB.
+pub const MAX_STRING_LEN: usize = 512 * 1024 * 1024;
+
+/// `ERR string exceeds maximum allowed size (proto-max-bulk-len)` unless a
+/// string of `len` bytes is allowed. `None` (arithmetic overflow) is too big.
+fn check_string_len(len: Option<usize>) -> Result<usize, Reply> {
+    match len {
+        Some(n) if n <= MAX_STRING_LEN => Ok(n),
+        _ => Err(Reply::err(
+            "ERR string exceeds maximum allowed size (proto-max-bulk-len)",
+        )),
+    }
+}
+
 pub async fn append(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if let Err(reply) = crate::cmd::diff::keys::guard(args.get(1).map(Vec::as_slice)) {
         return reply;
@@ -389,6 +403,9 @@ pub async fn append(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             Ok(old) => {
                 let keep_ttl = current_ttl_deadline(ctx, &key);
                 let mut v = old.unwrap_or_default();
+                if let Err(r) = check_string_len(v.len().checked_add(suffix.len())) {
+                    return r;
+                }
                 v.extend_from_slice(&suffix);
                 let len = v.len();
                 write_string(ctx, &key, &v, keep_ttl);
@@ -694,7 +711,7 @@ pub async fn setrange(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if offset < 0 {
         return Reply::err("ERR offset is out of range");
     }
-    let offset = offset as usize;
+    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
     let (key, patch) = (args[1].clone(), args[3].clone());
     engine.ensure_local(&key).await;
     engine
@@ -706,10 +723,15 @@ pub async fn setrange(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                 if patch.is_empty() {
                     return Reply::Int(v.len() as i64);
                 }
-                if v.len() < offset + patch.len() {
-                    v.resize(offset + patch.len(), 0);
+                // Checked BEFORE the resize: a hostile offset must not allocate.
+                let end = match check_string_len(offset.checked_add(patch.len())) {
+                    Ok(end) => end,
+                    Err(r) => return r,
+                };
+                if v.len() < end {
+                    v.resize(end, 0);
                 }
-                v[offset..offset + patch.len()].copy_from_slice(&patch);
+                v[offset..end].copy_from_slice(&patch);
                 let len = v.len();
                 let keep_ttl = current_ttl_deadline(ctx, &key);
                 write_string(ctx, &key, &v, keep_ttl);
@@ -753,4 +775,16 @@ pub async fn getrange(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             }
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_length_cap_is_512_mib_inclusive() {
+        assert_eq!(check_string_len(Some(MAX_STRING_LEN)), Ok(MAX_STRING_LEN));
+        assert!(check_string_len(Some(MAX_STRING_LEN + 1)).is_err());
+        assert!(check_string_len(None).is_err());
+    }
 }

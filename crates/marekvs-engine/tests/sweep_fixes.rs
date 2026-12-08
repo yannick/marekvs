@@ -262,3 +262,20 @@ async fn set_nx_xx_and_msetnx_treat_any_type_as_existing() {
     assert!(err(cmd(&e, &["SET", "s", "v", "GET"]).await).starts_with("WRONGTYPE"));
     assert_eq!(int(cmd(&e, &["SCARD", "s"]).await), 1);
 }
+
+// ---- 4: string size cap -----------------------------------------------------
+
+#[tokio::test]
+async fn setrange_refuses_to_grow_past_512mb_without_allocating() {
+    let (_d, e) = engine();
+    let too_big = "ERR string exceeds maximum allowed size (proto-max-bulk-len)";
+    // offset + len = 536870913 > 512 MiB; must be refused before any resize.
+    assert_eq!(err(cmd(&e, &["SETRANGE", "k", "536870912", "x"]).await), too_big);
+    assert_eq!(err(cmd(&e, &["SETRANGE", "k", MAXI, "x"]).await), too_big);
+    assert_eq!(int(cmd(&e, &["EXISTS", "k"]).await), 0);
+    // An empty patch never grows anything, whatever the offset.
+    assert_eq!(int(cmd(&e, &["SETRANGE", "k", MAXI, ""]).await), 0);
+    // Small writes still work and zero-pad.
+    assert_eq!(int(cmd(&e, &["SETRANGE", "k", "3", "ab"]).await), 5);
+    assert_eq!(cmd(&e, &["GET", "k"]).await, Reply::Bulk(b"\0\0\0ab".to_vec()));
+}
