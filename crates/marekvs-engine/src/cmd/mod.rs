@@ -482,6 +482,15 @@ pub fn set_ttl_deadline(n: i64, mult: u64, absolute: bool, now: u64) -> Option<u
     expire_deadline(n, mult, absolute, now)
 }
 
+/// Upper bound for `Vec::with_capacity` fed by a client-chosen count (COUNT
+/// of LPOP/ZPOPMIN/SRANDMEMBER...). The collection may hold far fewer
+/// elements than asked for, and `with_capacity(usize::MAX)` is a
+/// capacity-overflow panic, so reserve at most a page and let the vector grow
+/// to the real size.
+pub fn bounded_capacity(requested: usize) -> usize {
+    requested.min(1024)
+}
+
 /// Validate a client `numkeys` against the arguments actually present.
 /// `Some(n)` when `n` keys starting at `args[first]` fit in `len` arguments;
 /// `None` when they do not, including when the sum would overflow `usize`

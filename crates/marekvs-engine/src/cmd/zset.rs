@@ -890,7 +890,7 @@ pub async fn zpop(engine: &Arc<Engine>, args: &[Vec<u8>], max: bool) -> Reply {
             // ZPOPMAX needs the tail: one full pass keeping a bounded window
             // (no reverse iterator in the scan API; memory stays O(count)).
             let victims: Vec<(f64, Vec<u8>)> = if max {
-                let mut window = std::collections::VecDeque::with_capacity(n + 1);
+                let mut window = std::collections::VecDeque::with_capacity(crate::cmd::bounded_capacity(n));
                 for pair in scored_members(ctx, &key, del) {
                     window.push_back(pair);
                     if window.len() > n {
@@ -1149,7 +1149,7 @@ fn try_zpop(
 ) -> Result<Vec<(f64, Vec<u8>)>, ()> {
     let del = zset_del_hlc(ctx, key)?;
     let victims: Vec<(f64, Vec<u8>)> = if max {
-        let mut window = std::collections::VecDeque::with_capacity(count + 1);
+        let mut window = std::collections::VecDeque::with_capacity(crate::cmd::bounded_capacity(count));
         for pair in scored_members(ctx, key, del) {
             window.push_back(pair);
             if window.len() > count {

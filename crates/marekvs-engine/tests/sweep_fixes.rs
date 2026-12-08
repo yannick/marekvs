@@ -310,3 +310,36 @@ async fn numkeys_larger_than_the_arguments_is_an_error_not_a_panic() {
     // Sane forms still work.
     assert_eq!(arr_len(cmd(&e, &["ZUNION", "1", "z"]).await), 1);
 }
+
+// ---- 2: pop COUNT must not pre-allocate the client's number -----------------
+
+#[tokio::test]
+async fn pop_with_huge_count_does_not_allocate_or_panic() {
+    let (_d, e) = engine();
+    for count in [MAXI, "4611686018427387904", "1152921504606846976"] {
+        // Missing key: no allocation of `count` slots either.
+        assert_eq!(cmd(&e, &["LPOP", "nol", count]).await, Reply::NullArray);
+        assert_eq!(cmd(&e, &["RPOP", "nol", count]).await, Reply::NullArray);
+        assert_eq!(arr_len(cmd(&e, &["ZPOPMIN", "noz", count]).await), 0);
+        assert_eq!(arr_len(cmd(&e, &["ZPOPMAX", "noz", count]).await), 0);
+        assert_eq!(cmd(&e, &["LMPOP", "1", "nol", "LEFT", "COUNT", count]).await, Reply::NullArray);
+        assert_eq!(cmd(&e, &["ZMPOP", "1", "noz", "MIN", "COUNT", count]).await, Reply::NullArray);
+        assert_eq!(
+            cmd(&e, &["BLMPOP", "0.01", "1", "nol", "LEFT", "COUNT", count]).await,
+            Reply::NullArray
+        );
+        assert_eq!(
+            cmd(&e, &["BZMPOP", "0.01", "1", "noz", "MIN", "COUNT", count]).await,
+            Reply::NullArray
+        );
+    }
+    // Existing keys: every element comes back, the count is just an upper bound.
+    cmd(&e, &["RPUSH", "l", "a", "b", "c"]).await;
+    assert_eq!(arr_len(cmd(&e, &["LPOP", "l", MAXI]).await), 3);
+    cmd(&e, &["RPUSH", "l", "a", "b", "c"]).await;
+    assert_eq!(arr_len(cmd(&e, &["LMPOP", "1", "l", "RIGHT", "COUNT", MAXI]).await), 2);
+    cmd(&e, &["ZADD", "z", "1", "a", "2", "b"]).await;
+    assert_eq!(arr_len(cmd(&e, &["ZPOPMAX", "z", MAXI]).await), 4);
+    cmd(&e, &["ZADD", "z", "1", "a", "2", "b"]).await;
+    assert_eq!(arr_len(cmd(&e, &["ZMPOP", "1", "z", "MAX", "COUNT", MAXI]).await), 2);
+}

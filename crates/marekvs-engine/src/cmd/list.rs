@@ -482,7 +482,7 @@ pub async fn pop(engine: &Arc<Engine>, args: &[Vec<u8>], left: bool) -> Reply {
                     if list_range(ctx, &key, del).is_none() {
                         return Reply::NullArray;
                     }
-                    let mut popped = Vec::with_capacity(n);
+                    let mut popped = Vec::with_capacity(crate::cmd::bounded_capacity(n));
                     for _ in 0..n {
                         match do_pop(ctx, &key, left, del) {
                             Some(v) => popped.push(Reply::Bulk(v)),
@@ -513,7 +513,7 @@ async fn try_pop_many(
             if list_range(ctx, &k, del).is_none() {
                 return Ok(Vec::new());
             }
-            let mut popped = Vec::with_capacity(count);
+            let mut popped = Vec::with_capacity(crate::cmd::bounded_capacity(count));
             for _ in 0..count {
                 match do_pop(ctx, &k, left, del) {
                     Some(v) => popped.push(v),
