@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::cmd::{eq_ignore_case, parse_i64, parse_u64};
+use crate::cmd::{eq_ignore_case, parse_u64};
 use crate::pubsub::glob_match;
 use crate::reply::Reply;
 use crate::store::{
@@ -312,7 +312,11 @@ pub async fn srandmember(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("srandmember");
     }
     let key = args[1].clone();
-    let count = args.get(2).and_then(|b| parse_i64(b));
+    let count = match args.get(2).map(|b| crate::cmd::parse_rand_count(b, i64::MAX)) {
+        None => None,
+        Some(Ok(n)) => Some(n),
+        Some(Err(r)) => return r,
+    };
     engine.ensure_local(&key).await;
     engine
         .store
@@ -338,7 +342,7 @@ pub async fn srandmember(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                 None => Reply::Bulk(members[0].clone()),
                 Some(n) => {
                     let take = if n < 0 { want } else { want.min(members.len()) };
-                    let mut out = Vec::with_capacity(take);
+                    let mut out = Vec::with_capacity(crate::cmd::bounded_capacity(take));
                     for i in 0..take {
                         out.push(Reply::Bulk(members[i % members.len()].clone()));
                     }

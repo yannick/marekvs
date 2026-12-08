@@ -946,11 +946,19 @@ pub async fn hrandfield(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("hrandfield");
     }
     let key = args[1].clone();
-    let count = args.get(2).and_then(|b| parse_i64(b));
-    let withvalues = args
-        .get(3)
-        .map(|a| eq_ignore_case(a, "WITHVALUES"))
-        .unwrap_or(false);
+    let count = match args
+        .get(2)
+        .map(|b| crate::cmd::parse_rand_count(b, i64::MAX / 2))
+    {
+        None => None,
+        Some(Ok(n)) => Some(n),
+        Some(Err(r)) => return r,
+    };
+    let withvalues = match args.get(3) {
+        None => false,
+        Some(a) if eq_ignore_case(a, "WITHVALUES") => true,
+        Some(_) => return Reply::syntax(),
+    };
     engine.ensure_local(&key).await;
     engine
         .store
@@ -970,9 +978,17 @@ pub async fn hrandfield(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             match count {
                 None => Reply::Bulk(entries[seed % entries.len()].0.clone()),
                 Some(n) => {
-                    let n = n.unsigned_abs() as usize;
-                    let mut out = Vec::new();
-                    for i in 0..n.min(entries.len()) {
+                    // Positive: distinct fields, at most the hash size.
+                    // Negative: exactly |n| fields, repeats allowed.
+                    let take = if n < 0 {
+                        n.unsigned_abs() as usize
+                    } else {
+                        (n as usize).min(entries.len())
+                    };
+                    let mut out = Vec::with_capacity(crate::cmd::bounded_capacity(
+                        take * if withvalues { 2 } else { 1 },
+                    ));
+                    for i in 0..take {
                         let (f, v) = &entries[(seed + i) % entries.len()];
                         out.push(Reply::Bulk(f.clone()));
                         if withvalues {

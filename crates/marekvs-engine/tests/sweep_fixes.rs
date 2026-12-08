@@ -343,3 +343,66 @@ async fn pop_with_huge_count_does_not_allocate_or_panic() {
     cmd(&e, &["ZADD", "z", "1", "a", "2", "b"]).await;
     assert_eq!(arr_len(cmd(&e, &["ZMPOP", "1", "z", "MAX", "COUNT", MAXI]).await), 2);
 }
+
+// ---- 3 / 14: SRANDMEMBER / ZRANDMEMBER / HRANDFIELD counts ---------------------
+
+#[tokio::test]
+async fn random_member_counts_are_range_checked() {
+    let (_d, e) = engine();
+    cmd(&e, &["SADD", "s", "a", "b"]).await;
+    cmd(&e, &["ZADD", "z", "1", "a", "2", "b"]).await;
+    cmd(&e, &["HSET", "h", "a", "1", "b", "2"]).await;
+    let min = "-9223372036854775808";
+    let out_of_range = "ERR value is out of range";
+    // i64::MIN panicked (abs overflow); huge negatives allocated without bound.
+    for args in [
+        vec!["SRANDMEMBER", "s", min],
+        vec!["SRANDMEMBER", "s", "-9223372036854775807"],
+        vec!["SRANDMEMBER", "s", "-4611686018427387904"],
+        vec!["ZRANDMEMBER", "z", min],
+        vec!["ZRANDMEMBER", "z", "-4611686018427387904"],
+        vec!["ZRANDMEMBER", "z", MAXI],
+        vec!["ZRANDMEMBER", "z", min, "WITHSCORES"],
+        vec!["HRANDFIELD", "h", min],
+        vec!["HRANDFIELD", "h", "-4611686018427387904"],
+        vec!["HRANDFIELD", "h", MAXI],
+    ] {
+        assert_eq!(err(cmd(&e, &args).await), out_of_range, "{args:?}");
+    }
+    // Missing keys obey the same range check.
+    assert_eq!(err(cmd(&e, &["SRANDMEMBER", "nokey", min]).await), out_of_range);
+    // Non-integer count is an error, not "no count".
+    for args in [
+        vec!["SRANDMEMBER", "s", "x"],
+        vec!["ZRANDMEMBER", "z", "x"],
+        vec!["HRANDFIELD", "h", "1.5"],
+    ] {
+        assert_eq!(
+            err(cmd(&e, &args).await),
+            "ERR value is not an integer or out of range",
+            "{args:?}"
+        );
+    }
+    // Valid forms.
+    assert_eq!(arr_len(cmd(&e, &["SRANDMEMBER", "s", "-5"]).await), 5);
+    assert_eq!(arr_len(cmd(&e, &["SRANDMEMBER", "s", "10"]).await), 2);
+    assert_eq!(arr_len(cmd(&e, &["SRANDMEMBER", "s", MAXI]).await), 2);
+    assert_eq!(arr_len(cmd(&e, &["ZRANDMEMBER", "z", "-5"]).await), 5);
+    assert_eq!(arr_len(cmd(&e, &["ZRANDMEMBER", "z", "-5", "WITHSCORES"]).await), 10);
+    assert_eq!(arr_len(cmd(&e, &["ZRANDMEMBER", "z", "10"]).await), 2);
+}
+
+#[tokio::test]
+async fn hrandfield_negative_count_repeats_and_returns_abs_count() {
+    let (_d, e) = engine();
+    cmd(&e, &["HSET", "h", "a", "1", "b", "2"]).await;
+    assert_eq!(arr_len(cmd(&e, &["HRANDFIELD", "h", "-7"]).await), 7);
+    assert_eq!(arr_len(cmd(&e, &["HRANDFIELD", "h", "-7", "WITHVALUES"]).await), 14);
+    // Positive counts are distinct and capped at the hash size.
+    assert_eq!(arr_len(cmd(&e, &["HRANDFIELD", "h", "7"]).await), 2);
+    assert_eq!(arr_len(cmd(&e, &["HRANDFIELD", "h", "7", "WITHVALUES"]).await), 4);
+    assert_eq!(arr_len(cmd(&e, &["HRANDFIELD", "h", "0"]).await), 0);
+    assert_eq!(err(cmd(&e, &["HRANDFIELD", "h", "2", "BOGUS"]).await), "ERR syntax error");
+    assert_eq!(arr_len(cmd(&e, &["HRANDFIELD", "nokey", "-3"]).await), 0);
+    assert_eq!(cmd(&e, &["HRANDFIELD", "nokey"]).await, Reply::Null);
+}

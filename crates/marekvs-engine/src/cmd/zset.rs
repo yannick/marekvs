@@ -948,7 +948,14 @@ pub async fn zrandmember(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("zrandmember");
     }
     let key = args[1].clone();
-    let count = args.get(2).and_then(|b| parse_i64(b));
+    let count = match args
+        .get(2)
+        .map(|b| crate::cmd::parse_rand_count(b, i64::MAX / 2))
+    {
+        None => None,
+        Some(Ok(n)) => Some(n),
+        Some(Err(r)) => return r,
+    };
     let withscores = match args.get(3) {
         None => false,
         Some(a) if eq_ignore_case(a, "WITHSCORES") => true,
@@ -983,7 +990,9 @@ pub async fn zrandmember(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                 }
                 Some(n) => {
                     let take = if n < 0 { want } else { want.min(items.len()) };
-                    let mut out = Vec::with_capacity(take * if withscores { 2 } else { 1 });
+                    let mut out = Vec::with_capacity(crate::cmd::bounded_capacity(
+                        take * if withscores { 2 } else { 1 },
+                    ));
                     for i in 0..take {
                         let (s, m) = &items[i % items.len()];
                         out.push(Reply::Bulk(m.clone()));

@@ -491,6 +491,30 @@ pub fn bounded_capacity(requested: usize) -> usize {
     requested.min(1024)
 }
 
+/// Largest reply a negative (repeats allowed) random-member count may ask
+/// for. Redis has no cap and simply runs out of memory; here the reply is
+/// built in one allocation on a shard thread, so refuse absurd sizes with the
+/// same "out of range" error instead.
+const MAX_REPEATING_REPLY: u64 = 1 << 24;
+
+/// Parse the COUNT of SRANDMEMBER / ZRANDMEMBER / HRANDFIELD.
+///
+/// A non-integer is `ERR value is not an integer or out of range`. `limit` is
+/// the largest accepted magnitude (Redis: `LONG_MAX` for SRANDMEMBER,
+/// `LONG_MAX/2` for ZRANDMEMBER and HRANDFIELD), anything beyond it replies
+/// `ERR value is out of range`; `i64::MIN` is always out (it has no absolute
+/// value). A negative count asks for that many items *with repeats*, so its
+/// reply size is not bounded by the collection and gets [`MAX_REPEATING_REPLY`].
+pub fn parse_rand_count(b: &[u8], limit: i64) -> Result<i64, Reply> {
+    let n = parse_i64(b).ok_or_else(Reply::not_int)?;
+    let mag = n.unsigned_abs();
+    let out_of_range = mag > limit as u64 || (n < 0 && mag > MAX_REPEATING_REPLY);
+    if out_of_range {
+        return Err(Reply::err("ERR value is out of range"));
+    }
+    Ok(n)
+}
+
 /// Validate a client `numkeys` against the arguments actually present.
 /// `Some(n)` when `n` keys starting at `args[first]` fit in `len` arguments;
 /// `None` when they do not, including when the sum would overflow `usize`
