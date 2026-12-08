@@ -26,7 +26,7 @@ use marekvs_proto::{
 use parking_lot::RwLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 const WRITER_QUEUE: usize = 4096;
 
@@ -139,6 +139,19 @@ pub struct Mesh {
     secret: Option<ClusterSecret>,
     /// Connections refused because the peer failed authentication.
     pub auth_failures: AtomicU64,
+    /// The connection currently holding each `(peer, kind)` slot: its id and
+    /// the signal that closes it. Registering a new connection closes the one
+    /// it replaces; see [`Mesh::run_connection`].
+    live: parking_lot::Mutex<HashMap<(NodeId, bool), LiveConn>>,
+    next_conn_id: AtomicU64,
+}
+
+/// The connection holding a `(peer, kind)` slot: its id and its close signal.
+type LiveConn = (u64, Arc<Notify>);
+
+/// `live` key for a connection kind (`ConnKind` is not `Hash`).
+fn is_ctl(kind: ConnKind) -> bool {
+    kind == ConnKind::Ctl
 }
 
 /// How the reader hands a message to the engine.
@@ -254,6 +267,8 @@ impl Mesh {
             ae_tx,
             events_tx,
             lane_drops: AtomicU64::new(0),
+            live: parking_lot::Mutex::new(HashMap::new()),
+            next_conn_id: AtomicU64::new(1),
         })
     }
 
@@ -714,12 +729,45 @@ impl Mesh {
         }
 
         // Register handle (ctl and bulk arrive on separate calls).
+        //
+        // One live connection per (peer, kind): the one registered last wins
+        // the slot, and the connection it replaces is CLOSED rather than left
+        // running unregistered. A node frozen for longer than the idle
+        // timeout (SIGSTOP, a VM pause, a long GC-like stall) finds a backlog
+        // of connections its peer dialed in the meantime and has already
+        // abandoned. It accepts them all at once on thaw, in no particular
+        // order. If an abandoned one registered after the live one, it took
+        // the slot, hit EOF and cleared it: this side then had no connection
+        // to the peer while the peer still held a healthy one, so nobody
+        // redialed and this node's writes reached that peer only through
+        // anti-entropy (chaos freeze_thaw). Closing the superseded connection
+        // makes the peer see EOF and redial, and the fresh pair runs the
+        // usual ResumeFrom exchange, which rewinds both replication cursors
+        // over whatever the dead connections swallowed.
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let closer = Arc::new(Notify::new());
         {
             let mut peers = self.peers.write();
             let entry = peers.entry(peer).or_default();
             match kind {
                 ConnKind::Ctl => entry.ctl = Some(tx.clone()),
                 ConnKind::Bulk => entry.bulk = Some(tx.clone()),
+            }
+            let prev = self
+                .live
+                .lock()
+                .insert((peer, is_ctl(kind)), (conn_id, closer.clone()));
+            if let Some((prev_id, prev_closer)) = prev {
+                // notify_one stores a permit, so a reader that is not waiting
+                // right now still sees it on its next read.
+                prev_closer.notify_one();
+                tracing::info!(
+                    peer,
+                    ?kind,
+                    conn = conn_id,
+                    superseded = prev_id,
+                    "mesh connection replaces an older one; closing the older"
+                );
             }
         }
         if kind == ConnKind::Ctl {
@@ -849,7 +897,15 @@ impl Mesh {
                 Ok(None) => {}
                 Err(e) => break Err(e.into()),
             }
-            let n = match tokio::time::timeout(idle_timeout(), rd.read(&mut chunk)).await {
+            let read = tokio::select! {
+                biased;
+                _ = closer.notified() => {
+                    tracing::info!(peer, ?kind, conn = conn_id, "mesh connection superseded; closing");
+                    break Ok(());
+                }
+                r = tokio::time::timeout(idle_timeout(), rd.read(&mut chunk)) => r,
+            };
+            let n = match read {
                 Ok(io) => io?,
                 Err(_) => {
                     if let Some(c) = &self.conn_timeouts {
@@ -875,6 +931,15 @@ impl Mesh {
         // it with a fresh sender, which must survive.
         let cleared_ctl = {
             let mut peers = self.peers.write();
+            {
+                let mut live = self.live.lock();
+                if live
+                    .get(&(peer, is_ctl(kind)))
+                    .is_some_and(|(id, _)| *id == conn_id)
+                {
+                    live.remove(&(peer, is_ctl(kind)));
+                }
+            }
             let mut cleared = false;
             if let Some(entry) = peers.get_mut(&peer) {
                 let slot = match kind {
@@ -1159,6 +1224,78 @@ mod tests {
         // With the capability announced, an ordinary message still queues.
         m.note_peer_caps(7, 2, features::ALL);
         assert!(m.try_send_ctl(7, &big_repl(1024)).is_ok());
+    }
+
+    /// chaos freeze_thaw: a node frozen past the idle timeout accepts, on
+    /// thaw, every connection its peer dialed and then abandoned meanwhile.
+    /// An abandoned one that registers AFTER the live one takes the slot,
+    /// dies, and clears it. Before the fix this side then had no connection
+    /// to the peer while the peer kept its healthy one and never redialed, so
+    /// nothing could be sent to it again. Now the superseded (live)
+    /// connection is closed, the peer redials, and traffic flows.
+    #[tokio::test]
+    async fn abandoned_connection_registered_last_does_not_orphan_the_peer() {
+        let mk = |id| {
+            let (incoming_tx, rx1) = mpsc::channel(64);
+            let (ae_tx, rx2) = mpsc::channel(64);
+            let (events_tx, rx3) = mpsc::unbounded_channel();
+            (
+                Mesh::with_secret(id, incoming_tx, ae_tx, events_tx, None, None, None),
+                (rx1, rx2, rx3),
+            )
+        };
+        let (low, (mut low_in, _low_ae, _low_ev)) = mk(1);
+        let (high, _keep_high) = mk(2);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(high.clone().run_listener(listener));
+        low.clone().maintain_peer(2, addr).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !high.connected_peers().contains(&1) || !low.connected_peers().contains(&2) {
+            assert!(tokio::time::Instant::now() < deadline, "never connected");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The abandoned dial: a Hello from "node 1" on a fresh ctl connection,
+        // registered after the live one, then gone.
+        let mut dead = TcpStream::connect(addr).await.unwrap();
+        let hello = encode(&PeerMsg::Hello {
+            node: 1,
+            kind: ConnKind::Ctl,
+            proto: marekvs_proto::PROTO_VERSION,
+            features: features::ALL,
+        })
+        .unwrap();
+        dead.write_all(&hello).await.unwrap();
+        // Wait until it holds the slot, then let it die.
+        let before = high.live.lock().get(&(1, true)).map(|(id, _)| *id);
+        while high.live.lock().get(&(1, true)).map(|(id, _)| *id) == before {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "abandoned conn never registered"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(dead);
+
+        // Node 2 must be able to reach node 1 again, and node 1 must get it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut seq = 0u64;
+        loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "node 2 never reached node 1 again (connected: {:?})",
+                high.connected_peers()
+            );
+            seq += 1;
+            let _ = high.try_send_ctl(1, &PeerMsg::AckSeq { origin: 2, seq });
+            match tokio::time::timeout(Duration::from_millis(100), low_in.recv()).await {
+                Ok(Some((2, PeerMsg::AckSeq { .. }))) => break,
+                Ok(Some(_)) | Err(_) => {}
+                Ok(None) => panic!("incoming lane closed"),
+            }
+        }
     }
 
     /// A pinned bulk stream must not follow the peer to a new connection.
