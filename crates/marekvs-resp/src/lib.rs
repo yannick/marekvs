@@ -24,35 +24,121 @@ pub enum RespError {
     TooLarge,
 }
 
+impl std::fmt::Display for RespError {
+    /// The text after Redis's `-ERR Protocol error: ` prefix.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RespError::Protocol(m) => f.write_str(m),
+            RespError::TooLarge => f.write_str("invalid bulk or multibulk length"),
+        }
+    }
+}
+
 /// Maximum size of a single bulk string in a request (512 MiB).
 pub const MAX_BULK: usize = 512 * 1024 * 1024;
 
 /// Maximum number of arguments in a single multi-bulk request.
 pub const MAX_ARGS: usize = 1024 * 1024;
 
+/// Longest inline command line, and longest `*N` / `$N` header line (64 KiB,
+/// as in Redis `PROTO_INLINE_MAX_SIZE`).
+pub const MAX_INLINE: usize = 64 * 1024;
+
+/// Default cap on one connection's unparsed query buffer (Redis
+/// `client-query-buffer-limit`, 1 GiB).
+pub const DEFAULT_QUERY_BUF_LIMIT: usize = 1024 * 1024 * 1024;
+
+/// Before authentication Redis accepts multibulk requests of at most this many
+/// arguments ...
+pub const UNAUTH_MAX_ARGS: usize = 10;
+
+/// ... and bulk arguments of at most this many bytes.
+pub const UNAUTH_MAX_BULK: usize = 16 * 1024;
+
 /// Compact the parser buffer once this many consumed bytes have accumulated.
 const COMPACT_THRESHOLD: usize = 8192;
 
+/// Resource limits enforced by [`RespParser`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParserLimits {
+    /// Longest inline command / `*N` / `$N` header line.
+    pub max_inline: usize,
+    /// Largest single bulk string (Redis `proto-max-bulk-len`).
+    pub max_bulk: usize,
+    /// Cap on buffered-but-unparsed bytes plus already-parsed arguments of the
+    /// command in flight (Redis `client-query-buffer-limit`).
+    pub max_query_buf: usize,
+}
+
+impl Default for ParserLimits {
+    fn default() -> Self {
+        ParserLimits {
+            max_inline: MAX_INLINE,
+            max_bulk: MAX_BULK,
+            max_query_buf: DEFAULT_QUERY_BUF_LIMIT,
+        }
+    }
+}
+
+/// A multibulk request in flight.
+#[derive(Debug)]
+struct Multibulk {
+    remaining: usize,
+    args: Vec<Vec<u8>>,
+    /// Payload length of the bulk whose header was already parsed.
+    bulk_len: Option<usize>,
+    /// Total bytes copied into `args` so far.
+    arg_bytes: usize,
+}
+
 /// Incremental request parser. Feed raw socket bytes, pull complete commands.
 ///
-/// The parser keeps unconsumed bytes in an internal buffer and re-scans from
-/// the current head on each [`next_command`](Self::next_command) call, so
-/// partial frames split across many [`feed`](Self::feed) calls parse
-/// correctly. Consumed bytes are dropped from the buffer amortized (the head
-/// cursor advances, and the buffer is compacted once enough has been consumed).
+/// The parser keeps unconsumed bytes in an internal buffer. The bytes of the
+/// command in flight stay buffered (so [`buffered`](Self::buffered) deltas
+/// measure whole commands) but the parse position is remembered between
+/// calls: a request delivered in many small reads is scanned and copied once,
+/// not once per read. Consumed bytes are dropped amortized.
+///
+/// Memory is bounded by [`ParserLimits`]; with
+/// [`set_restricted`](Self::set_restricted) the stricter pre-authentication
+/// caps apply (multibulk ≤ [`UNAUTH_MAX_ARGS`], bulk ≤ [`UNAUTH_MAX_BULK`]).
 #[derive(Debug)]
 pub struct RespParser {
     buf: Vec<u8>,
+    /// Start of the command in flight.
     head: usize,
+    /// Parse progress within the command in flight, relative to `head`.
+    pos: usize,
+    /// Bytes after `head + pos` already searched for `\n` without a hit.
+    scanned: usize,
+    mb: Option<Multibulk>,
+    limits: ParserLimits,
+    restricted: bool,
 }
 
 impl RespParser {
-    /// Create an empty parser.
+    /// Create an empty parser with default limits.
     pub fn new() -> Self {
+        Self::with_limits(ParserLimits::default())
+    }
+
+    /// Create an empty parser with explicit limits.
+    pub fn with_limits(limits: ParserLimits) -> Self {
         RespParser {
             buf: Vec::new(),
             head: 0,
+            pos: 0,
+            scanned: 0,
+            mb: None,
+            limits,
+            restricted: false,
         }
+    }
+
+    /// Apply (`true`) or lift (`false`) the pre-authentication caps. Takes
+    /// effect for headers parsed from now on.
+    pub fn set_restricted(&mut self, restricted: bool) {
+        self.restricted = restricted;
     }
 
     /// Append incoming bytes to the internal buffer.
@@ -66,30 +152,214 @@ impl RespParser {
     ///   as raw bytes, followed by its arguments. The consumed bytes are
     ///   removed from the buffer.
     /// * `Ok(None)` — need more data; the buffer is left intact.
-    /// * `Err(_)` — a protocol error; the connection should be closed.
+    /// * `Err(_)` — a protocol error or exceeded limit; the connection should
+    ///   be closed.
     ///
     /// Empty inline lines and empty (`*0`) arrays carry no command and are
     /// skipped transparently.
     pub fn next_command(&mut self) -> Result<Option<Vec<Vec<u8>>>, RespError> {
-        loop {
-            match parse_command(&self.buf[self.head..])? {
-                None => return Ok(None),
-                Some((consumed, args)) => {
-                    self.head += consumed;
-                    self.maybe_compact();
-                    if args.is_empty() {
-                        // Empty inline line or *0 array: no command, keep going.
-                        continue;
-                    }
-                    return Ok(Some(args));
-                }
+        let r = loop {
+            match self.step()? {
+                Step::NeedMore => break None,
+                Step::Skip => {}
+                Step::Command(args) => break Some(args),
+            }
+        };
+        if r.is_none() {
+            let held = self.buf.len() - self.head + self.mb.as_ref().map_or(0, |m| m.arg_bytes);
+            if held > self.limits.max_query_buf {
+                return Err(RespError::Protocol(
+                    "client query buffer limit exceeded".into(),
+                ));
             }
         }
+        self.maybe_compact();
+        Ok(r)
     }
 
     /// Bytes currently buffered but not yet consumed (for metrics/backpressure).
     pub fn buffered(&self) -> usize {
         self.buf.len() - self.head
+    }
+
+    /// Mark the command in flight as finished at `head + pos`.
+    fn finish_frame(&mut self) {
+        self.head += self.pos;
+        self.pos = 0;
+        self.scanned = 0;
+    }
+
+    /// Find the end of the line starting at the parse position, searching
+    /// only bytes not searched before. `Ok(Some(i))` is the offset (relative
+    /// to the parse position) of the `\n`.
+    fn find_line(&mut self, what: &'static str) -> Result<Option<usize>, RespError> {
+        let start = self.head + self.pos;
+        let data = &self.buf[start..];
+        let from = self.scanned.min(data.len());
+        match data[from..].iter().position(|&b| b == b'\n') {
+            Some(rel) => {
+                let nl = from + rel;
+                if nl > self.limits.max_inline {
+                    return Err(RespError::Protocol(what.into()));
+                }
+                Ok(Some(nl))
+            }
+            None => {
+                if data.len() > self.limits.max_inline {
+                    return Err(RespError::Protocol(what.into()));
+                }
+                self.scanned = data.len();
+                Ok(None)
+            }
+        }
+    }
+
+    /// Strict-CRLF line ending at `nl` (offset relative to the parse
+    /// position); returns the content length.
+    fn crlf_content(&self, nl: usize) -> Result<usize, RespError> {
+        let start = self.head + self.pos;
+        if nl == 0 || self.buf[start + nl - 1] != b'\r' {
+            return Err(RespError::Protocol("expected CRLF".into()));
+        }
+        Ok(nl - 1)
+    }
+
+    fn step(&mut self) -> Result<Step, RespError> {
+        if self.mb.is_none() {
+            let Some(&first) = self.buf.get(self.head) else {
+                return Ok(Step::NeedMore);
+            };
+            if first != b'*' {
+                return self.step_inline();
+            }
+            return self.step_multibulk_header();
+        }
+        self.step_bulk()
+    }
+
+    /// Inline command: everything up to the next `\n`, split on ASCII
+    /// whitespace. Accepts `\n` or `\r\n`.
+    fn step_inline(&mut self) -> Result<Step, RespError> {
+        let Some(nl) = self.find_line("too big inline request")? else {
+            return Ok(Step::NeedMore);
+        };
+        let start = self.head;
+        let mut end = nl;
+        if end > 0 && self.buf[start + end - 1] == b'\r' {
+            end -= 1;
+        }
+        let args: Vec<Vec<u8>> = self.buf[start..start + end]
+            .split(|&b| b.is_ascii_whitespace())
+            .filter(|tok| !tok.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect();
+        self.pos = nl + 1;
+        self.finish_frame();
+        Ok(if args.is_empty() {
+            Step::Skip
+        } else {
+            Step::Command(args)
+        })
+    }
+
+    /// `*N\r\n`
+    fn step_multibulk_header(&mut self) -> Result<Step, RespError> {
+        // The leading '*' is part of the line; search/consume it with it.
+        let Some(nl) = self.find_line("too big mbulk count string")? else {
+            return Ok(Step::NeedMore);
+        };
+        let content = self.crlf_content(nl)?;
+        let start = self.head + self.pos;
+        let count = parse_int(&self.buf[start + 1..start + content])?;
+        if count < 0 {
+            // *-1 (null array) is not a valid request: clients don't send nulls.
+            return Err(RespError::Protocol("invalid multibulk length".into()));
+        }
+        let count = count as usize;
+        if count > MAX_ARGS {
+            return Err(RespError::TooLarge);
+        }
+        if self.restricted && count > UNAUTH_MAX_ARGS {
+            return Err(RespError::Protocol(
+                "unauthenticated multibulk length".into(),
+            ));
+        }
+        self.pos += nl + 1;
+        self.scanned = 0;
+        if count == 0 {
+            self.finish_frame();
+            return Ok(Step::Skip);
+        }
+        self.mb = Some(Multibulk {
+            remaining: count,
+            args: Vec::with_capacity(count.min(1024)),
+            bulk_len: None,
+            arg_bytes: 0,
+        });
+        Ok(Step::Skip)
+    }
+
+    /// `$len\r\n<bytes>\r\n` for the next element of the multibulk in flight.
+    fn step_bulk(&mut self) -> Result<Step, RespError> {
+        let bulk_len = self.mb.as_ref().and_then(|m| m.bulk_len);
+        let Some(blen) = bulk_len else {
+            let start = self.head + self.pos;
+            let Some(&first) = self.buf.get(start) else {
+                return Ok(Step::NeedMore);
+            };
+            if first != b'$' {
+                return Err(RespError::Protocol(format!(
+                    "expected '$', got '{}'",
+                    first as char
+                )));
+            }
+            let Some(nl) = self.find_line("too big bulk count string")? else {
+                return Ok(Step::NeedMore);
+            };
+            let content = self.crlf_content(nl)?;
+            let blen = parse_int(&self.buf[start + 1..start + content])?;
+            if blen < 0 {
+                // $-1 (null bulk) inside a request is invalid.
+                return Err(RespError::Protocol("invalid bulk length".into()));
+            }
+            let blen = blen as usize;
+            if blen > self.limits.max_bulk {
+                return Err(RespError::TooLarge);
+            }
+            if self.restricted && blen > UNAUTH_MAX_BULK {
+                return Err(RespError::Protocol("unauthenticated bulk length".into()));
+            }
+            self.pos += nl + 1;
+            self.scanned = 0;
+            if let Some(m) = self.mb.as_mut() {
+                m.bulk_len = Some(blen);
+            }
+            return Ok(Step::Skip);
+        };
+        // Need the payload plus its trailing CRLF.
+        let start = self.head + self.pos;
+        if start + blen + 2 > self.buf.len() {
+            return Ok(Step::NeedMore);
+        }
+        if self.buf[start + blen] != b'\r' || self.buf[start + blen + 1] != b'\n' {
+            return Err(RespError::Protocol("expected CRLF after bulk".into()));
+        }
+        let arg = self.buf[start..start + blen].to_vec();
+        self.pos += blen + 2;
+        let Some(m) = self.mb.as_mut() else {
+            return Ok(Step::NeedMore);
+        };
+        m.arg_bytes += blen;
+        m.args.push(arg);
+        m.bulk_len = None;
+        m.remaining -= 1;
+        if m.remaining > 0 {
+            return Ok(Step::Skip);
+        }
+        let args = std::mem::take(&mut m.args);
+        self.mb = None;
+        self.finish_frame();
+        Ok(Step::Command(args))
     }
 
     fn maybe_compact(&mut self) {
@@ -109,118 +379,12 @@ impl Default for RespParser {
     }
 }
 
-/// Result of one parse attempt: `Some((consumed, args))` on a complete command
-/// (args may be empty for a skipped frame), or `None` if more bytes are needed.
-type ParseStep = Result<Option<(usize, Vec<Vec<u8>>)>, RespError>;
-
-/// Parse one command from the front of `data`.
-///
-/// Returns `Ok(Some((consumed, args)))` on a complete command (`args` may be
-/// empty for a skipped empty inline line or a `*0` array), `Ok(None)` if more
-/// bytes are needed, or `Err` on malformed input.
-fn parse_command(data: &[u8]) -> ParseStep {
-    if data.is_empty() {
-        return Ok(None);
-    }
-    if data[0] == b'*' {
-        parse_multibulk(data)
-    } else {
-        parse_inline(data)
-    }
-}
-
-/// Parse an inline command: everything up to the next `\n`, split on ASCII
-/// whitespace. Accepts either `\n` or `\r\n` line endings.
-fn parse_inline(data: &[u8]) -> ParseStep {
-    let Some(rel_nl) = data.iter().position(|&b| b == b'\n') else {
-        return Ok(None);
-    };
-    let consumed = rel_nl + 1;
-    // Strip a single trailing '\r' (CRLF) if present.
-    let mut line_end = rel_nl;
-    if line_end > 0 && data[line_end - 1] == b'\r' {
-        line_end -= 1;
-    }
-    let line = &data[..line_end];
-    let args: Vec<Vec<u8>> = line
-        .split(|&b| b.is_ascii_whitespace())
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| tok.to_vec())
-        .collect();
-    Ok(Some((consumed, args)))
-}
-
-/// Parse a RESP multi-bulk array of bulk strings: `*N\r\n` then N × `$len\r\n<bytes>\r\n`.
-fn parse_multibulk(data: &[u8]) -> ParseStep {
-    // data[0] == '*'
-    let (num_end, mut pos) = match read_crlf_line(data, 1)? {
-        Some(x) => x,
-        None => return Ok(None),
-    };
-    let count = parse_int(&data[1..num_end])?;
-    if count < 0 {
-        // *-1 (null array) is not a valid request: clients don't send nulls.
-        return Err(RespError::Protocol("invalid multibulk length".into()));
-    }
-    let count = count as usize;
-    if count > MAX_ARGS {
-        return Err(RespError::TooLarge);
-    }
-
-    let mut args: Vec<Vec<u8>> = Vec::with_capacity(count.min(1024));
-    for _ in 0..count {
-        if pos >= data.len() {
-            return Ok(None);
-        }
-        if data[pos] != b'$' {
-            return Err(RespError::Protocol(format!(
-                "expected '$', got '{}'",
-                data[pos] as char
-            )));
-        }
-        let (len_end, len_next) = match read_crlf_line(data, pos + 1)? {
-            Some(x) => x,
-            None => return Ok(None),
-        };
-        let blen = parse_int(&data[pos + 1..len_end])?;
-        if blen < 0 {
-            // $-1 (null bulk) inside a request is invalid.
-            return Err(RespError::Protocol("invalid bulk length".into()));
-        }
-        let blen = blen as usize;
-        if blen > MAX_BULK {
-            return Err(RespError::TooLarge);
-        }
-        let data_start = len_next;
-        let data_end = data_start + blen;
-        // Need the payload plus its trailing CRLF.
-        if data_end + 2 > data.len() {
-            return Ok(None);
-        }
-        if data[data_end] != b'\r' || data[data_end + 1] != b'\n' {
-            return Err(RespError::Protocol("expected CRLF after bulk".into()));
-        }
-        args.push(data[data_start..data_end].to_vec());
-        pos = data_end + 2;
-    }
-    Ok(Some((pos, args)))
-}
-
-/// Read a strict-CRLF-terminated line starting at `start`.
-///
-/// On success returns `(content_end, next)` where the line content is
-/// `data[start..content_end]` and `next` is the index just past the `\n`.
-/// A lone `\n` without a preceding `\r` is a protocol error (typed frames are
-/// strict CRLF). Returns `Ok(None)` if no `\n` has arrived yet.
-fn read_crlf_line(data: &[u8], start: usize) -> Result<Option<(usize, usize)>, RespError> {
-    let Some(rel) = data[start..].iter().position(|&b| b == b'\n') else {
-        return Ok(None);
-    };
-    let nl = start + rel;
-    if nl == start || data[nl - 1] != b'\r' {
-        return Err(RespError::Protocol("expected CRLF".into()));
-    }
-    Ok(Some((nl - 1, nl + 1)))
+/// Outcome of one parser step.
+enum Step {
+    NeedMore,
+    /// Progress made (or an empty frame skipped); call again.
+    Skip,
+    Command(Vec<Vec<u8>>),
 }
 
 /// Parse a signed base-10 integer from ASCII digits (optional leading `-`).

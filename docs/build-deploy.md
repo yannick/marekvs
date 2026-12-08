@@ -160,6 +160,12 @@ default:
 | `MAREKVS_SHARDS` | auto (`available_parallelism`) | Shard-thread count; defaults to the number of CPU cores. |
 | `MAREKVS_SCRIPT_TIME_LIMIT_MS` | `20` | `EVAL`/`EVALSHA` wall-clock budget in ms. Live-settable via `CONFIG SET lua-time-limit`. |
 | `MAREKVS_REPLICAOF` | *(unset)* | `host:port` of an upstream Redis to replicate from at boot (the `REPLICAOF` live-migration path). |
+| `MAREKVS_MAXCLIENTS` | `10000` | Redis `maxclients`. Connections beyond it get `-ERR max number of clients reached` and are closed. |
+| `MAREKVS_CLIENT_QUERY_BUFFER_LIMIT` | `1073741824` (1 GiB) | Redis `client-query-buffer-limit`, in bytes: a connection whose unparsed request exceeds it is sent a protocol error and closed. Inline commands and `*N`/`$N` header lines are separately capped at 64 KiB, and before `AUTH` (when `MAREKVS_REQUIREPASS` is set) requests are limited to 10 arguments and 16 KiB per argument, as in Redis. |
+| `MAREKVS_PROTO_MAX_BULK_LEN` | `536870912` (512 MiB) | Redis `proto-max-bulk-len`, in bytes: largest single argument a client may send. |
+| `MAREKVS_PUBSUB_OUTPUT_BUFFER_LIMIT` | `33554432` (32 MiB) | Redis `client-output-buffer-limit pubsub` hard limit, in bytes: a subscriber with more undelivered messages than this is disconnected. Publishers never block on a slow subscriber. |
+| `MAREKVS_REPL_TIMEOUT_SECS` | `60` | Redis `repl-timeout`: connect/read/write timeout toward an upstream Redis master (`REPLICAOF`), and the longest the live stream may stay silent before the link is dropped and re-established. |
+| `MAREKVS_ADMIN_TOKEN` | *(unset — open)* | When set, `/drain` and `/undrain` on the metrics port require `Authorization: Bearer <token>`. Kubernetes `httpGet` hooks (the operator's preStop) cannot send that header unless the manifest adds `httpHeaders`, so enable it only where the hook is configured accordingly. |
 | `MAREKVS_BACKUP_URL` | *(unset — backups off)* | Backup destination, `s3://bucket[/prefix]` or `file:///abs/path`. The other `MAREKVS_BACKUP_*` and `MAREKVS_RESTORE_*` variables are listed on [Backup & restore](../backup/). |
 
 ```note

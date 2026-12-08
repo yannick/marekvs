@@ -200,6 +200,12 @@ what `just apple-up` automates via `tests/apple_cluster.sh`).
 | `MAREKVS_ZONE` | — | failure domain, gossiped for zone-aware placement |
 | `MAREKVS_ZONE_AWARE` | `0` | spread a partition's replicas across zones; **must be identical cluster-wide** |
 | `MAREKVS_REQUIREPASS` | — | optional AUTH password |
+| `MAREKVS_MAXCLIENTS` | `10000` | max client connections (Redis `maxclients`) |
+| `MAREKVS_CLIENT_QUERY_BUFFER_LIMIT` | `1073741824` | per-connection unparsed-request cap, bytes (Redis `client-query-buffer-limit`) |
+| `MAREKVS_PROTO_MAX_BULK_LEN` | `536870912` | largest single client argument, bytes (Redis `proto-max-bulk-len`) |
+| `MAREKVS_PUBSUB_OUTPUT_BUFFER_LIMIT` | `33554432` | pub/sub subscriber backlog before disconnect, bytes |
+| `MAREKVS_REPL_TIMEOUT_SECS` | `60` | timeout toward an upstream Redis master (`REPLICAOF`) |
+| `MAREKVS_ADMIN_TOKEN` | — | optional bearer token for `/drain` and `/undrain` on the metrics port |
 
 ### Storage engine (ondaDB)
 
