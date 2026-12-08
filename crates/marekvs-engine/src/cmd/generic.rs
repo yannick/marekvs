@@ -328,7 +328,7 @@ pub async fn expiretime(engine: &Arc<Engine>, args: &[Vec<u8>], millis: bool) ->
 }
 
 /// Rewrite the TTL-carrying record with a new deadline (fresh HLC → LWW).
-fn set_deadline(ctx: &ShardCtx, key: &[u8], deadline: u64) -> bool {
+pub(crate) fn set_deadline(ctx: &ShardCtx, key: &[u8], deadline: u64) -> bool {
     match key_type(ctx, key) {
         None => false,
         Some(b's') => {

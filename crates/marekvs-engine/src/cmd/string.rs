@@ -364,7 +364,10 @@ pub async fn getex(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             Err(()) => Reply::wrongtype(),
             Ok(Some(v)) => {
                 if let Some(d) = new_deadline {
-                    write_string(ctx, &key, &v, d);
+                    // The EXPIRE/PERSIST path: it re-stamps the record in
+                    // place, so a PN counter stays a counter (rewriting it as
+                    // a plain string would drop its per-node slots).
+                    crate::cmd::generic::set_deadline(ctx, &key, d);
                 }
                 Reply::Bulk(v)
             }
