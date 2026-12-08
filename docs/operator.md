@@ -233,7 +233,7 @@ every uncertain situation blocks a scale-down rather than risking data.
 | Operator restarts mid-scale-down | State lives in the CR status + the cluster, not in memory; it re-observes and continues. |
 | Pod restart during sampling | Counter sum drops → sample discarded, re-baselined. |
 | CR deleted | Children GC'd via owner refs; PVCs survive. Recreate the CR with the same name to re-adopt the data. |
-| Two operators running | Server-side apply with one field manager keeps them from fighting — but still run a single replica (see below). |
+| Two operators running | Only the Lease holder reconciles (see Leader election). |
 
 ## RBAC
 
@@ -249,21 +249,25 @@ and namespaced children ([`rbac.yaml`](https://github.com/yannick/marekvs/blob/m
 
 No secrets, no `exec`, no node access.
 
-## Single replica today
+## Leader election
 
-```planned title="Operator HA is future work"
-The operator runs as a **single replica** — there is no leader election yet, so
-running two replicas is not supported (server-side apply keeps them from
-corrupting state, but they would still race). Planned follow-ups:
+Replicas elect a leader through a `coordination.k8s.io` Lease
+(`marekvs-operator-leader`); only the holder runs the controller, and a process
+that loses or cannot renew the lease exits and restarts as a follower. A
+follower considers the lease stale only after it has seen the holder's
+`renewTime` unchanged for a full lease duration on its **own** monotonic clock,
+so clock skew between nodes cannot make it steal a live lease. A fresh process
+therefore waits one lease duration (15 s) before taking over from a dead leader.
 
-- Leader election → an HA operator Deployment.
+```planned title="Future work"
 - Disk-fill as a second autoscale signal (needs a data-size gauge in the server
   metrics first).
-- Version rollouts gated on cluster health between pods (today: a plain
-  StatefulSet rolling update when `spec.image` changes — already drain-safe via
-  `preStop`, but not health-gated pod-to-pod).
 - `kubectl scale` subresource support.
 ```
+
+Image changes are rolled out pod by pod through `rollingUpdate.partition`,
+advancing only while every partition is fully replicated and every pod is
+ready.
 
 ## Where to go next
 
