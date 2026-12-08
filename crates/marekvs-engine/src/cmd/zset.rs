@@ -1217,12 +1217,13 @@ fn parse_zmpop_tail(args: &[Vec<u8>], start: usize) -> Result<(Vec<Vec<u8>>, boo
     if numkeys == 0 {
         return Err(Reply::syntax());
     }
-    let numkeys = numkeys as usize;
     let keys_start = start + 1;
-    let where_idx = keys_start + numkeys;
-    if args.len() <= where_idx {
+    // The direction keyword must follow the keys, so one more argument.
+    let Some(numkeys) = crate::cmd::numkeys_fit(numkeys, keys_start, args.len().saturating_sub(1))
+    else {
         return Err(Reply::syntax());
-    }
+    };
+    let where_idx = keys_start + numkeys;
     let max = if eq_ignore_case(&args[where_idx], "MAX") {
         true
     } else if eq_ignore_case(&args[where_idx], "MIN") {
@@ -1384,11 +1385,10 @@ pub async fn zsetop(engine: &Arc<Engine>, args: &[Vec<u8>], op: ZSetOp, store_ds
     if numkeys == 0 {
         return Reply::syntax();
     }
-    let numkeys = numkeys as usize;
     idx += 1;
-    if args.len() < idx + numkeys {
+    let Some(numkeys) = crate::cmd::numkeys_fit(numkeys, idx, args.len()) else {
         return Reply::syntax();
-    }
+    };
     let keys = args[idx..idx + numkeys].to_vec();
     idx += numkeys;
     let mut weights = vec![1.0; numkeys];
@@ -1396,7 +1396,7 @@ pub async fn zsetop(engine: &Arc<Engine>, args: &[Vec<u8>], op: ZSetOp, store_ds
     let mut withscores = false;
     while idx < args.len() {
         if eq_ignore_case(&args[idx], "WEIGHTS") {
-            if args.len() < idx + 1 + numkeys {
+            if args.len() - idx < 1 + numkeys {
                 return Reply::syntax();
             }
             for j in 0..numkeys {
@@ -1521,10 +1521,9 @@ pub async fn zintercard(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if numkeys == 0 {
         return Reply::syntax();
     }
-    let numkeys = numkeys as usize;
-    if args.len() < 2 + numkeys {
+    let Some(numkeys) = crate::cmd::numkeys_fit(numkeys, 2, args.len()) else {
         return Reply::syntax();
-    }
+    };
     let mut limit = usize::MAX;
     let mut idx = 2 + numkeys;
     while idx < args.len() {

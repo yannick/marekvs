@@ -279,3 +279,34 @@ async fn setrange_refuses_to_grow_past_512mb_without_allocating() {
     assert_eq!(int(cmd(&e, &["SETRANGE", "k", "3", "ab"]).await), 5);
     assert_eq!(cmd(&e, &["GET", "k"]).await, Reply::Bulk(b"\0\0\0ab".to_vec()));
 }
+
+// ---- 1: numkeys overflow ----------------------------------------------------
+
+#[tokio::test]
+async fn numkeys_larger_than_the_arguments_is_an_error_not_a_panic() {
+    let (_d, e) = engine();
+    cmd(&e, &["ZADD", "z", "1", "a"]).await;
+    let huge = "18446744073709551615";
+    for args in [
+        vec!["ZUNION", huge, "z"],
+        vec!["ZINTER", huge, "z"],
+        vec!["ZDIFF", huge, "z"],
+        vec!["ZUNIONSTORE", "d", huge, "z"],
+        vec!["ZINTERSTORE", "d", huge, "z"],
+        vec!["ZDIFFSTORE", "d", huge, "z"],
+        vec!["ZINTERCARD", huge, "z"],
+        vec!["ZMPOP", huge, "z", "MIN"],
+        vec!["BZMPOP", "0.01", huge, "z", "MIN"],
+        vec!["LMPOP", huge, "l", "LEFT"],
+        vec!["LMPOP", MAXI, "l", "LEFT"],
+        vec!["BLMPOP", "0.01", huge, "l", "LEFT"],
+        vec!["SINTERCARD", huge, "s"],
+        vec!["ZUNION", "5", "z"],
+        vec!["EVAL", "return 1", MAXI],
+    ] {
+        let m = err(cmd(&e, &args).await);
+        assert!(m.starts_with("ERR "), "{args:?}: {m}");
+    }
+    // Sane forms still work.
+    assert_eq!(arr_len(cmd(&e, &["ZUNION", "1", "z"]).await), 1);
+}

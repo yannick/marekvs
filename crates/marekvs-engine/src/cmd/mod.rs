@@ -482,6 +482,16 @@ pub fn set_ttl_deadline(n: i64, mult: u64, absolute: bool, now: u64) -> Option<u
     expire_deadline(n, mult, absolute, now)
 }
 
+/// Validate a client `numkeys` against the arguments actually present.
+/// `Some(n)` when `n` keys starting at `args[first]` fit in `len` arguments;
+/// `None` when they do not, including when the sum would overflow `usize`
+/// (`numkeys` is client-chosen up to `u64::MAX`, and `first + numkeys` on the
+/// raw value panics a release server).
+pub fn numkeys_fit(numkeys: u64, first: usize, len: usize) -> Option<usize> {
+    let n = usize::try_from(numkeys).ok()?;
+    (first.checked_add(n)? <= len).then_some(n)
+}
+
 /// `ERR invalid expire time in '<cmd>' command`.
 pub fn invalid_expire(cmd: &str) -> Reply {
     Reply::Err(format!(

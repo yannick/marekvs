@@ -455,12 +455,11 @@ fn parse_eval(args: &[Vec<u8>]) -> Result<KeysArgv, Reply> {
     if numkeys < 0 {
         return Err(Reply::err("ERR Number of keys can't be negative"));
     }
-    let numkeys = numkeys as usize;
-    if args.len() < 3 + numkeys {
+    let Some(numkeys) = crate::cmd::numkeys_fit(numkeys.unsigned_abs(), 3, args.len()) else {
         return Err(Reply::err(
             "ERR Number of keys can't be greater than number of args",
         ));
-    }
+    };
     let keys: Vec<Vec<u8>> = args[3..3 + numkeys].to_vec();
     let argv: Vec<Vec<u8>> = args[3 + numkeys..].to_vec();
     Ok((keys, argv))

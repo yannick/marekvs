@@ -549,12 +549,16 @@ fn parse_lmpop_tail(args: &[Vec<u8>], start: usize) -> Result<(Vec<Vec<u8>>, boo
     if numkeys <= 0 {
         return Err(Reply::syntax());
     }
-    let numkeys = numkeys as usize;
     let keys_start = start + 1;
-    let dir_idx = keys_start + numkeys;
-    if args.len() <= dir_idx {
+    // The direction keyword must follow the keys, so one more argument.
+    let Some(numkeys) = crate::cmd::numkeys_fit(
+        numkeys.unsigned_abs(),
+        keys_start,
+        args.len().saturating_sub(1),
+    ) else {
         return Err(Reply::syntax());
-    }
+    };
+    let dir_idx = keys_start + numkeys;
     let left = if eq_ignore_case(&args[dir_idx], "LEFT") {
         true
     } else if eq_ignore_case(&args[dir_idx], "RIGHT") {

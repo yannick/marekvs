@@ -538,10 +538,9 @@ pub async fn sintercard(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     let Some(numkeys) = parse_u64(&args[1]) else {
         return Reply::not_int();
     };
-    let numkeys = numkeys as usize;
-    if numkeys == 0 || args.len() < 2 + numkeys {
+    let Some(numkeys) = crate::cmd::numkeys_fit(numkeys, 2, args.len()).filter(|n| *n > 0) else {
         return Reply::syntax();
-    }
+    };
     let mut limit = usize::MAX;
     if args.len() > 2 + numkeys {
         if !eq_ignore_case(&args[2 + numkeys], "LIMIT") {
