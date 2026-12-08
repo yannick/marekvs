@@ -332,7 +332,7 @@ Limits to know about:
 - **Authentication only.** The stream after the handshake is neither encrypted
   nor integrity-protected; an on-path attacker can still read or alter it.
   Keep the mesh port on a private network or an encrypted overlay.
-- **Gossip is not covered.** chitchat 0.9 has no authentication; its only
+- **Gossip is not covered.** chitchat (0.14) has no authentication; its only
   check is a cleartext `cluster_id` string. A host that can reach the UDP
   gossip port can still announce members or phases. A derived `cluster_id`
   would add only a replayable cleartext token while splitting a cluster

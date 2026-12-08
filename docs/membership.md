@@ -32,7 +32,7 @@ Gossip runs on chitchat 0.14 pinned to wire protocol `V0` (byte-compatible with
 0.9, so a rolling upgrade does not split the cluster); `V1` (compressed digests)
 must not be enabled until every node runs a build that decodes it.
 
-Gossip is **not authenticated** (chitchat 0.9 offers only a cleartext
+Gossip is **not authenticated** (chitchat 0.14 offers only a cleartext
 `cluster_id` match); `MAREKVS_CLUSTER_SECRET` protects the replication mesh, not
 the gossip port. Restrict `:7946` with a network policy. See
 [Securing the mesh](../replication/#securing-the-mesh).
