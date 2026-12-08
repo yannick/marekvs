@@ -12,7 +12,7 @@
 //! process as a follower within seconds. Fail-fast beats fail-ambiguous.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use k8s_openapi::api::coordination::v1::Lease;
 use kube::api::{Api, Patch, PatchParams, PostParams};
@@ -29,27 +29,54 @@ pub const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 pub const LEASE_NAME: &str = "marekvs-operator-leader";
 
-/// True when `renew_time` is older than `LEASE_DURATION` — i.e. the recorded
-/// holder stopped renewing and the lease may be taken.
+/// Decides whether a lease someone else holds has gone stale.
 ///
-/// Split out and pure so the expiry rule is unit-testable without a cluster.
-pub fn lease_expired(renew_epoch: Option<i64>, now_epoch: i64, duration_secs: i64) -> bool {
-    match renew_epoch {
-        None => true,
-        Some(t) => now_epoch.saturating_sub(t) >= duration_secs,
+/// Expiry is judged on OUR monotonic clock, never by comparing the holder's
+/// `renewTime` (its wall clock) with ours: a follower whose clock runs ahead
+/// by more than the lease duration would otherwise steal a live lease and
+/// run two controllers (client-go's leaderelection does the same). The lease
+/// counts as expired once its `(holder, renewTime)` record has been seen
+/// unchanged for a full `duration`. The price is that a fresh process waits
+/// one duration before taking over a dead leader's lease.
+#[derive(Debug, Default)]
+pub struct Observer {
+    record: Option<(String, Option<String>)>,
+    since: Option<Instant>,
+}
+
+impl Observer {
+    /// Feed the lease as just read; true when it may be taken.
+    pub fn expired(
+        &mut self,
+        holder: &str,
+        renew: Option<&str>,
+        now: Instant,
+        duration: Duration,
+    ) -> bool {
+        // Nobody holds it (released, or never renewed): free immediately.
+        if holder.is_empty() || renew.is_none() {
+            return true;
+        }
+        let rec = (holder.to_string(), renew.map(str::to_string));
+        if self.record.as_ref() != Some(&rec) {
+            self.record = Some(rec);
+            self.since = Some(now);
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        now.saturating_duration_since(since) >= duration
     }
 }
 
-fn now_micros_rfc3339() -> String {
-    k8s_openapi::jiff::Timestamp::now().to_string()
+/// `MicroTime` wire format: RFC3339 with exactly six fractional digits (the
+/// API server parses it with a fixed-width layout; jiff's default `Display`
+/// prints however many digits the clock yields).
+fn micro_time(ts: k8s_openapi::jiff::Timestamp) -> String {
+    ts.strftime("%Y-%m-%dT%H:%M:%S.%6fZ").to_string()
 }
 
-/// Parse a `microTime`/RFC3339 stamp back to epoch seconds.
-fn epoch_of(stamp: &str) -> Option<i64> {
-    stamp
-        .parse::<k8s_openapi::jiff::Timestamp>()
-        .ok()
-        .map(|t| t.as_second())
+fn now_micros_rfc3339() -> String {
+    micro_time(k8s_openapi::jiff::Timestamp::now())
 }
 
 /// Block until this process holds the lease, then keep renewing it in a
@@ -59,8 +86,9 @@ fn epoch_of(stamp: &str) -> Option<i64> {
 pub async fn acquire_and_keep(client: Client, ns: &str, identity: &str) -> anyhow::Result<()> {
     let leases: Api<Lease> = Api::namespaced(client, ns);
 
+    let mut observer = Observer::default();
     loop {
-        match try_acquire(&leases, identity).await {
+        match try_acquire(&leases, identity, &mut observer).await {
             Ok(true) => break,
             Ok(false) => {}
             Err(e) => tracing::warn!(%e, "lease acquisition attempt failed"),
@@ -72,9 +100,10 @@ pub async fn acquire_and_keep(client: Client, ns: &str, identity: &str) -> anyho
     let leases = Arc::new(leases);
     let identity = identity.to_string();
     tokio::spawn(async move {
+        let mut observer = Observer::default();
         loop {
             tokio::time::sleep(RENEW_INTERVAL).await;
-            match try_acquire(&leases, &identity).await {
+            match try_acquire(&leases, &identity, &mut observer).await {
                 Ok(true) => {}
                 Ok(false) => {
                     // Someone else holds it: we were partitioned or paused
@@ -93,8 +122,11 @@ pub async fn acquire_and_keep(client: Client, ns: &str, identity: &str) -> anyho
 }
 
 /// One acquire/renew attempt. `Ok(true)` = we hold the lease.
-async fn try_acquire(leases: &Api<Lease>, identity: &str) -> anyhow::Result<bool> {
-    let now = k8s_openapi::jiff::Timestamp::now().as_second();
+async fn try_acquire(
+    leases: &Api<Lease>,
+    identity: &str,
+    observer: &mut Observer,
+) -> anyhow::Result<bool> {
     let existing = leases.get_opt(LEASE_NAME).await?;
 
     let Some(lease) = existing else {
@@ -124,13 +156,17 @@ async fn try_acquire(leases: &Api<Lease>, identity: &str) -> anyhow::Result<bool
         spec.lease_duration_seconds
             .unwrap_or(LEASE_DURATION.as_secs() as i32),
     );
-    let renewed = spec
-        .renew_time
-        .as_ref()
-        .and_then(|t| epoch_of(&t.0.to_string()));
+    let renewed = spec.renew_time.as_ref().map(|t| t.0.to_string());
 
     let ours = holder == identity;
-    if !ours && !lease_expired(renewed, now, duration) {
+    if !ours
+        && !observer.expired(
+            &holder,
+            renewed.as_deref(),
+            Instant::now(),
+            Duration::from_secs(duration.max(1) as u64),
+        )
+    {
         return Ok(false);
     }
 
@@ -163,28 +199,53 @@ async fn try_acquire(leases: &Api<Lease>, identity: &str) -> anyhow::Result<bool
 mod tests {
     use super::*;
 
+    const D: Duration = Duration::from_secs(15);
+
     #[test]
-    fn a_lease_never_renewed_is_expired() {
-        assert!(lease_expired(None, 1000, 15));
+    fn a_lease_with_no_holder_or_renewal_is_free() {
+        let mut o = Observer::default();
+        let t = Instant::now();
+        assert!(o.expired("", Some("x"), t, D));
+        assert!(o.expired("a", None, t, D));
+    }
+
+    /// The first sight of a lease never counts as expired, however old its
+    /// stamp looks: only OUR clock decides.
+    #[test]
+    fn first_observation_waits_a_full_duration() {
+        let mut o = Observer::default();
+        let t = Instant::now();
+        assert!(!o.expired("a", Some("2001-01-01T00:00:00.000000Z"), t, D));
+        assert!(!o.expired("a", Some("2001-01-01T00:00:00.000000Z"), t + D / 2, D));
+        assert!(o.expired("a", Some("2001-01-01T00:00:00.000000Z"), t + D, D));
+    }
+
+    /// A holder whose wall clock is far behind ours but which keeps renewing
+    /// (the stamp keeps changing) is never stolen from.
+    #[test]
+    fn a_renewing_holder_is_never_expired_whatever_its_clock_says() {
+        let mut o = Observer::default();
+        let t = Instant::now();
+        for i in 0..10u32 {
+            let stamp = format!("1999-01-01T00:00:{:02}.000000Z", i);
+            assert!(!o.expired("a", Some(&stamp), t + D * i, D));
+        }
     }
 
     #[test]
-    fn a_freshly_renewed_lease_is_held() {
-        assert!(!lease_expired(Some(1000), 1005, 15));
+    fn a_new_holder_restarts_the_clock() {
+        let mut o = Observer::default();
+        let t = Instant::now();
+        assert!(!o.expired("a", Some("s"), t, D));
+        assert!(!o.expired("b", Some("s"), t + D, D));
+        assert!(o.expired("b", Some("s"), t + D * 2, D));
     }
 
-    /// Exactly at the duration the lease is takeable — a follower must not
-    /// have to wait an extra tick past a holder that is definitively gone.
     #[test]
-    fn expiry_is_inclusive_at_the_duration() {
-        assert!(lease_expired(Some(1000), 1015, 15));
-        assert!(!lease_expired(Some(1000), 1014, 15));
-    }
-
-    /// Clock skew that puts `now` before the renewal must not be read as an
-    /// expired lease — that would let a follower steal an active one.
-    #[test]
-    fn backwards_clock_does_not_expire_a_live_lease() {
-        assert!(!lease_expired(Some(2000), 1000, 15));
+    fn micro_time_has_six_fraction_digits() {
+        let ts = k8s_openapi::jiff::Timestamp::from_second(1_000_000_000).unwrap();
+        assert_eq!(micro_time(ts), "2001-09-09T01:46:40.000000Z");
+        let ts = k8s_openapi::jiff::Timestamp::from_nanosecond(1_500_000_000_123_456_789).unwrap();
+        assert_eq!(micro_time(ts), "2017-07-14T02:40:00.123456Z");
     }
 }
