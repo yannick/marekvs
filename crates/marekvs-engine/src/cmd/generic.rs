@@ -722,6 +722,22 @@ pub async fn rename(engine: &Arc<Engine>, args: &[Vec<u8>], nx: bool) -> Reply {
         return Reply::wrong_args("rename");
     }
     let (src, dst) = (args[1].clone(), args[2].clone());
+    if src == dst {
+        // Redis (>= 3.2): the key must exist; then RENAME is a no-op OK and
+        // RENAMENX reports "destination exists" (0). Falling through would
+        // clobber the key (del dst) and then delete the source: data loss.
+        engine.ensure_local(&src).await;
+        let s = src.clone();
+        let exists = engine
+            .store
+            .run_key(&src, move |ctx| key_type(ctx, &s).is_some())
+            .await;
+        return match (exists, nx) {
+            (false, _) => Reply::err("ERR no such key"),
+            (true, true) => Reply::Int(0),
+            (true, false) => Reply::ok(),
+        };
+    }
     // Source records are read locally; the NX guard checks dst existence.
     // Both need cluster-remote keys fetched first.
     engine.ensure_local(&src).await;

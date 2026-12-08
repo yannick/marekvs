@@ -445,3 +445,21 @@ async fn blocking_and_debug_sleep_timeouts_are_validated() {
     assert_eq!(cmd(&e, &["DEBUG", "SLEEP", "0"]).await, Reply::ok());
     assert_eq!(cmd(&e, &["DEBUG", "SLEEP", "0.01"]).await, Reply::ok());
 }
+
+// ---- 6: RENAME onto itself ---------------------------------------------------
+
+#[tokio::test]
+async fn rename_same_key_keeps_it() {
+    let (_d, e) = engine();
+    cmd(&e, &["SET", "k", "v"]).await;
+    cmd(&e, &["HSET", "h", "f", "1"]).await;
+    assert_eq!(cmd(&e, &["RENAME", "k", "k"]).await, Reply::ok());
+    assert_eq!(cmd(&e, &["GET", "k"]).await, Reply::Bulk(b"v".to_vec()));
+    assert_eq!(int(cmd(&e, &["RENAMENX", "k", "k"]).await), 0);
+    assert_eq!(cmd(&e, &["GET", "k"]).await, Reply::Bulk(b"v".to_vec()));
+    assert_eq!(cmd(&e, &["RENAME", "h", "h"]).await, Reply::ok());
+    assert_eq!(cmd(&e, &["HGET", "h", "f"]).await, Reply::Bulk(b"1".to_vec()));
+    // Missing key is still an error, same key or not.
+    assert_eq!(err(cmd(&e, &["RENAME", "nokey", "nokey"]).await), "ERR no such key");
+    assert_eq!(err(cmd(&e, &["RENAMENX", "nokey", "nokey"]).await), "ERR no such key");
+}
