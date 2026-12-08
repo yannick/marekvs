@@ -64,7 +64,10 @@ fn tombstone_head(ctx: &ShardCtx, key: &[u8], ctype: u8) -> u64 {
 /// head point read.
 pub(crate) fn clear_collection_under_string(ctx: &ShardCtx, key: &[u8]) {
     if let Some((env, ctype, _)) = get_head(ctx, key) {
-        if !env.is_tombstone() && !env.is_expired(now_ms()) {
+        // Budget ledgers are the one exception (design/13): a string over a
+        // budget deliberately only shadows it, so escrow outstanding with
+        // other nodes survives and DEL of the string un-shadows the ledger.
+        if !env.is_tombstone() && !env.is_expired(now_ms()) && ctype != head::CTYPE_BUDGET {
             tombstone_head(ctx, key, ctype);
         }
     }
