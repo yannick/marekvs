@@ -463,3 +463,35 @@ async fn rename_same_key_keeps_it() {
     assert_eq!(err(cmd(&e, &["RENAME", "nokey", "nokey"]).await), "ERR no such key");
     assert_eq!(err(cmd(&e, &["RENAMENX", "nokey", "nokey"]).await), "ERR no such key");
 }
+
+// ---- 13: XADD id overflow ---------------------------------------------------------
+
+#[tokio::test]
+async fn xadd_id_increment_never_wraps() {
+    let (_d, e) = engine();
+    let max = "18446744073709551615";
+    let smaller = "ERR The ID specified in XADD is equal or smaller than the target stream top item";
+    // ms-* when the last seq of that ms is u64::MAX: nothing fits.
+    assert_eq!(
+        cmd(&e, &["XADD", "s", &format!("7-{max}"), "f", "v"]).await,
+        Reply::Bulk(format!("7-{max}").into_bytes())
+    );
+    assert_eq!(err(cmd(&e, &["XADD", "s", "7-*", "f", "v"]).await), smaller);
+    assert_eq!(int(cmd(&e, &["XLEN", "s"]).await), 1);
+    // `*` just moves on to the current time; the stream is not exhausted.
+    assert!(matches!(cmd(&e, &["XADD", "s", "*", "f", "v"]).await, Reply::Bulk(_)));
+    // Last id MAX-MAX: nothing can follow, with `*`, `ms-*` or an explicit id.
+    let id = format!("{max}-{max}");
+    assert_eq!(
+        cmd(&e, &["XADD", "t", &id, "f", "v"]).await,
+        Reply::Bulk(id.clone().into_bytes())
+    );
+    assert_eq!(
+        err(cmd(&e, &["XADD", "t", "*", "f", "v"]).await),
+        "ERR The stream has exhausted the last possible ID, unable to add more items"
+    );
+    assert_eq!(err(cmd(&e, &["XADD", "t", &format!("{max}-*"), "f", "v"]).await), smaller);
+    assert_eq!(int(cmd(&e, &["XLEN", "t"]).await), 1);
+    // 0-* on an empty stream is 0-1, never the invalid 0-0.
+    assert_eq!(cmd(&e, &["XADD", "u", "0-*", "f", "v"]).await, Reply::Bulk(b"0-1".to_vec()));
+}
