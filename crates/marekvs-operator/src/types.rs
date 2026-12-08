@@ -302,6 +302,42 @@ pub struct MarekvsClusterStatus {
     pub last_backup_time: Option<String>,
 }
 
+impl MarekvsClusterStatus {
+    /// Every optional status field, camelCase as serialized.
+    const OPTIONAL_FIELDS: &'static [&'static str] = &[
+        "phase",
+        "message",
+        "desiredNodes",
+        "readyNodes",
+        "underreplicatedPartitions",
+        "opsPerSecond",
+        "lastScaleEpoch",
+        "lastOpsTotal",
+        "lastSampleEpoch",
+        "rolloutPartition",
+        "updatedNodes",
+        "lastBackupTime",
+    ];
+
+    /// The JSON merge patch that makes the stored status equal `self`.
+    ///
+    /// Fields are `skip_serializing_if = None`, and a JSON merge patch leaves
+    /// absent keys untouched, so a plain serialization can never CLEAR a
+    /// field. That left `rolloutPartition: 0` behind after a rollout finished;
+    /// the next rollout then read it as "already released" and skipped the
+    /// freeze, letting Kubernetes replace pods ungated. Absent optionals are
+    /// therefore sent as explicit `null`, which deletes them.
+    pub fn to_merge_patch(&self) -> serde_json::Value {
+        let mut v = serde_json::to_value(self).expect("status serializes");
+        if let Some(o) = v.as_object_mut() {
+            for k in Self::OPTIONAL_FIELDS {
+                o.entry(*k).or_insert(serde_json::Value::Null);
+            }
+        }
+        v
+    }
+}
+
 /// A standard Kubernetes status condition.
 ///
 /// The operator used to fail invisibly: metric scrapes returned empty on
@@ -394,6 +430,44 @@ pub fn default_up_cooldown() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_patch_clears_absent_optionals() {
+        let patch = MarekvsClusterStatus::default().to_merge_patch();
+        assert!(patch["rolloutPartition"].is_null());
+        assert!(patch.as_object().unwrap().contains_key("rolloutPartition"));
+    }
+
+    /// Guards `OPTIONAL_FIELDS` against a new `Option` status field that
+    /// would silently become impossible to clear.
+    #[test]
+    fn merge_patch_covers_every_optional_field() {
+        let full = MarekvsClusterStatus {
+            phase: Some("p".into()),
+            message: Some("m".into()),
+            desired_nodes: Some(1),
+            ready_nodes: Some(1),
+            underreplicated_partitions: Some(1),
+            ops_per_second: Some("1".into()),
+            last_scale_epoch: Some(1),
+            last_ops_total: Some(1.0),
+            last_sample_epoch: Some(1),
+            conditions: vec![Condition::default()],
+            rollout_partition: Some(1),
+            updated_nodes: Some(1),
+            last_backup_time: Some("t".into()),
+        };
+        let populated = serde_json::to_value(&full).unwrap();
+        let cleared = MarekvsClusterStatus::default().to_merge_patch();
+        for k in populated.as_object().unwrap().keys() {
+            if k != "conditions" {
+                assert!(
+                    cleared.as_object().unwrap().contains_key(k),
+                    "{k} cannot be cleared by a merge patch"
+                );
+            }
+        }
+    }
 
     /// The shipped example must always parse with the real types — this is
     /// the drift guard between k8s/operator/example-cluster.yaml and the CRD.
