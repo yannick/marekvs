@@ -229,3 +229,36 @@ async fn expire_honours_nx_xx_gt_lt() {
     // Errors leave the TTL untouched.
     assert!(int(cmd(&e, &["TTL", "k"]).await) > 0);
 }
+
+// ---- 8: SET NX/XX/MSETNX see keys of any type ---------------------------------
+
+#[tokio::test]
+async fn set_nx_xx_and_msetnx_treat_any_type_as_existing() {
+    let (_d, e) = engine();
+    cmd(&e, &["HSET", "h", "f", "1"]).await;
+    cmd(&e, &["RPUSH", "l", "a"]).await;
+    // NX on a hash: refused, hash untouched.
+    assert_eq!(cmd(&e, &["SET", "h", "x", "NX"]).await, Reply::Null);
+    assert_eq!(cmd(&e, &["TYPE", "h"]).await, Reply::Simple("hash"));
+    assert_eq!(int(cmd(&e, &["SETNX", "l", "x"]).await), 0);
+    assert_eq!(int(cmd(&e, &["MSETNX", "fresh", "1", "h", "2"]).await), 0);
+    assert_eq!(int(cmd(&e, &["EXISTS", "fresh"]).await), 0);
+    // XX on a missing key: refused; on a hash: allowed and replaces it.
+    assert_eq!(cmd(&e, &["SET", "nokey", "x", "XX"]).await, Reply::Null);
+    assert_eq!(cmd(&e, &["SET", "h", "x", "XX"]).await, Reply::ok());
+    assert_eq!(cmd(&e, &["GET", "h"]).await, Reply::Bulk(b"x".to_vec()));
+    assert_eq!(cmd(&e, &["TYPE", "h"]).await, Reply::Simple("string"));
+    // The old hash is gone for good, not shadowed: DEL leaves nothing behind.
+    assert_eq!(int(cmd(&e, &["DEL", "h"]).await), 1);
+    assert_eq!(int(cmd(&e, &["EXISTS", "h"]).await), 0);
+    assert_eq!(cmd(&e, &["HGETALL", "h"]).await, Reply::Map(vec![]));
+    // Plain SET over a list replaces it too.
+    assert_eq!(cmd(&e, &["SET", "l", "s"]).await, Reply::ok());
+    assert_eq!(int(cmd(&e, &["DEL", "l"]).await), 1);
+    assert_eq!(int(cmd(&e, &["EXISTS", "l"]).await), 0);
+    assert_eq!(int(cmd(&e, &["LLEN", "l"]).await), 0);
+    // SET GET over a non-string is WRONGTYPE and must not clobber it.
+    cmd(&e, &["SADD", "s", "m"]).await;
+    assert!(err(cmd(&e, &["SET", "s", "v", "GET"]).await).starts_with("WRONGTYPE"));
+    assert_eq!(int(cmd(&e, &["SCARD", "s"]).await), 1);
+}

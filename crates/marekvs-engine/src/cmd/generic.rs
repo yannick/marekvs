@@ -38,19 +38,34 @@ pub fn del_key_hlc(ctx: &ShardCtx, key: &[u8]) -> Option<u64> {
         }
         // Lists are head-gated collections (ctype 5); they take the head-
         // tombstone path below, same as hash/set/zset.
-        Some(ctype) => {
-            // Head tombstone whose payload carries del_hlc = delete clock;
-            // every element older than it is dead (design/02).
-            let hlc = ctx.hlc.now();
-            let env = Envelope {
-                flags: marekvs_core::envelope::COLLECTION_HEAD | marekvs_core::envelope::TOMBSTONE,
-                hlc,
-                origin: ctx.node_id,
-                ttl_deadline_ms: 0,
-            };
-            let val = env.encode_with(&head::encode(ctype, hlc));
-            write_merged(ctx, &ikey::head_key(key), &val);
-            Some(hlc)
+        Some(ctype) => Some(tombstone_head(ctx, key, ctype)),
+    }
+}
+
+/// Write a head tombstone whose payload carries `del_hlc` = the delete clock;
+/// every element older than it is dead (design/02). Returns that clock.
+fn tombstone_head(ctx: &ShardCtx, key: &[u8], ctype: u8) -> u64 {
+    let hlc = ctx.hlc.now();
+    let env = Envelope {
+        flags: marekvs_core::envelope::COLLECTION_HEAD | marekvs_core::envelope::TOMBSTONE,
+        hlc,
+        origin: ctx.node_id,
+        ttl_deadline_ms: 0,
+    };
+    let val = env.encode_with(&head::encode(ctype, hlc));
+    write_merged(ctx, &ikey::head_key(key), &val);
+    hlc
+}
+
+/// Make room for a string write: a live collection under `key` is deleted
+/// outright. `key_type` lets a string record shadow a collection head, so
+/// without this a `SET` over a hash would merely hide it and a later `DEL`,
+/// `GETDEL` or expiry of the string would resurrect the old members. One
+/// head point read.
+pub(crate) fn clear_collection_under_string(ctx: &ShardCtx, key: &[u8]) {
+    if let Some((env, ctype, _)) = get_head(ctx, key) {
+        if !env.is_tombstone() && !env.is_expired(now_ms()) {
+            tombstone_head(ctx, key, ctype);
         }
     }
 }

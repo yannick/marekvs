@@ -12,9 +12,10 @@ use std::sync::Arc;
 use crate::cmd::{
     eq_ignore_case, fmt_f64, invalid_expire, parse_f64, parse_i64, set_ttl_deadline,
 };
+use crate::cmd::generic::clear_collection_under_string;
 use crate::reply::Reply;
 use crate::store::{
-    check_type, fault_on_error, new_lww, new_tombstone, now_ms, read_envelope, read_lww, with_lww,
+    check_type, fault_on_error, key_type, new_lww, new_tombstone, now_ms, read_envelope, read_lww, with_lww,
     write_merged, ShardCtx,
 };
 use crate::Engine;
@@ -191,40 +192,37 @@ pub async fn set(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     engine
         .store
         .run_key(&args[1], move |ctx| {
-            // SET overwrites any type in Redis (our string record shadows
-            // collections via key_type priority), so the plain form needs
-            // NO reads at all — the type gate only matters for SET ... GET,
-            // and the old value only for NX/XX/KEEPTTL/GET.
+            // SET overwrites any type in Redis. NX/XX therefore ask "does the
+            // key exist as ANY type" (key_type), and the write below deletes a
+            // collection it replaces (a string record alone would only shadow
+            // it). SET ... GET is the exception: it is WRONGTYPE on non-strings.
             if get_old && check_type(ctx, &key, b's').is_err() {
                 return Reply::wrongtype();
             }
-            let need_old = nx || xx || keepttl || get_old;
-            // Only SET ... GET needs the old value; NX/XX/KEEPTTL need its
-            // envelope, which is read without copying the payload. The old
-            // value is materialized like GET's: a counter replies with its
-            // decimal, not its stored state.
+            // Only SET ... GET needs the old value; KEEPTTL needs the live
+            // TTL, whichever type carries it. Both are read without more
+            // work than they need.
             let ik = ikey::string_key(&key);
             let old: Option<(Envelope, Option<Vec<u8>>)> = if get_old {
                 read_lww(ctx, &ik, 0).map(|(env, v)| (env, materialize_string(env.rtype(), v)))
-            } else if need_old {
-                fault_on_error(read_envelope(ctx, &ik, 0)).map(|env| (env, None))
             } else {
                 None
             };
             let old_reply = |old: Option<(Envelope, Option<Vec<u8>>)>| {
                 old.and_then(|(_, v)| v).map_or(Reply::Null, Reply::Bulk)
             };
-            if need_old {
-                let exists = old.is_some();
+            if nx || xx {
+                let exists = key_type(ctx, &key).is_some();
                 if (nx && exists) || (xx && !exists) {
                     return if get_old { old_reply(old) } else { Reply::Null };
                 }
             }
             let deadline = if keepttl {
-                old.as_ref().map_or(0, |(env, _)| env.ttl_deadline_ms)
+                crate::cmd::generic::ttl_envelope(ctx, &key).map_or(0, |env| env.ttl_deadline_ms)
             } else {
                 ttl.unwrap_or(0)
             };
+            clear_collection_under_string(ctx, &key);
             write_string(ctx, &key, &value, deadline);
             if get_old {
                 old_reply(old)
@@ -276,6 +274,7 @@ pub async fn setex(engine: &Arc<Engine>, args: &[Vec<u8>], mult: u64) -> Reply {
     engine
         .store
         .run_key(&args[1], move |ctx| {
+            clear_collection_under_string(ctx, &key);
             write_string(ctx, &key, &value, deadline);
             Reply::ok()
         })
@@ -623,6 +622,9 @@ pub async fn mset(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             engine
                 .store
                 .run(pid, move |ctx| {
+                    for (k, _) in &pairs {
+                        clear_collection_under_string(ctx, k);
+                    }
                     let items: Vec<(Vec<u8>, Vec<u8>)> = pairs
                         .iter()
                         .map(|(k, v)| {
@@ -660,9 +662,7 @@ pub async fn msetnx(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         let key = pair[0].clone();
         let exists = engine
             .store
-            .run_key(&pair[0], move |ctx| {
-                fault_on_error(read_envelope(ctx, &ikey::string_key(&key), 0)).is_some()
-            })
+            .run_key(&pair[0], move |ctx| key_type(ctx, &key).is_some())
             .await;
         if exists {
             return Reply::Int(0);
@@ -672,7 +672,10 @@ pub async fn msetnx(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         let (key, value) = (pair[0].clone(), pair[1].clone());
         engine
             .store
-            .run_key(&pair[0], move |ctx| write_string(ctx, &key, &value, 0))
+            .run_key(&pair[0], move |ctx| {
+                clear_collection_under_string(ctx, &key);
+                write_string(ctx, &key, &value, 0);
+            })
             .await;
     }
     Reply::Int(1)
