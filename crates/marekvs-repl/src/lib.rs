@@ -2490,7 +2490,8 @@ impl ReplEngine {
                         .await;
                 }
             }
-            PeerMsg::Hello { .. } => {}
+            // Consumed by the mesh reader; never reaches the engine.
+            PeerMsg::Hello { .. } | PeerMsg::Fragment { .. } => {}
             PeerMsg::Repl(batch) => {
                 tracing::debug!(peer, n = batch.ops.len(), "recv ReplBatch");
                 self.engine.metrics.repl_batches_received_total.inc();

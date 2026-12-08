@@ -16,6 +16,7 @@ parking_lot.workspace = true
 xxhash-rust.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
+thiserror.workspace = true
 prometheus.workspace = true
 
 [dev-dependencies]
