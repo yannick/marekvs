@@ -420,14 +420,18 @@ pub async fn incrby_cmd(
     if args.len() != want {
         return Reply::wrong_args("incr");
     }
-    let delta = if takes_arg {
+    let raw = if takes_arg {
         match parse_i64(&args[2]) {
             Some(d) => d,
             None => return Reply::not_int(),
         }
     } else {
         1
-    } * sign;
+    };
+    // `-i64::MIN` is not representable (DECRBY k -9223372036854775808).
+    let Some(delta) = raw.checked_mul(sign) else {
+        return Reply::err("ERR decrement would overflow");
+    };
     let key = args[1].clone();
     // The fold below needs the current record: without it a cluster-remote
     // plain string would be re-based at 0 and its value lost on merge.
@@ -466,7 +470,10 @@ pub async fn incrby_cmd(
                     CounterState::on_base(env.hlc, env.origin, parsed)
                 }
             };
-            state.bump(ctx.node_id, delta);
+            // Checked before any slot is touched; nothing is written on error.
+            if state.try_bump(ctx.node_id, delta).is_err() {
+                return Reply::err("ERR increment or decrement would overflow");
+            }
             let Some(new) = state.value() else {
                 return Reply::err("ERR increment or decrement would overflow");
             };

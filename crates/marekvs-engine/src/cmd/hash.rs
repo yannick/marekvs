@@ -129,13 +129,22 @@ fn incr_counter_field(
         .find(|(n, _, _)| *n == ctx.node_id)
         .map(|(_, p, n)| (*p, *n))
         .unwrap_or((0, 0));
-    let mut mine = CounterState {
+    // The slot is a monotonic u64: refuse rather than saturate (the logical
+    // value was already range-checked above).
+    let (pos, neg) = if delta >= 0 {
+        (pos.checked_add(delta.unsigned_abs()), Some(neg))
+    } else {
+        (Some(pos), neg.checked_add(delta.unsigned_abs()))
+    };
+    let (Some(pos), Some(neg)) = (pos, neg) else {
+        return Err("ERR increment or decrement would overflow".into());
+    };
+    let mine = CounterState {
         base_hlc: folded.base_hlc,
         base_origin: folded.base_origin,
         base: folded.base,
         slots: vec![(ctx.node_id, pos, neg)],
     };
-    mine.bump(ctx.node_id, delta);
 
     let rec = counter_field_set(ctx.hlc.now(), ctx.node_id, prior.as_deref(), &mine.encode());
     write_merged(ctx, &ikey_bytes, &rec);
