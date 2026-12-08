@@ -991,6 +991,41 @@ async fn do_move(
             .await;
     }
 
+    // Both lists on one shard: the whole move is ONE shard job, so no other
+    // command can change the destination's type between the check and the
+    // pop.
+    let same_shard = engine.store.shard_of(marekvs_core::pid_of(&src))
+        == engine.store.shard_of(marekvs_core::pid_of(&dst));
+    if same_shard {
+        let (s, d) = (src.clone(), dst.clone());
+        return engine
+            .store
+            .run_key(&src, move |ctx| {
+                // Redis order: nil for an empty/missing source wins over the
+                // destination's type.
+                let src_del = check_type(ctx, &s, head::CTYPE_LIST);
+                let Ok(dst_del) = check_type(ctx, &d, head::CTYPE_LIST) else {
+                    return match src_del {
+                        Ok(del) if list_range(ctx, &s, del).is_none() => Reply::Null,
+                        _ => Reply::wrongtype(),
+                    };
+                };
+                let Ok(src_del) = src_del else {
+                    return Reply::wrongtype();
+                };
+                let Some(v) = do_pop(ctx, &s, from_left, src_del) else {
+                    return Reply::Null;
+                };
+                ensure_head(ctx, &d, head::CTYPE_LIST);
+                do_push(ctx, &d, std::slice::from_ref(&v), to_left, dst_del);
+                Reply::Bulk(v)
+            })
+            .await;
+    }
+
+    // Different shards: the two halves cannot share a job. Validate the
+    // destination first, pop, push, and put the element back if the
+    // destination changed type in between (see below).
     // Validate the destination BEFORE popping, as Redis does: a WRONGTYPE
     // or a storage fault on dst must fail the command while nothing has been
     // written, not after the element has left src (it would be lost).
@@ -1043,18 +1078,34 @@ async fn do_move(
 
     let d = dst.clone();
     let v = value.clone();
-    engine
+    let pushed = engine
         .store
         .run_key(&dst, move |ctx| {
-            let del = match check_type(ctx, &d, head::CTYPE_LIST) {
-                Err(()) => return Reply::wrongtype(),
-                Ok(d) => d,
+            let Ok(del) = check_type(ctx, &d, head::CTYPE_LIST) else {
+                return false;
             };
             ensure_head(ctx, &d, head::CTYPE_LIST);
             do_push(ctx, &d, std::slice::from_ref(&v), to_left, del);
-            Reply::Bulk(v)
+            true
         })
-        .await
+        .await;
+    if pushed {
+        return Reply::Bulk(value);
+    }
+    // The destination turned into another type after the pre-check: the
+    // element must not be lost with the error. Put it back where it came
+    // from (same end).
+    let (s, v) = (src.clone(), value);
+    engine
+        .store
+        .run_key(&src, move |ctx| {
+            if let Ok(del) = check_type(ctx, &s, head::CTYPE_LIST) {
+                ensure_head(ctx, &s, head::CTYPE_LIST);
+                do_push(ctx, &s, std::slice::from_ref(&v), from_left, del);
+            }
+        })
+        .await;
+    Reply::wrongtype()
 }
 
 // ---------------------------------------------------------------------------
