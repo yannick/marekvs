@@ -406,3 +406,42 @@ async fn hrandfield_negative_count_repeats_and_returns_abs_count() {
     assert_eq!(arr_len(cmd(&e, &["HRANDFIELD", "nokey", "-3"]).await), 0);
     assert_eq!(cmd(&e, &["HRANDFIELD", "nokey"]).await, Reply::Null);
 }
+
+// ---- 5: timeouts -------------------------------------------------------------
+
+#[tokio::test]
+async fn blocking_and_debug_sleep_timeouts_are_validated() {
+    let (_d, e) = engine();
+    let cases: &[(&str, &str)] = &[
+        ("-1", "ERR timeout is negative"),
+        ("-0.5", "ERR timeout is negative"),
+        ("inf", "ERR timeout is out of range"),
+        ("+inf", "ERR timeout is out of range"),
+        ("1e300", "ERR timeout is out of range"),
+        ("18446744073709551616", "ERR timeout is out of range"),
+        ("abc", "ERR timeout is not a float or out of range"),
+        ("nan", "ERR timeout is not a float or out of range"),
+        ("", "ERR timeout is not a float or out of range"),
+    ];
+    for (t, want) in cases {
+        for args in [
+            vec!["BLPOP", "k", t],
+            vec!["BRPOP", "k", t],
+            vec!["BLMOVE", "a", "b", "LEFT", "RIGHT", t],
+            vec!["BRPOPLPUSH", "a", "b", t],
+            vec!["BLMPOP", t, "1", "k", "LEFT"],
+            vec!["BZPOPMIN", "k", t],
+            vec!["BZPOPMAX", "k", t],
+            vec!["BZMPOP", t, "1", "k", "MIN"],
+        ] {
+            assert_eq!(err(cmd(&e, &args).await), *want, "{args:?}");
+        }
+        if !t.is_empty() {
+            assert_eq!(err(cmd(&e, &["DEBUG", "SLEEP", t]).await), *want, "DEBUG SLEEP {t}");
+        }
+    }
+    // Valid timeouts still work and time out normally.
+    assert_eq!(cmd(&e, &["BLPOP", "k", "0.01"]).await, Reply::NullArray);
+    assert_eq!(cmd(&e, &["DEBUG", "SLEEP", "0"]).await, Reply::ok());
+    assert_eq!(cmd(&e, &["DEBUG", "SLEEP", "0.01"]).await, Reply::ok());
+}

@@ -1273,24 +1273,13 @@ pub async fn zmpop(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     }
 }
 
-fn parse_timeout(b: &[u8]) -> Option<Option<std::time::Duration>> {
-    let secs = parse_f64(b)?;
-    if secs < 0.0 {
-        return None;
-    }
-    Some(if secs == 0.0 {
-        None
-    } else {
-        Some(std::time::Duration::from_secs_f64(secs))
-    })
-}
-
 pub async fn bzpop(engine: &Arc<Engine>, args: &[Vec<u8>], max: bool) -> Reply {
     if args.len() < 3 {
         return Reply::wrong_args("bzpop");
     }
-    let Some(timeout) = parse_timeout(args.last().unwrap()) else {
-        return Reply::err("ERR timeout is negative or not a float");
+    let timeout = match crate::cmd::parse_block_timeout(args.last().unwrap()) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let keys: Vec<Vec<u8>> = args[1..args.len() - 1].to_vec();
     let deadline = timeout.map(|d| std::time::Instant::now() + d);
@@ -1321,8 +1310,9 @@ pub async fn bzmpop(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if args.len() < 5 {
         return Reply::wrong_args("bzmpop");
     }
-    let Some(timeout) = parse_timeout(&args[1]) else {
-        return Reply::err("ERR timeout is negative or not a float");
+    let timeout = match crate::cmd::parse_block_timeout(&args[1]) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let (keys, max, count) = match parse_zmpop_tail(args, 2) {
         Ok(v) => v,

@@ -1067,18 +1067,6 @@ async fn do_move(
 
 const POLL_MS: u64 = 50;
 
-fn parse_timeout(b: &[u8]) -> Option<Option<std::time::Duration>> {
-    let secs = crate::cmd::parse_f64(b)?;
-    if secs < 0.0 {
-        return None;
-    }
-    Some(if secs == 0.0 {
-        None // block forever
-    } else {
-        Some(std::time::Duration::from_secs_f64(secs))
-    })
-}
-
 /// Try to pop one element from one key (no count, no blocking).
 async fn try_pop_one(engine: &Arc<Engine>, key: &[u8], left: bool) -> Result<Option<Vec<u8>>, ()> {
     let k = key.to_vec();
@@ -1098,8 +1086,9 @@ pub async fn bpop(engine: &Arc<Engine>, args: &[Vec<u8>], left: bool) -> Reply {
     if args.len() < 3 {
         return Reply::wrong_args("blpop");
     }
-    let Some(timeout) = parse_timeout(args.last().unwrap()) else {
-        return Reply::err("ERR timeout is negative or not a float");
+    let timeout = match crate::cmd::parse_block_timeout(args.last().unwrap()) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let keys: Vec<Vec<u8>> = args[1..args.len() - 1].to_vec();
     let deadline = timeout.map(|d| std::time::Instant::now() + d);
@@ -1127,8 +1116,9 @@ pub async fn blmove(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if args.len() != 6 {
         return Reply::wrong_args("blmove");
     }
-    let Some(timeout) = parse_timeout(&args[5]) else {
-        return Reply::err("ERR timeout is negative or not a float");
+    let timeout = match crate::cmd::parse_block_timeout(&args[5]) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let inner: Vec<Vec<u8>> = vec![
         b"LMOVE".to_vec(),
@@ -1145,8 +1135,9 @@ pub async fn brpoplpush(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if args.len() != 4 {
         return Reply::wrong_args("brpoplpush");
     }
-    let Some(timeout) = parse_timeout(&args[3]) else {
-        return Reply::err("ERR timeout is negative or not a float");
+    let timeout = match crate::cmd::parse_block_timeout(&args[3]) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let inner: Vec<Vec<u8>> = vec![
         b"LMOVE".to_vec(),
@@ -1162,8 +1153,9 @@ pub async fn blmpop(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if args.len() < 5 {
         return Reply::wrong_args("blmpop");
     }
-    let Some(timeout) = parse_timeout(&args[1]) else {
-        return Reply::err("ERR timeout is negative or not a float");
+    let timeout = match crate::cmd::parse_block_timeout(&args[1]) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let (keys, left, count) = match parse_lmpop_tail(args, 2) {
         Ok(v) => v,

@@ -491,6 +491,35 @@ pub fn bounded_capacity(requested: usize) -> usize {
     requested.min(1024)
 }
 
+/// Longest timeout accepted, in seconds (100 years). Redis allows up to
+/// `LLONG_MAX` ms, but `Instant::now() + timeout` panics when it overflows,
+/// and nobody waits longer than a century.
+const MAX_TIMEOUT_SECS: f64 = 100.0 * 365.0 * 86_400.0;
+
+/// Parse a timeout in (fractional) seconds, as BLPOP & co. and DEBUG SLEEP
+/// take it, with Redis' three distinct failures:
+/// `ERR timeout is not a float or out of range` (also NaN),
+/// `ERR timeout is negative`, `ERR timeout is out of range` (inf, huge).
+/// `Duration::from_secs_f64` panics on exactly those inputs, so the checked
+/// constructor is used.
+pub fn parse_timeout(b: &[u8]) -> Result<std::time::Duration, Reply> {
+    let secs = parse_f64(b).ok_or_else(|| Reply::err("ERR timeout is not a float or out of range"))?;
+    if secs < 0.0 {
+        return Err(Reply::err("ERR timeout is negative"));
+    }
+    if secs > MAX_TIMEOUT_SECS {
+        return Err(Reply::err("ERR timeout is out of range"));
+    }
+    std::time::Duration::try_from_secs_f64(secs)
+        .map_err(|_| Reply::err("ERR timeout is out of range"))
+}
+
+/// [`parse_timeout`] for blocking commands, where `0` means block forever
+/// (`None`).
+pub fn parse_block_timeout(b: &[u8]) -> Result<Option<std::time::Duration>, Reply> {
+    parse_timeout(b).map(|d| (!d.is_zero()).then_some(d))
+}
+
 /// Largest reply a negative (repeats allowed) random-member count may ask
 /// for. Redis has no cap and simply runs out of memory; here the reply is
 /// built in one allocation on a shard thread, so refuse absurd sizes with the
