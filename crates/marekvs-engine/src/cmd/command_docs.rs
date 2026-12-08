@@ -1171,7 +1171,7 @@ fn arg_reply(a: &Arg) -> Reply {
 pub fn extract_keys<'a>(d: &CommandDoc, argv: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
     if d.name == "diff.import" {
         let mut keys = argv.get(1).map(|k| vec![k.as_slice()]).unwrap_or_default();
-        for pair in argv.get(3..).unwrap_or_default().chunks_exact(2) {
+        for pair in argv.get(3..).unwrap_or_default().as_chunks::<2>().0 {
             if pair[0].eq_ignore_ascii_case(b"FROM") {
                 keys.push(pair[1].as_slice());
             }

@@ -459,7 +459,7 @@ async fn copy_key(
                 applied = false;
             } else {
                 let mut a = vec![b"ZADD".to_vec(), key.to_vec()];
-                for pair in flat.chunks_exact(2) {
+                for pair in flat.as_chunks::<2>().0 {
                     a.push(pair[1].clone());
                     a.push(pair[0].clone());
                 }
