@@ -40,7 +40,7 @@ anyhow = "1"
 thiserror = "2"
 proptest = "1"
 prometheus = { version = "0.14", default-features = false }
-mlua = { version = "0.10", features = ["lua54", "vendored", "serialize"] }
+mlua = { version = "0.12", features = ["lua54", "vendored", "serialize"] }
 sha1_smol = "1"
 # Mesh peer authentication (MAREKVS_CLUSTER_SECRET): HMAC-SHA256 + nonces.
 hmac = "0.12"
