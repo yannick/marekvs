@@ -92,11 +92,7 @@ impl CounterState {
             }
         };
         let slot = &mut self.slots[idx];
-        let field = if delta >= 0 {
-            &mut slot.1
-        } else {
-            &mut slot.2
-        };
+        let field = if delta >= 0 { &mut slot.1 } else { &mut slot.2 };
         match field.checked_add(delta.unsigned_abs()) {
             Some(v) => {
                 *field = v;

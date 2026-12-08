@@ -59,14 +59,23 @@ fn arr_len(r: Reply) -> usize {
 #[tokio::test]
 async fn incrby_decrby_overflow_is_checked_before_mutation() {
     let (_d, e) = engine();
-    assert_eq!(int(cmd(&e, &["INCRBY", "c", "9223372036854775807"]).await), i64::MAX);
+    assert_eq!(
+        int(cmd(&e, &["INCRBY", "c", "9223372036854775807"]).await),
+        i64::MAX
+    );
     assert_eq!(
         err(cmd(&e, &["INCR", "c"]).await),
         "ERR increment or decrement would overflow"
     );
     // The failed INCR must not have touched the state.
-    assert_eq!(cmd(&e, &["GET", "c"]).await, Reply::Bulk(i64::MAX.to_string().into_bytes()));
-    assert_eq!(int(cmd(&e, &["DECRBY", "c", "9223372036854775807"]).await), 0);
+    assert_eq!(
+        cmd(&e, &["GET", "c"]).await,
+        Reply::Bulk(i64::MAX.to_string().into_bytes())
+    );
+    assert_eq!(
+        int(cmd(&e, &["DECRBY", "c", "9223372036854775807"]).await),
+        0
+    );
     // Cycling pos/neg totals toward 2^64: the u64 slot must refuse, not
     // silently saturate, and the logical value must stay exact throughout.
     let mut refused = false;
@@ -78,7 +87,10 @@ async fn incrby_decrby_overflow_is_checked_before_mutation() {
             break;
         }
         assert_eq!(r, Reply::Int(i64::MAX));
-        assert_eq!(int(cmd(&e, &["DECRBY", "c", "9223372036854775807"]).await), 0);
+        assert_eq!(
+            int(cmd(&e, &["DECRBY", "c", "9223372036854775807"]).await),
+            0
+        );
     }
     assert!(refused, "slot saturation must surface as an error");
     assert_eq!(cmd(&e, &["GET", "c"]).await, Reply::Bulk(b"0".to_vec()));
@@ -95,7 +107,10 @@ async fn decrby_i64_min_is_an_error_not_a_wrap() {
     );
     assert_eq!(cmd(&e, &["GET", "k"]).await, Reply::Null);
     // INCRBY by i64::MIN is representable and fine.
-    assert_eq!(int(cmd(&e, &["INCRBY", "k", "-9223372036854775808"]).await), i64::MIN);
+    assert_eq!(
+        int(cmd(&e, &["INCRBY", "k", "-9223372036854775808"]).await),
+        i64::MIN
+    );
 }
 
 // ---- 10/11: expiry deadlines ---------------------------------------------
@@ -139,7 +154,11 @@ async fn ttl_arguments_that_overflow_or_are_not_positive_are_rejected() {
     ] {
         assert_eq!(err(cmd(&e, &args).await), bad(name), "{args:?}");
     }
-    assert_eq!(int(cmd(&e, &["TTL", "k"]).await), -1, "key must keep no TTL");
+    assert_eq!(
+        int(cmd(&e, &["TTL", "k"]).await),
+        -1,
+        "key must keep no TTL"
+    );
 
     cmd(&e, &["HSET", "h", "f", "1"]).await;
     for args in [
@@ -148,7 +167,10 @@ async fn ttl_arguments_that_overflow_or_are_not_positive_are_rejected() {
         vec!["HEXPIREAT", "h", MAXI, "FIELDS", "1", "f"],
     ] {
         let m = err(cmd(&e, &args).await);
-        assert!(m.starts_with("ERR invalid expire time in '"), "{args:?}: {m}");
+        assert!(
+            m.starts_with("ERR invalid expire time in '"),
+            "{args:?}: {m}"
+        );
     }
     assert_eq!(
         err(cmd(&e, &["EXPIREMEMBER", "h", "f", MAXI]).await),
@@ -216,9 +238,18 @@ async fn expire_honours_nx_xx_gt_lt() {
 
     // Errors.
     let nx_msg = "ERR NX and XX, GT or LT options at the same time are not compatible";
-    assert_eq!(err(cmd(&e, &["EXPIRE", "k", "10", "NX", "XX"]).await), nx_msg);
-    assert_eq!(err(cmd(&e, &["EXPIRE", "k", "10", "NX", "GT"]).await), nx_msg);
-    assert_eq!(err(cmd(&e, &["EXPIRE", "k", "10", "LT", "NX"]).await), nx_msg);
+    assert_eq!(
+        err(cmd(&e, &["EXPIRE", "k", "10", "NX", "XX"]).await),
+        nx_msg
+    );
+    assert_eq!(
+        err(cmd(&e, &["EXPIRE", "k", "10", "NX", "GT"]).await),
+        nx_msg
+    );
+    assert_eq!(
+        err(cmd(&e, &["EXPIRE", "k", "10", "LT", "NX"]).await),
+        nx_msg
+    );
     assert_eq!(
         err(cmd(&e, &["EXPIRE", "k", "10", "GT", "LT"]).await),
         "ERR GT and LT options at the same time are not compatible"
@@ -271,14 +302,20 @@ async fn setrange_refuses_to_grow_past_512mb_without_allocating() {
     let (_d, e) = engine();
     let too_big = "ERR string exceeds maximum allowed size (proto-max-bulk-len)";
     // offset + len = 536870913 > 512 MiB; must be refused before any resize.
-    assert_eq!(err(cmd(&e, &["SETRANGE", "k", "536870912", "x"]).await), too_big);
+    assert_eq!(
+        err(cmd(&e, &["SETRANGE", "k", "536870912", "x"]).await),
+        too_big
+    );
     assert_eq!(err(cmd(&e, &["SETRANGE", "k", MAXI, "x"]).await), too_big);
     assert_eq!(int(cmd(&e, &["EXISTS", "k"]).await), 0);
     // An empty patch never grows anything, whatever the offset.
     assert_eq!(int(cmd(&e, &["SETRANGE", "k", MAXI, ""]).await), 0);
     // Small writes still work and zero-pad.
     assert_eq!(int(cmd(&e, &["SETRANGE", "k", "3", "ab"]).await), 5);
-    assert_eq!(cmd(&e, &["GET", "k"]).await, Reply::Bulk(b"\0\0\0ab".to_vec()));
+    assert_eq!(
+        cmd(&e, &["GET", "k"]).await,
+        Reply::Bulk(b"\0\0\0ab".to_vec())
+    );
 }
 
 // ---- 1: numkeys overflow ----------------------------------------------------
@@ -323,8 +360,14 @@ async fn pop_with_huge_count_does_not_allocate_or_panic() {
         assert_eq!(cmd(&e, &["RPOP", "nol", count]).await, Reply::NullArray);
         assert_eq!(arr_len(cmd(&e, &["ZPOPMIN", "noz", count]).await), 0);
         assert_eq!(arr_len(cmd(&e, &["ZPOPMAX", "noz", count]).await), 0);
-        assert_eq!(cmd(&e, &["LMPOP", "1", "nol", "LEFT", "COUNT", count]).await, Reply::NullArray);
-        assert_eq!(cmd(&e, &["ZMPOP", "1", "noz", "MIN", "COUNT", count]).await, Reply::NullArray);
+        assert_eq!(
+            cmd(&e, &["LMPOP", "1", "nol", "LEFT", "COUNT", count]).await,
+            Reply::NullArray
+        );
+        assert_eq!(
+            cmd(&e, &["ZMPOP", "1", "noz", "MIN", "COUNT", count]).await,
+            Reply::NullArray
+        );
         assert_eq!(
             cmd(&e, &["BLMPOP", "0.01", "1", "nol", "LEFT", "COUNT", count]).await,
             Reply::NullArray
@@ -338,11 +381,17 @@ async fn pop_with_huge_count_does_not_allocate_or_panic() {
     cmd(&e, &["RPUSH", "l", "a", "b", "c"]).await;
     assert_eq!(arr_len(cmd(&e, &["LPOP", "l", MAXI]).await), 3);
     cmd(&e, &["RPUSH", "l", "a", "b", "c"]).await;
-    assert_eq!(arr_len(cmd(&e, &["LMPOP", "1", "l", "RIGHT", "COUNT", MAXI]).await), 2);
+    assert_eq!(
+        arr_len(cmd(&e, &["LMPOP", "1", "l", "RIGHT", "COUNT", MAXI]).await),
+        2
+    );
     cmd(&e, &["ZADD", "z", "1", "a", "2", "b"]).await;
     assert_eq!(arr_len(cmd(&e, &["ZPOPMAX", "z", MAXI]).await), 4);
     cmd(&e, &["ZADD", "z", "1", "a", "2", "b"]).await;
-    assert_eq!(arr_len(cmd(&e, &["ZMPOP", "1", "z", "MAX", "COUNT", MAXI]).await), 2);
+    assert_eq!(
+        arr_len(cmd(&e, &["ZMPOP", "1", "z", "MAX", "COUNT", MAXI]).await),
+        2
+    );
 }
 
 // ---- 3 / 14: SRANDMEMBER / ZRANDMEMBER / HRANDFIELD counts ---------------------
@@ -371,7 +420,10 @@ async fn random_member_counts_are_range_checked() {
         assert_eq!(err(cmd(&e, &args).await), out_of_range, "{args:?}");
     }
     // Missing keys obey the same range check.
-    assert_eq!(err(cmd(&e, &["SRANDMEMBER", "nokey", min]).await), out_of_range);
+    assert_eq!(
+        err(cmd(&e, &["SRANDMEMBER", "nokey", min]).await),
+        out_of_range
+    );
     // Non-integer count is an error, not "no count".
     for args in [
         vec!["SRANDMEMBER", "s", "x"],
@@ -389,7 +441,10 @@ async fn random_member_counts_are_range_checked() {
     assert_eq!(arr_len(cmd(&e, &["SRANDMEMBER", "s", "10"]).await), 2);
     assert_eq!(arr_len(cmd(&e, &["SRANDMEMBER", "s", MAXI]).await), 2);
     assert_eq!(arr_len(cmd(&e, &["ZRANDMEMBER", "z", "-5"]).await), 5);
-    assert_eq!(arr_len(cmd(&e, &["ZRANDMEMBER", "z", "-5", "WITHSCORES"]).await), 10);
+    assert_eq!(
+        arr_len(cmd(&e, &["ZRANDMEMBER", "z", "-5", "WITHSCORES"]).await),
+        10
+    );
     assert_eq!(arr_len(cmd(&e, &["ZRANDMEMBER", "z", "10"]).await), 2);
 }
 
@@ -398,12 +453,21 @@ async fn hrandfield_negative_count_repeats_and_returns_abs_count() {
     let (_d, e) = engine();
     cmd(&e, &["HSET", "h", "a", "1", "b", "2"]).await;
     assert_eq!(arr_len(cmd(&e, &["HRANDFIELD", "h", "-7"]).await), 7);
-    assert_eq!(arr_len(cmd(&e, &["HRANDFIELD", "h", "-7", "WITHVALUES"]).await), 14);
+    assert_eq!(
+        arr_len(cmd(&e, &["HRANDFIELD", "h", "-7", "WITHVALUES"]).await),
+        14
+    );
     // Positive counts are distinct and capped at the hash size.
     assert_eq!(arr_len(cmd(&e, &["HRANDFIELD", "h", "7"]).await), 2);
-    assert_eq!(arr_len(cmd(&e, &["HRANDFIELD", "h", "7", "WITHVALUES"]).await), 4);
+    assert_eq!(
+        arr_len(cmd(&e, &["HRANDFIELD", "h", "7", "WITHVALUES"]).await),
+        4
+    );
     assert_eq!(arr_len(cmd(&e, &["HRANDFIELD", "h", "0"]).await), 0);
-    assert_eq!(err(cmd(&e, &["HRANDFIELD", "h", "2", "BOGUS"]).await), "ERR syntax error");
+    assert_eq!(
+        err(cmd(&e, &["HRANDFIELD", "h", "2", "BOGUS"]).await),
+        "ERR syntax error"
+    );
     assert_eq!(arr_len(cmd(&e, &["HRANDFIELD", "nokey", "-3"]).await), 0);
     assert_eq!(cmd(&e, &["HRANDFIELD", "nokey"]).await, Reply::Null);
 }
@@ -438,7 +502,11 @@ async fn blocking_and_debug_sleep_timeouts_are_validated() {
             assert_eq!(err(cmd(&e, &args).await), *want, "{args:?}");
         }
         if !t.is_empty() {
-            assert_eq!(err(cmd(&e, &["DEBUG", "SLEEP", t]).await), *want, "DEBUG SLEEP {t}");
+            assert_eq!(
+                err(cmd(&e, &["DEBUG", "SLEEP", t]).await),
+                *want,
+                "DEBUG SLEEP {t}"
+            );
         }
     }
     // Valid timeouts still work and time out normally.
@@ -459,10 +527,19 @@ async fn rename_same_key_keeps_it() {
     assert_eq!(int(cmd(&e, &["RENAMENX", "k", "k"]).await), 0);
     assert_eq!(cmd(&e, &["GET", "k"]).await, Reply::Bulk(b"v".to_vec()));
     assert_eq!(cmd(&e, &["RENAME", "h", "h"]).await, Reply::ok());
-    assert_eq!(cmd(&e, &["HGET", "h", "f"]).await, Reply::Bulk(b"1".to_vec()));
+    assert_eq!(
+        cmd(&e, &["HGET", "h", "f"]).await,
+        Reply::Bulk(b"1".to_vec())
+    );
     // Missing key is still an error, same key or not.
-    assert_eq!(err(cmd(&e, &["RENAME", "nokey", "nokey"]).await), "ERR no such key");
-    assert_eq!(err(cmd(&e, &["RENAMENX", "nokey", "nokey"]).await), "ERR no such key");
+    assert_eq!(
+        err(cmd(&e, &["RENAME", "nokey", "nokey"]).await),
+        "ERR no such key"
+    );
+    assert_eq!(
+        err(cmd(&e, &["RENAMENX", "nokey", "nokey"]).await),
+        "ERR no such key"
+    );
 }
 
 // ---- 13: XADD id overflow ---------------------------------------------------------
@@ -471,7 +548,8 @@ async fn rename_same_key_keeps_it() {
 async fn xadd_id_increment_never_wraps() {
     let (_d, e) = engine();
     let max = "18446744073709551615";
-    let smaller = "ERR The ID specified in XADD is equal or smaller than the target stream top item";
+    let smaller =
+        "ERR The ID specified in XADD is equal or smaller than the target stream top item";
     // ms-* when the last seq of that ms is u64::MAX: nothing fits.
     assert_eq!(
         cmd(&e, &["XADD", "s", &format!("7-{max}"), "f", "v"]).await,
@@ -480,7 +558,10 @@ async fn xadd_id_increment_never_wraps() {
     assert_eq!(err(cmd(&e, &["XADD", "s", "7-*", "f", "v"]).await), smaller);
     assert_eq!(int(cmd(&e, &["XLEN", "s"]).await), 1);
     // `*` just moves on to the current time; the stream is not exhausted.
-    assert!(matches!(cmd(&e, &["XADD", "s", "*", "f", "v"]).await, Reply::Bulk(_)));
+    assert!(matches!(
+        cmd(&e, &["XADD", "s", "*", "f", "v"]).await,
+        Reply::Bulk(_)
+    ));
     // Last id MAX-MAX: nothing can follow, with `*`, `ms-*` or an explicit id.
     let id = format!("{max}-{max}");
     assert_eq!(
@@ -491,10 +572,16 @@ async fn xadd_id_increment_never_wraps() {
         err(cmd(&e, &["XADD", "t", "*", "f", "v"]).await),
         "ERR The stream has exhausted the last possible ID, unable to add more items"
     );
-    assert_eq!(err(cmd(&e, &["XADD", "t", &format!("{max}-*"), "f", "v"]).await), smaller);
+    assert_eq!(
+        err(cmd(&e, &["XADD", "t", &format!("{max}-*"), "f", "v"]).await),
+        smaller
+    );
     assert_eq!(int(cmd(&e, &["XLEN", "t"]).await), 1);
     // 0-* on an empty stream is 0-1, never the invalid 0-0.
-    assert_eq!(cmd(&e, &["XADD", "u", "0-*", "f", "v"]).await, Reply::Bulk(b"0-1".to_vec()));
+    assert_eq!(
+        cmd(&e, &["XADD", "u", "0-*", "f", "v"]).await,
+        Reply::Bulk(b"0-1".to_vec())
+    );
 }
 
 // ---- 7: scripts and movable keys / cross-shard refusal ---------------------------------
@@ -540,12 +627,27 @@ async fn script_cannot_touch_undeclared_keys_through_movable_key_commands() {
     assert_eq!(int(cmd(&e, &["EXISTS", &a]).await), 0);
     // Declared movable keys work, on the same shard.
     cmd(&e, &["RPUSH", "{t}l", "x", "y"]).await;
-    let r = cmd(&e, &["EVAL", "return redis.call('LMPOP','1',KEYS[1],'LEFT')", "1", "{t}l"]).await;
+    let r = cmd(
+        &e,
+        &[
+            "EVAL",
+            "return redis.call('LMPOP','1',KEYS[1],'LEFT')",
+            "1",
+            "{t}l",
+        ],
+    )
+    .await;
     assert_eq!(arr_len(r), 2);
     cmd(&e, &["ZADD", "{t}z", "1", "m"]).await;
     let r = cmd(
         &e,
-        &["EVAL", "return redis.call('ZUNIONSTORE',KEYS[2],'1',KEYS[1])", "2", "{t}z", "{t}d"],
+        &[
+            "EVAL",
+            "return redis.call('ZUNIONSTORE',KEYS[2],'1',KEYS[1])",
+            "2",
+            "{t}z",
+            "{t}d",
+        ],
     )
     .await;
     assert_eq!(r, Reply::Int(1));
@@ -569,7 +671,10 @@ async fn no_suspend_scope_refuses_cross_shard_jobs_before_sending_them() {
         assert!(fut.as_mut().poll(&mut cx).is_pending());
     }
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert!(!ran.load(Ordering::SeqCst), "the job was sent before the refusal");
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "the job was sent before the refusal"
+    );
     // Outside the scope the same call runs normally.
     let flag = ran.clone();
     e.store
@@ -592,7 +697,11 @@ async fn smove_and_lmove_never_lose_the_element_on_a_wrongtype_destination() {
         cmd(&e, &["SADD", src, "m", "n"]).await;
         cmd(&e, &["SET", dst, "str"]).await;
         assert!(err(cmd(&e, &["SMOVE", src, dst, "m"]).await).starts_with("WRONGTYPE"));
-        assert_eq!(int(cmd(&e, &["SISMEMBER", src, "m"]).await), 1, "{src}->{dst}");
+        assert_eq!(
+            int(cmd(&e, &["SISMEMBER", src, "m"]).await),
+            1,
+            "{src}->{dst}"
+        );
         assert_eq!(int(cmd(&e, &["SCARD", src]).await), 2);
         cmd(&e, &["DEL", dst]).await;
         assert_eq!(int(cmd(&e, &["SMOVE", src, dst, "m"]).await), 1);
@@ -616,12 +725,18 @@ async fn smove_and_lmove_never_lose_the_element_on_a_wrongtype_destination() {
             cmd(&e, &["LMOVE", src, dst, "LEFT", "RIGHT"]).await,
             Reply::Bulk(b"1".to_vec())
         );
-        assert_eq!(cmd(&e, &["LRANGE", dst, "0", "-1"]).await, Reply::Array(vec![Reply::Bulk(b"1".to_vec())]));
+        assert_eq!(
+            cmd(&e, &["LRANGE", dst, "0", "-1"]).await,
+            Reply::Array(vec![Reply::Bulk(b"1".to_vec())])
+        );
         assert_eq!(int(cmd(&e, &["LLEN", src]).await), 2);
         // Empty source wins over a bad destination (nil).
         cmd(&e, &["DEL", src]).await;
         cmd(&e, &["SET", dst, "str"]).await;
-        assert_eq!(cmd(&e, &["LMOVE", src, dst, "LEFT", "LEFT"]).await, Reply::Null);
+        assert_eq!(
+            cmd(&e, &["LMOVE", src, dst, "LEFT", "LEFT"]).await,
+            Reply::Null
+        );
     }
 }
 
@@ -645,9 +760,15 @@ async fn auth_and_hello_auth_accept_exactly_the_password() {
         }
     };
     assert_eq!(run(&["AUTH", "hunter2"]).await, (Reply::ok(), true));
-    assert_eq!(run(&["AUTH", "someone", "hunter2"]).await, (Reply::ok(), true));
+    assert_eq!(
+        run(&["AUTH", "someone", "hunter2"]).await,
+        (Reply::ok(), true)
+    );
     for bad in ["hunter3", "hunter", "hunter22", "Hunter2", ""] {
-        let args: &'static [&'static str] = Box::leak(Box::new(["AUTH", Box::leak(bad.to_string().into_boxed_str())]));
+        let args: &'static [&'static str] = Box::leak(Box::new([
+            "AUTH",
+            Box::leak(bad.to_string().into_boxed_str()),
+        ]));
         let (r, authed) = run(args).await;
         assert!(err(r).starts_with("WRONGPASS"), "{bad:?}");
         assert!(!authed);
@@ -667,7 +788,9 @@ async fn zrange_limit_with_negative_offset_is_empty() {
     let (_d, e) = engine();
     cmd(&e, &["ZADD", "z", "1", "a", "2", "b", "3", "c"]).await;
     for args in [
-        vec!["ZRANGE", "z", "-inf", "+inf", "BYSCORE", "LIMIT", "-1", "10"],
+        vec![
+            "ZRANGE", "z", "-inf", "+inf", "BYSCORE", "LIMIT", "-1", "10",
+        ],
         vec!["ZRANGE", "z", "-", "+", "BYLEX", "LIMIT", "-1", "10"],
         vec!["ZRANGEBYSCORE", "z", "-inf", "+inf", "LIMIT", "-1", "10"],
         vec!["ZREVRANGEBYSCORE", "z", "+inf", "-inf", "LIMIT", "-1", "10"],
@@ -677,7 +800,13 @@ async fn zrange_limit_with_negative_offset_is_empty() {
     }
     // Offset 0 and a negative COUNT (= all) still work.
     assert_eq!(
-        arr_len(cmd(&e, &["ZRANGE", "z", "-inf", "+inf", "BYSCORE", "LIMIT", "1", "-1"]).await),
+        arr_len(
+            cmd(
+                &e,
+                &["ZRANGE", "z", "-inf", "+inf", "BYSCORE", "LIMIT", "1", "-1"]
+            )
+            .await
+        ),
         2
     );
 }
@@ -687,12 +816,21 @@ async fn xread_rejects_invalid_ids() {
     let (_d, e) = engine();
     cmd(&e, &["XADD", "s", "1-1", "f", "v"]).await;
     let bad = "ERR Invalid stream ID specified as stream command argument";
-    assert_eq!(err(cmd(&e, &["XREAD", "STREAMS", "s", "garbage"]).await), bad);
+    assert_eq!(
+        err(cmd(&e, &["XREAD", "STREAMS", "s", "garbage"]).await),
+        bad
+    );
     assert_eq!(err(cmd(&e, &["XREAD", "STREAMS", "s", "1-x"]).await), bad);
     // Validated before anything is read: a good stream before a bad id still errors.
-    assert_eq!(err(cmd(&e, &["XREAD", "STREAMS", "s", "s", "0", "nope"]).await), bad);
+    assert_eq!(
+        err(cmd(&e, &["XREAD", "STREAMS", "s", "s", "0", "nope"]).await),
+        bad
+    );
     assert_eq!(arr_len(cmd(&e, &["XREAD", "STREAMS", "s", "0"]).await), 1);
-    assert_eq!(cmd(&e, &["XREAD", "STREAMS", "s", "$"]).await, Reply::NullArray);
+    assert_eq!(
+        cmd(&e, &["XREAD", "STREAMS", "s", "$"]).await,
+        Reply::NullArray
+    );
 }
 
 #[tokio::test]
@@ -708,9 +846,21 @@ async fn scan_family_validates_count_and_match() {
             "ERR value is not an integer or out of range",
             "{k}"
         );
-        assert_eq!(err(cmd(&e, &[k, &key, "0", "COUNT", "0"]).await), "ERR syntax error", "{k}");
-        assert_eq!(err(cmd(&e, &[k, &key, "0", "COUNT"]).await), "ERR syntax error", "{k}");
-        assert_eq!(err(cmd(&e, &[k, &key, "0", "MATCH"]).await), "ERR syntax error", "{k}");
+        assert_eq!(
+            err(cmd(&e, &[k, &key, "0", "COUNT", "0"]).await),
+            "ERR syntax error",
+            "{k}"
+        );
+        assert_eq!(
+            err(cmd(&e, &[k, &key, "0", "COUNT"]).await),
+            "ERR syntax error",
+            "{k}"
+        );
+        assert_eq!(
+            err(cmd(&e, &[k, &key, "0", "MATCH"]).await),
+            "ERR syntax error",
+            "{k}"
+        );
         assert_eq!(
             err(cmd(&e, &[k, &key, "x"]).await),
             "ERR invalid cursor",
@@ -720,7 +870,11 @@ async fn scan_family_validates_count_and_match() {
         match cmd(&e, &[k, &key, "0", "COUNT", "1"]).await {
             Reply::Array(v) => {
                 assert_eq!(v[0], Reply::Bulk(b"0".to_vec()), "{k}");
-                assert_eq!(arr_len(v[1].clone()), if k == "SSCAN" { 2 } else { 4 }, "{k}");
+                assert_eq!(
+                    arr_len(v[1].clone()),
+                    if k == "SSCAN" { 2 } else { 4 },
+                    "{k}"
+                );
             }
             other => panic!("{k}: {other:?}"),
         }
@@ -732,7 +886,10 @@ async fn getex_keeps_a_counter_a_counter() {
     use marekvs_core::envelope::{Envelope, RecordType};
     let (_d, e) = engine();
     cmd(&e, &["INCRBY", "c", "5"]).await;
-    assert_eq!(cmd(&e, &["GETEX", "c", "EX", "100"]).await, Reply::Bulk(b"5".to_vec()));
+    assert_eq!(
+        cmd(&e, &["GETEX", "c", "EX", "100"]).await,
+        Reply::Bulk(b"5".to_vec())
+    );
     let ttl = int(cmd(&e, &["TTL", "c"]).await);
     assert!((99..=100).contains(&ttl), "ttl {ttl}");
     let rtype = e
@@ -742,14 +899,24 @@ async fn getex_keeps_a_counter_a_counter() {
                 .and_then(|raw| Envelope::decode(&raw).map(|(env, _)| env.rtype()))
         })
         .await;
-    assert_eq!(rtype, Some(RecordType::Counter), "GETEX flattened the PN counter");
+    assert_eq!(
+        rtype,
+        Some(RecordType::Counter),
+        "GETEX flattened the PN counter"
+    );
     // And PERSIST too; the value and further increments are intact.
-    assert_eq!(cmd(&e, &["GETEX", "c", "PERSIST"]).await, Reply::Bulk(b"5".to_vec()));
+    assert_eq!(
+        cmd(&e, &["GETEX", "c", "PERSIST"]).await,
+        Reply::Bulk(b"5".to_vec())
+    );
     assert_eq!(int(cmd(&e, &["TTL", "c"]).await), -1);
     assert_eq!(int(cmd(&e, &["INCR", "c"]).await), 6);
     // Plain strings are unaffected.
     cmd(&e, &["SET", "p", "v"]).await;
-    assert_eq!(cmd(&e, &["GETEX", "p", "PX", "50000"]).await, Reply::Bulk(b"v".to_vec()));
+    assert_eq!(
+        cmd(&e, &["GETEX", "p", "PX", "50000"]).await,
+        Reply::Bulk(b"v".to_vec())
+    );
     assert!(int(cmd(&e, &["PTTL", "p"]).await) > 0);
     // GETEX on a missing key replies nil and creates nothing.
     assert_eq!(cmd(&e, &["GETEX", "nokey", "EX", "10"]).await, Reply::Null);

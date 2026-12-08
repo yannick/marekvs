@@ -312,7 +312,10 @@ pub async fn srandmember(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("srandmember");
     }
     let key = args[1].clone();
-    let count = match args.get(2).map(|b| crate::cmd::parse_rand_count(b, i64::MAX)) {
+    let count = match args
+        .get(2)
+        .map(|b| crate::cmd::parse_rand_count(b, i64::MAX))
+    {
         None => None,
         Some(Ok(n)) => Some(n),
         Some(Err(r)) => return r,
@@ -358,11 +361,10 @@ pub async fn sscan(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("sscan");
     }
     let key = args[1].clone();
-    let crate::cmd::ScanOpts { pattern, .. } =
-        match crate::cmd::parse_scan_opts(args, false) {
-            Ok(o) => o,
-            Err(r) => return r,
-        };
+    let crate::cmd::ScanOpts { pattern, .. } = match crate::cmd::parse_scan_opts(args, false) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
     engine.ensure_local(&key).await;
     engine
         .store

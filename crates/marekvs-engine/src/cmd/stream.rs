@@ -429,9 +429,7 @@ pub async fn xadd(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                 }
                 IdSpec::Explicit(ms, seq) => {
                     if ms == 0 && seq == 0 {
-                        return Reply::err(
-                            "ERR The ID specified in XADD must be greater than 0-0",
-                        );
+                        return Reply::err("ERR The ID specified in XADD must be greater than 0-0");
                     }
                     if let Some(l) = last {
                         if (ms, seq) <= l {

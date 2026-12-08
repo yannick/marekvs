@@ -9,14 +9,12 @@
 
 use std::sync::Arc;
 
-use crate::cmd::{
-    eq_ignore_case, fmt_f64, invalid_expire, parse_f64, parse_i64, set_ttl_deadline,
-};
 use crate::cmd::generic::clear_collection_under_string;
+use crate::cmd::{eq_ignore_case, fmt_f64, invalid_expire, parse_f64, parse_i64, set_ttl_deadline};
 use crate::reply::Reply;
 use crate::store::{
-    check_type, fault_on_error, key_type, new_lww, new_tombstone, now_ms, read_envelope, read_lww, with_lww,
-    write_merged, ShardCtx,
+    check_type, fault_on_error, key_type, new_lww, new_tombstone, now_ms, read_envelope, read_lww,
+    with_lww, write_merged, ShardCtx,
 };
 use crate::Engine;
 use marekvs_core::counter::CounterState;

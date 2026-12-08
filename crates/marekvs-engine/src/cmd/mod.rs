@@ -511,8 +511,8 @@ pub fn parse_scan_opts(args: &[Vec<u8>], allow_novalues: bool) -> Result<ScanOpt
             o.pattern = Some(args.get(i + 1).ok_or_else(Reply::syntax)?.clone());
             i += 2;
         } else if eq_ignore_case(&args[i], "COUNT") {
-            let n = parse_i64(args.get(i + 1).ok_or_else(Reply::syntax)?)
-                .ok_or_else(Reply::not_int)?;
+            let n =
+                parse_i64(args.get(i + 1).ok_or_else(Reply::syntax)?).ok_or_else(Reply::not_int)?;
             if n < 1 {
                 return Err(Reply::syntax());
             }
@@ -566,7 +566,8 @@ const MAX_TIMEOUT_SECS: f64 = 100.0 * 365.0 * 86_400.0;
 /// `Duration::from_secs_f64` panics on exactly those inputs, so the checked
 /// constructor is used.
 pub fn parse_timeout(b: &[u8]) -> Result<std::time::Duration, Reply> {
-    let secs = parse_f64(b).ok_or_else(|| Reply::err("ERR timeout is not a float or out of range"))?;
+    let secs =
+        parse_f64(b).ok_or_else(|| Reply::err("ERR timeout is not a float or out of range"))?;
     if secs < 0.0 {
         return Err(Reply::err("ERR timeout is negative"));
     }

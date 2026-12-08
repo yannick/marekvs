@@ -1007,11 +1007,10 @@ pub async fn hscan(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("hscan");
     }
     let key = args[1].clone();
-    let crate::cmd::ScanOpts { pattern, novalues } =
-        match crate::cmd::parse_scan_opts(args, true) {
-            Ok(o) => o,
-            Err(r) => return r,
-        };
+    let crate::cmd::ScanOpts { pattern, novalues } = match crate::cmd::parse_scan_opts(args, true) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
     engine.ensure_local(&key).await;
     engine
         .store

@@ -1193,7 +1193,12 @@ fn movable_keys<'a>(d: &CommandDoc, argv: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
         .and_then(|b| std::str::from_utf8(b).ok()?.parse::<u64>().ok())
         .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let avail = argv.len().saturating_sub(first);
-    keys.extend(argv.iter().skip(first).take(n.min(avail)).map(Vec::as_slice));
+    keys.extend(
+        argv.iter()
+            .skip(first)
+            .take(n.min(avail))
+            .map(Vec::as_slice),
+    );
     keys
 }
 
