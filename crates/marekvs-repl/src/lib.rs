@@ -3014,11 +3014,7 @@ impl ReplEngine {
                         // from every peer — for minutes. Two nodes streaming
                         // to each other could also wedge each other here.
                         let this = self.clone();
-                        let slots = self.stream_slots.clone();
-                        tokio::spawn(async move {
-                            let Ok(_slot) = slots.acquire_owned().await else {
-                                return;
-                            };
+                        self.spawn_stream_task(async move {
                             this.stream_partition(peer, pid).await;
                         });
                     }
@@ -3048,13 +3044,24 @@ impl ReplEngine {
                 self.seed_streamed(pid);
                 self.persist_join_pending().await;
             }
-            PeerMsg::SeedSyncReq { pid, id } => self.serve_seed_sync(peer, pid, id).await,
+            // Donor-side seed serving walks a whole partition and paces
+            // itself; like a bootstrap stream it runs in its own task behind
+            // the stream-slot semaphore, never inline on the heavy lane.
+            PeerMsg::SeedSyncReq { pid, id } => {
+                let this = self.clone();
+                self.spawn_stream_task(async move { this.serve_seed_sync(peer, pid, id).await });
+            }
             PeerMsg::SeedRangeReq {
                 pid,
                 id,
                 after,
                 upto,
-            } => self.serve_seed_range(peer, pid, id, after, upto).await,
+            } => {
+                let this = self.clone();
+                self.spawn_stream_task(async move {
+                    this.serve_seed_range(peer, pid, id, after, upto).await
+                });
+            }
             PeerMsg::SeedDigests {
                 pid,
                 id,
@@ -3299,6 +3306,18 @@ impl ReplEngine {
                     .put(&ctx.meta, &key, &seq.to_be_bytes(), Duration::ZERO);
             })
             .await;
+    }
+
+    /// Run a long donor-side stream as its own task, after taking one of the
+    /// [`bootstrap_max_streams`] slots.
+    fn spawn_stream_task(&self, work: impl Future<Output = ()> + Send + 'static) {
+        let slots = self.stream_slots.clone();
+        tokio::spawn(async move {
+            let Ok(_slot) = slots.acquire_owned().await else {
+                return;
+            };
+            work.await;
+        });
     }
 
     /// Ship repair records to `peer`, in messages bounded by bytes. One
@@ -4630,6 +4649,53 @@ mod bootstrap_stream_tests {
                 .unwrap();
             saw_done = matches!(msg, PeerMsg::BootstrapDone { .. });
         }
+    }
+
+    /// Seed-sync serving walks the partition and paces itself, so it too runs
+    /// off the heavy lane task.
+    #[tokio::test]
+    async fn seed_sync_req_is_served_off_the_lane_task() {
+        let (_d, repl) = standalone().await;
+        assert!(repl.apply_op_from(record(b"k", 10), Some(2)).await);
+        repl.cluster.set_phase(NodePhase::Active).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !repl.cluster.is_home(PID) {
+            assert!(tokio::time::Instant::now() < deadline, "never a home");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (incoming_tx, _in_rx) = mpsc::channel(64);
+        let (ae_tx, mut ae_rx) = mpsc::channel(256);
+        let (events_tx, _ev) = mpsc::unbounded_channel();
+        let joiner = Mesh::new(2, incoming_tx, ae_tx, events_tx, None, None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(joiner.clone().run_listener(listener));
+        repl.mesh.clone().maintain_peer(2, addr).await;
+        wait_bulk(&repl, 2).await;
+
+        let held = repl
+            .stream_slots
+            .clone()
+            .acquire_many_owned(bootstrap_max_streams() as u32)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            repl.handle(2, PeerMsg::SeedSyncReq { pid: PID, id: 5 }),
+        )
+        .await
+        .expect("SeedSyncReq handling blocked the lane task");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            ae_rx.try_recv().is_err(),
+            "seed serving ran inline in the handler"
+        );
+        drop(held);
+        let (_, msg) = tokio::time::timeout(Duration::from_secs(10), ae_rx.recv())
+            .await
+            .expect("seed serving never ran")
+            .unwrap();
+        assert!(matches!(msg, PeerMsg::SeedDigests { .. }), "{msg:?}");
     }
 
     #[test]
