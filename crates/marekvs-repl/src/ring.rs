@@ -124,13 +124,18 @@ impl Ring {
         let g = self.inner.lock();
         let first = g.buf.front().map(|e| e.seq).unwrap_or(g.next_local_seq);
         let gap = after + 1 < first;
-        let out: Vec<RingEntry> = g
-            .buf
-            .iter()
-            .filter(|e| e.seq > after)
-            .take(max)
-            .cloned()
-            .collect();
+        // `push` allocates seqs under the lock that appends, so the buffer is
+        // strictly increasing by construction; binary-search the first entry
+        // past `after` instead of walking from the front on every pump.
+        debug_assert!(
+            g.buf
+                .iter()
+                .zip(g.buf.iter().skip(1))
+                .all(|(a, b)| a.seq < b.seq),
+            "ring buffer must be strictly seq-sorted"
+        );
+        let start = g.buf.partition_point(|e| e.seq <= after);
+        let out: Vec<RingEntry> = g.buf.iter().skip(start).take(max).cloned().collect();
         (out, gap)
     }
 
@@ -230,6 +235,48 @@ mod tests {
             THREADS * PER_THREAD,
             "one-at-a-time drain skipped ops"
         );
+    }
+
+    #[test]
+    fn read_after_boundaries() {
+        let seqs = |r: &Ring, after, max| -> (Vec<u64>, bool) {
+            let (v, gap) = r.read_after(after, max);
+            (v.iter().map(|e| e.seq).collect(), gap)
+        };
+        // empty ring
+        let r = Ring::new();
+        assert_eq!(seqs(&r, 0, 10), (vec![], false));
+        assert_eq!(seqs(&r, 5, 10), (vec![], false));
+
+        r.push(1, (1..=5).map(op).collect()); // seqs 1..=5
+                                              // cursor before the first entry, exact hits, past the last
+        assert_eq!(seqs(&r, 0, 10), (vec![1, 2, 3, 4, 5], false));
+        assert_eq!(seqs(&r, 1, 10), (vec![2, 3, 4, 5], false));
+        assert_eq!(seqs(&r, 4, 10), (vec![5], false));
+        assert_eq!(seqs(&r, 5, 10), (vec![], false));
+        assert_eq!(seqs(&r, 99, 10), (vec![], false));
+        // max bounds the batch and zero yields nothing
+        assert_eq!(seqs(&r, 1, 2), (vec![2, 3], false));
+        assert_eq!(seqs(&r, 0, 0), (vec![], false));
+
+        // after eviction the front moves: reads below it report a gap
+        let r = Ring::new();
+        for i in 0..(RING_MAX_OPS + 10) {
+            r.push(1, vec![op((i % 250) as u8)]);
+        }
+        let first = r.last_seq() - RING_MAX_OPS as u64 + 1;
+        assert_eq!(first, 11, "ten oldest entries evicted");
+        let (v, gap) = seqs(&r, 0, 2);
+        assert!(gap);
+        assert_eq!(v, vec![11, 12]);
+        let (v, gap) = seqs(&r, 9, 1);
+        assert!(gap, "seq 10 is gone");
+        assert_eq!(v, vec![11]);
+        let (v, gap) = seqs(&r, 10, 1);
+        assert!(!gap, "cursor exactly at the evicted edge is gap-free");
+        assert_eq!(v, vec![11]);
+        let (v, _) = seqs(&r, r.last_seq(), 5);
+        assert!(v.is_empty());
     }
 
     #[test]
