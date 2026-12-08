@@ -613,7 +613,7 @@ pub(crate) fn grant_local(
     slot.granted = granted;
 
     let token_hlc = ctx.hlc.now();
-    let deadline = now_ms() + ttl;
+    let deadline = now_ms().saturating_add(ttl);
     let tid = TokenId {
         gen: hs.gen,
         hlc: token_hlc,

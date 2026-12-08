@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::cmd::{eq_ignore_case, parse_i64, parse_u64};
+use crate::cmd::{eq_ignore_case, expire_deadline, invalid_expire, parse_i64, parse_u64};
 use crate::pubsub::glob_match;
 use crate::reply::Reply;
 use crate::store::read_view::walk_keyspace;
@@ -219,12 +219,8 @@ pub async fn expiremember(
             return Reply::syntax();
         }
     }
-    let deadline = if absolute {
-        (n.max(0) as u64) * mult
-    } else if n <= 0 {
-        1 // instant expiry
-    } else {
-        now_ms() + n as u64 * mult
+    let Some(deadline) = expire_deadline(n, mult, absolute, now_ms()) else {
+        return invalid_expire("expiremember");
     };
     let (key, member) = (args[1].clone(), args[2].clone());
     engine.ensure_local(&key).await;
@@ -357,6 +353,16 @@ fn set_deadline(ctx: &ShardCtx, key: &[u8], deadline: u64) -> bool {
     }
 }
 
+/// The Redis command name behind an `expire` dispatch (for error text).
+fn expire_name(mult: u64, absolute: bool) -> &'static str {
+    match (mult, absolute) {
+        (1000, false) => "expire",
+        (_, false) => "pexpire",
+        (1000, true) => "expireat",
+        (_, true) => "pexpireat",
+    }
+}
+
 pub async fn expire(engine: &Arc<Engine>, args: &[Vec<u8>], mult: u64, absolute: bool) -> Reply {
     if let Err(reply) = crate::cmd::diff::keys::guard(args.get(1).map(Vec::as_slice)) {
         return reply;
@@ -368,12 +374,9 @@ pub async fn expire(engine: &Arc<Engine>, args: &[Vec<u8>], mult: u64, absolute:
         return Reply::not_int();
     };
     let key = args[1].clone();
-    let deadline = if absolute {
-        (n.max(0) as u64) * mult
-    } else if n <= 0 {
-        1 // already in the past: delete via instant expiry
-    } else {
-        now_ms() + n as u64 * mult
+    // n <= 0 / a past time resolves to deadline 1: delete via instant expiry.
+    let Some(deadline) = expire_deadline(n, mult, absolute, now_ms()) else {
+        return invalid_expire(expire_name(mult, absolute));
     };
     // Re-stamping the TTL needs the current record; fetch cluster-remote
     // keys or EXPIRE would report 0 and change nothing.

@@ -96,3 +96,84 @@ async fn decrby_i64_min_is_an_error_not_a_wrap() {
     // INCRBY by i64::MIN is representable and fine.
     assert_eq!(int(cmd(&e, &["INCRBY", "k", "-9223372036854775808"]).await), i64::MIN);
 }
+
+// ---- 10/11: expiry deadlines ---------------------------------------------
+
+const MAXI: &str = "9223372036854775807";
+
+#[tokio::test]
+async fn ttl_arguments_that_overflow_or_are_not_positive_are_rejected() {
+    let (_d, e) = engine();
+    let bad = |c: &str| format!("ERR invalid expire time in '{c}' command");
+    for (args, name) in [
+        (vec!["SET", "k", "v", "EX", MAXI], "set"),
+        (vec!["SET", "k", "v", "PX", MAXI], "set"),
+        (vec!["SET", "k", "v", "EXAT", MAXI], "set"),
+        (vec!["SET", "k", "v", "EX", "0"], "set"),
+        (vec!["SET", "k", "v", "PX", "0"], "set"),
+        (vec!["SET", "k", "v", "EXAT", "0"], "set"),
+        (vec!["SET", "k", "v", "PXAT", "0"], "set"),
+        (vec!["SET", "k", "v", "EX", "-5"], "set"),
+        (vec!["SETEX", "k", MAXI, "v"], "setex"),
+        (vec!["SETEX", "k", "0", "v"], "setex"),
+        (vec!["SETEX", "k", "-1", "v"], "setex"),
+        (vec!["PSETEX", "k", MAXI, "v"], "psetex"),
+        (vec!["PSETEX", "k", "0", "v"], "psetex"),
+        (vec!["GETEX", "k", "EX", MAXI], "getex"),
+        (vec!["GETEX", "k", "EX", "0"], "getex"),
+        (vec!["GETEX", "k", "EXAT", "0"], "getex"),
+        (vec!["GETEX", "k", "PX", "-1"], "getex"),
+    ] {
+        assert_eq!(err(cmd(&e, &args).await), bad(name), "{args:?}");
+    }
+    // A rejected SET must not have written anything.
+    assert_eq!(cmd(&e, &["GET", "k"]).await, Reply::Null);
+
+    cmd(&e, &["SET", "k", "v"]).await;
+    for (args, name) in [
+        (vec!["EXPIRE", "k", MAXI], "expire"),
+        (vec!["PEXPIRE", "k", MAXI], "pexpire"),
+        (vec!["EXPIREAT", "k", MAXI], "expireat"),
+        (vec!["EXPIRE", "k", "-9223372036854775808"], "expire"),
+    ] {
+        assert_eq!(err(cmd(&e, &args).await), bad(name), "{args:?}");
+    }
+    assert_eq!(int(cmd(&e, &["TTL", "k"]).await), -1, "key must keep no TTL");
+
+    cmd(&e, &["HSET", "h", "f", "1"]).await;
+    for args in [
+        vec!["HEXPIRE", "h", MAXI, "FIELDS", "1", "f"],
+        vec!["HPEXPIRE", "h", MAXI, "FIELDS", "1", "f"],
+        vec!["HEXPIREAT", "h", MAXI, "FIELDS", "1", "f"],
+    ] {
+        let m = err(cmd(&e, &args).await);
+        assert!(m.starts_with("ERR invalid expire time in '"), "{args:?}: {m}");
+    }
+    assert_eq!(
+        err(cmd(&e, &["EXPIREMEMBER", "h", "f", MAXI]).await),
+        bad("expiremember")
+    );
+}
+
+#[tokio::test]
+async fn absolute_deadline_zero_never_means_persist() {
+    let (_d, e) = engine();
+    cmd(&e, &["SET", "k", "v", "EX", "100"]).await;
+    // EXPIREAT 0 / negative is "in the past": the key is deleted, not persisted.
+    assert_eq!(int(cmd(&e, &["EXPIREAT", "k", "0"]).await), 1);
+    assert_eq!(cmd(&e, &["GET", "k"]).await, Reply::Null);
+
+    cmd(&e, &["HSET", "h", "f", "1", "g", "2"]).await;
+    cmd(&e, &["HEXPIRE", "h", "100", "FIELDS", "1", "f"]).await;
+    // HEXPIREAT 0 on a field with a TTL must delete it (2), not clear its TTL.
+    assert_eq!(
+        cmd(&e, &["HEXPIREAT", "h", "0", "FIELDS", "1", "f"]).await,
+        Reply::Array(vec![Reply::Int(2)])
+    );
+    assert_eq!(cmd(&e, &["HEXISTS", "h", "f"]).await, Reply::Int(0));
+    // Valid TTLs still work.
+    assert_eq!(cmd(&e, &["SET", "a", "v", "EX", "100"]).await, Reply::ok());
+    let ttl = int(cmd(&e, &["TTL", "a"]).await);
+    assert!((99..=100).contains(&ttl), "ttl {ttl}");
+    assert_eq!(int(cmd(&e, &["EXPIRE", "a", "50"]).await), 1);
+}

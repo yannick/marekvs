@@ -9,7 +9,9 @@
 
 use std::sync::Arc;
 
-use crate::cmd::{eq_ignore_case, fmt_f64, parse_f64, parse_i64, parse_u64};
+use crate::cmd::{
+    eq_ignore_case, fmt_f64, invalid_expire, parse_f64, parse_i64, set_ttl_deadline,
+};
 use crate::reply::Reply;
 use crate::store::{
     check_type, fault_on_error, new_lww, new_tombstone, now_ms, read_envelope, read_lww, with_lww,
@@ -117,6 +119,21 @@ pub async fn get(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         .await
 }
 
+/// `EX|PX|EXAT|PXAT` -> (ms per unit, absolute).
+pub(crate) fn ttl_option(a: &[u8]) -> Option<(u64, bool)> {
+    if eq_ignore_case(a, "EX") {
+        Some((1000, false))
+    } else if eq_ignore_case(a, "PX") {
+        Some((1, false))
+    } else if eq_ignore_case(a, "EXAT") {
+        Some((1000, true))
+    } else if eq_ignore_case(a, "PXAT") {
+        Some((1, true))
+    } else {
+        None
+    }
+}
+
 pub async fn set(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if let Err(reply) = crate::cmd::diff::keys::guard(args.get(1).map(Vec::as_slice)) {
         return reply;
@@ -145,22 +162,17 @@ pub async fn set(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             keepttl = true;
         } else if eq_ignore_case(a, "GET") {
             get_old = true;
-        } else if eq_ignore_case(a, "EX") || eq_ignore_case(a, "PX") {
-            let Some(n) = args.get(i + 1).and_then(|b| parse_u64(b)) else {
+        } else if let Some((mult, absolute)) = ttl_option(a) {
+            let Some(raw) = args.get(i + 1) else {
+                return Reply::syntax();
+            };
+            let Some(n) = parse_i64(raw) else {
                 return Reply::not_int();
             };
-            if n == 0 {
-                return Reply::err("ERR invalid expire time in 'set' command");
-            }
-            let mult = if eq_ignore_case(a, "EX") { 1000 } else { 1 };
-            ttl = Some(now + n * mult);
-            i += 1;
-        } else if eq_ignore_case(a, "EXAT") || eq_ignore_case(a, "PXAT") {
-            let Some(n) = args.get(i + 1).and_then(|b| parse_u64(b)) else {
-                return Reply::not_int();
+            let Some(d) = set_ttl_deadline(n, mult, absolute, now) else {
+                return invalid_expire("set");
             };
-            let mult = if eq_ignore_case(a, "EXAT") { 1000 } else { 1 };
-            ttl = Some(n * mult);
+            ttl = Some(d);
             i += 1;
         } else {
             return Reply::syntax();
@@ -254,14 +266,13 @@ pub async fn setex(engine: &Arc<Engine>, args: &[Vec<u8>], mult: u64) -> Reply {
     if args.len() != 4 {
         return Reply::wrong_args("setex");
     }
-    let Some(secs) = parse_u64(&args[2]) else {
+    let Some(secs) = parse_i64(&args[2]) else {
         return Reply::not_int();
     };
-    if secs == 0 {
-        return Reply::err("ERR invalid expire time in 'setex' command");
-    }
+    let Some(deadline) = set_ttl_deadline(secs, mult, false, now_ms()) else {
+        return invalid_expire(if mult == 1000 { "setex" } else { "psetex" });
+    };
     let (key, value) = (args[1].clone(), args[3].clone());
-    let deadline = now_ms() + secs * mult;
     engine
         .store
         .run_key(&args[1], move |ctx| {
@@ -330,19 +341,17 @@ pub async fn getex(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         let a = &args[i];
         if eq_ignore_case(a, "PERSIST") {
             new_deadline = Some(0);
-        } else if eq_ignore_case(a, "EX") || eq_ignore_case(a, "PX") {
-            let Some(n) = args.get(i + 1).and_then(|b| parse_u64(b)) else {
+        } else if let Some((mult, absolute)) = ttl_option(a) {
+            let Some(raw) = args.get(i + 1) else {
+                return Reply::syntax();
+            };
+            let Some(n) = parse_i64(raw) else {
                 return Reply::not_int();
             };
-            let mult = if eq_ignore_case(a, "EX") { 1000 } else { 1 };
-            new_deadline = Some(now + n * mult);
-            i += 1;
-        } else if eq_ignore_case(a, "EXAT") || eq_ignore_case(a, "PXAT") {
-            let Some(n) = args.get(i + 1).and_then(|b| parse_u64(b)) else {
-                return Reply::not_int();
+            let Some(d) = set_ttl_deadline(n, mult, absolute, now) else {
+                return invalid_expire("getex");
             };
-            let mult = if eq_ignore_case(a, "EXAT") { 1000 } else { 1 };
-            new_deadline = Some(n * mult);
+            new_deadline = Some(d);
             i += 1;
         } else {
             return Reply::syntax();

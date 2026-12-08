@@ -454,6 +454,42 @@ pub fn parse_i64(b: &[u8]) -> Option<i64> {
     std::str::from_utf8(b).ok()?.parse().ok()
 }
 
+/// Resolve a client TTL argument (`n` seconds/milliseconds, relative to `now`
+/// or an absolute unix time) to an absolute deadline in ms, with every step
+/// checked. `None` = the value does not fit (Redis: "invalid expire time").
+///
+/// The result is clamped to >= 1: deadline 0 is the internal "no TTL"
+/// sentinel and must never come out of an arithmetic path (an absolute time
+/// <= 0 is "long past", which the callers turn into an immediate expiry).
+/// Bounded by `i64::MAX` like Redis, so PEXPIRETIME's `as i64` stays exact.
+pub fn expire_deadline(n: i64, mult: u64, absolute: bool, now: u64) -> Option<u64> {
+    let ms = n.checked_mul(i64::try_from(mult).ok()?)?;
+    let at = if absolute {
+        ms
+    } else {
+        ms.checked_add(i64::try_from(now).ok()?)?
+    };
+    Some(at.max(1) as u64)
+}
+
+/// [`expire_deadline`] for commands that *set* a TTL together with a value
+/// (SET/SETEX/GETEX/PROTO.SET...): Redis rejects `n <= 0` outright there
+/// instead of treating it as an instant expiry.
+pub fn set_ttl_deadline(n: i64, mult: u64, absolute: bool, now: u64) -> Option<u64> {
+    if n <= 0 {
+        return None;
+    }
+    expire_deadline(n, mult, absolute, now)
+}
+
+/// `ERR invalid expire time in '<cmd>' command`.
+pub fn invalid_expire(cmd: &str) -> Reply {
+    Reply::Err(format!(
+        "ERR invalid expire time in '{}' command",
+        cmd.to_lowercase()
+    ))
+}
+
 pub fn parse_u64(b: &[u8]) -> Option<u64> {
     std::str::from_utf8(b).ok()?.parse().ok()
 }

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use prost::Message;
 use prost_reflect::{DynamicMessage, FieldDescriptor, Kind, MessageDescriptor, Value};
 
-use crate::cmd::{eq_ignore_case, parse_u64};
+use crate::cmd::eq_ignore_case;
 use crate::proto::fields::{self, build_msg, decompose_msg, resolve_path, PDoc, Resolved};
 use crate::proto::{compile, path, registry, ProtoErr};
 use crate::pubsub::glob_match;
@@ -370,22 +370,17 @@ fn parse_set_opts(args: &[Vec<u8>], mut i: usize) -> Result<SetOpts, Reply> {
             o.xx = true;
         } else if eq_ignore_case(arg, "KEEPTTL") {
             o.keepttl = true;
-        } else if eq_ignore_case(arg, "EX") || eq_ignore_case(arg, "PX") {
-            let Some(n) = args.get(i + 1).and_then(|b| parse_u64(b)) else {
+        } else if let Some((mult, absolute)) = crate::cmd::string::ttl_option(arg) {
+            let Some(raw) = args.get(i + 1) else {
+                return Err(Reply::syntax());
+            };
+            let Some(n) = crate::cmd::parse_i64(raw) else {
                 return Err(Reply::not_int());
             };
-            if n == 0 {
-                return Err(Reply::err("ERR invalid expire time in 'proto.set' command"));
-            }
-            let mult = if eq_ignore_case(arg, "EX") { 1000 } else { 1 };
-            o.ttl = Some(now + n * mult);
-            i += 1;
-        } else if eq_ignore_case(arg, "EXAT") || eq_ignore_case(arg, "PXAT") {
-            let Some(n) = args.get(i + 1).and_then(|b| parse_u64(b)) else {
-                return Err(Reply::not_int());
+            let Some(d) = crate::cmd::set_ttl_deadline(n, mult, absolute, now) else {
+                return Err(crate::cmd::invalid_expire("proto.set"));
             };
-            let mult = if eq_ignore_case(arg, "EXAT") { 1000 } else { 1 };
-            o.ttl = Some(n * mult);
+            o.ttl = Some(d);
             i += 1;
         } else {
             return Err(Reply::syntax());

@@ -471,14 +471,10 @@ fn parse_fields_block(args: &[Vec<u8>], i: usize) -> Result<Vec<Vec<u8>>, Reply>
     Ok(args[i + 2..].to_vec())
 }
 
-fn deadline_from(n: i64, mult: u64, absolute: bool) -> u64 {
-    if absolute {
-        (n.max(0) as u64) * mult
-    } else if n <= 0 {
-        1
-    } else {
-        now_ms() + n as u64 * mult
-    }
+/// Absolute deadline for a hash-field TTL argument. Always >= 1 (0 is the
+/// "persist" sentinel to `set_field_deadline`); `None` on overflow.
+fn deadline_from(n: i64, mult: u64, absolute: bool) -> Option<u64> {
+    crate::cmd::expire_deadline(n, mult, absolute, now_ms())
 }
 
 pub async fn hexpire(engine: &Arc<Engine>, args: &[Vec<u8>], mult: u64, absolute: bool) -> Reply {
@@ -512,7 +508,14 @@ pub async fn hexpire(engine: &Arc<Engine>, args: &[Vec<u8>], mult: u64, absolute
         Err(r) => return r,
     };
     let key = args[1].clone();
-    let deadline = deadline_from(n, mult, absolute);
+    let Some(deadline) = deadline_from(n, mult, absolute) else {
+        return crate::cmd::invalid_expire(match (mult, absolute) {
+            (1000, false) => "hexpire",
+            (_, false) => "hpexpire",
+            (1000, true) => "hexpireat",
+            (_, true) => "hpexpireat",
+        });
+    };
     engine.ensure_local(&key).await;
     engine
         .store
@@ -634,6 +637,7 @@ fn parse_hash_expiration(
     i: &mut usize,
     allow_persist: bool,
     allow_keepttl: bool,
+    cmd: &str,
 ) -> Result<HashExpireMode, Reply> {
     if *i >= args.len() {
         return Ok(HashExpireMode::None);
@@ -661,7 +665,10 @@ fn parse_hash_expiration(
         return Err(Reply::not_int());
     };
     *i += 2;
-    Ok(HashExpireMode::Deadline(deadline_from(n, mult, absolute)))
+    match deadline_from(n, mult, absolute) {
+        Some(d) => Ok(HashExpireMode::Deadline(d)),
+        None => Err(crate::cmd::invalid_expire(cmd)),
+    }
 }
 
 pub async fn hgetex(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
@@ -669,7 +676,7 @@ pub async fn hgetex(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("hgetex");
     }
     let mut i = 2;
-    let mode = match parse_hash_expiration(args, &mut i, true, false) {
+    let mode = match parse_hash_expiration(args, &mut i, true, false, "hgetex") {
         Ok(m) => m,
         Err(r) => return r,
     };
@@ -727,7 +734,7 @@ pub async fn hsetex(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         fxx = eq_ignore_case(&args[i], "FXX");
         i += 1;
     }
-    let mode = match parse_hash_expiration(args, &mut i, false, true) {
+    let mode = match parse_hash_expiration(args, &mut i, false, true, "hsetex") {
         Ok(m) => m,
         Err(r) => return r,
     };
