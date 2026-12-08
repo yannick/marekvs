@@ -324,6 +324,19 @@ pub enum PeerMsg {
         last: bool,
         data: Vec<u8>,
     },
+    /// Mesh authentication (opt-in, `MAREKVS_CLUSTER_SECRET`): a fresh random
+    /// nonce, sent by the dialer right after its `Hello` and answered by the
+    /// acceptor with its own. Only ever sent by a node that has a secret; a
+    /// cluster without one never emits it, so mixed-version clusters keep
+    /// working. See `marekvs-repl` `auth`.
+    AuthChallenge {
+        nonce: [u8; 32],
+    },
+    /// HMAC-SHA256 over both nonces, both node ids and the connection kind,
+    /// keyed by the cluster secret and bound to the sender's role.
+    AuthProof {
+        mac: [u8; 32],
+    },
 }
 
 /// One range of a [`PeerMsg::SeedDigests`] batch.
@@ -793,6 +806,14 @@ mod fragment_tests {
             data: vec![],
         })
         .unwrap();
-        assert_eq!(frag[0], seed_abort[0] + 1, "Fragment must be appended last");
+        assert_eq!(
+            frag[0],
+            seed_abort[0] + 1,
+            "Fragment must follow the seed messages"
+        );
+        let challenge = postcard::to_allocvec(&PeerMsg::AuthChallenge { nonce: [0; 32] }).unwrap();
+        let proof = postcard::to_allocvec(&PeerMsg::AuthProof { mac: [0; 32] }).unwrap();
+        assert_eq!(challenge[0], frag[0] + 1);
+        assert_eq!(proof[0], frag[0] + 2);
     }
 }

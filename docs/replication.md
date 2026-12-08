@@ -289,10 +289,68 @@ are **two connections per peer pair**, both dialed by the lower `NodeId`:
 
 Splitting `bulk` off removes head-of-line blocking without multiplexing
 machinery. Framing is `[len: u32 LE][msg_type: u8][flags: u8][body…]`, max
-frame 8 MiB. Bodies are postcard (serde) — compact varints, evolvable via
+frame 8 MiB (larger messages are [fragmented](#large-values)). Bodies are postcard (serde) — compact varints, evolvable via
 `#[serde(default)]` — except `ReplOp.env_and_payload` and fetch payloads, which
 are raw bytes copied verbatim from/to ondaDB values (zero re-encode on the hot
 path).
+
+### Large values
+
+A message whose encoding exceeds the 8 MiB frame limit (in practice, one record
+carrying a multi-MiB value) is sent as a run of `Fragment` frames of 4 MiB and
+reassembled by the receiver, up to 640 MiB per message. Fragmentation is
+negotiated: a node sends it only to peers whose `Hello` announces the
+`FRAGMENT` feature bit, and an oversize message toward an older peer fails at
+the **sender** (logged, counted as a failed send, retried by the ring/anti-entropy)
+instead of being dropped. All batch builders (replication, bootstrap chunks,
+repair ops) are bounded by bytes (1 MiB) as well as by record count, so
+fragmentation only ever carries a single oversize record. A partition stream
+is pinned to the bulk connection it started on; if that connection is replaced
+mid-stream the stream is abandoned and **no** `BootstrapDone` is sent, so the
+joiner re-requests rather than marking the partition complete behind a gap.
+
+### Securing the mesh
+
+By default the mesh trusts any host that can reach the mesh port: `Hello` names
+a node id and nothing proves it. Setting `MAREKVS_CLUSTER_SECRET` to the same
+value on every node turns on mutual authentication for every ctl and bulk
+connection:
+
+1. The dialer sends `Hello` and a random 32-byte nonce (`AuthChallenge`).
+2. The acceptor answers `Hello`, its own nonce and an `AuthProof`, an
+   HMAC-SHA256 over both nonces, both node ids, the connection kind and the
+   prover's role, keyed by the secret.
+3. The dialer verifies it and sends its own proof; the acceptor verifies.
+
+Until step 3 completes nothing is registered, forwarded to the engine or
+recorded about the peer (frames above 1 KiB are refused before buffering), and
+the whole handshake has a 10 s deadline. A failed or missing proof closes the
+connection and is logged (`refused inbound mesh connection`).
+
+Limits to know about:
+
+- **Authentication only.** The stream after the handshake is neither encrypted
+  nor integrity-protected; an on-path attacker can still read or alter it.
+  Keep the mesh port on a private network or an encrypted overlay.
+- **Gossip is not covered.** chitchat 0.9 has no authentication; its only
+  check is a cleartext `cluster_id` string. A host that can reach the UDP
+  gossip port can still announce members or phases. A derived `cluster_id`
+  would add only a replayable cleartext token while splitting a cluster
+  mid-rollout, so it is not used. Restrict the gossip port with a network policy.
+- **Shared secret.** Any holder can claim any node id.
+
+**Rolling upgrade.** With the variable *unset* nothing changes on the wire:
+a node never sends authentication messages, so mixed-version clusters work as
+before. Enabling the secret is the one non-rolling step: a node with a secret
+refuses peers without one, and the reverse, so during a rolling restart the
+cluster is split into a secured and an unsecured half that cannot replicate
+to each other (the mesh behaves like a network partition and anti-entropy
+heals it once everyone has the secret). Do it as: (1) upgrade every node to a
+build that knows this feature, with the secret still unset; (2) set the secret
+on all nodes and restart them together (or one failure domain at a time with
+`replicas_n` copies still reachable), accepting that writes made on one half
+only reach the other after the last node is restarted. Rotating the secret
+works the same way.
 
 ```note
 **QUIC was rejected.** quinn mandates TLS (against the no-encryption

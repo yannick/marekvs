@@ -156,6 +156,8 @@ default:
 | `MAREKVS_ADVERTISE_IP` | `127.0.0.1` | IP or hostname peers should dial; `auto` self-detects the primary-interface IP. |
 | `MAREKVS_SEEDS` | *(empty)* | Comma-separated gossip seeds, `host:7946`. One DNS name suffices — chitchat re-resolves it. Empty + `REPLICAS_N=1` = standalone. |
 | `MAREKVS_REPLICAS_N` | `3` | Home replicas per partition. `1` for a single node. |
+| `MAREKVS_CLUSTER_SECRET` | *(empty — mesh open)* | Shared secret for mesh peer authentication; must be identical on every node. When set, every mesh connection runs a mutual HMAC-SHA256 challenge-response and unauthenticated peers are dropped. Enabling it is **not** rolling-safe — see [Securing the mesh](../replication/#securing-the-mesh). |
+| `MAREKVS_BOOTSTRAP_MAX_STREAMS` | `4` | Partition streams a donor serves concurrently; further requests queue. |
 | `MAREKVS_REQUIREPASS` | *(empty — auth off)* | `AUTH` password. Live-settable via `CONFIG SET requirepass`. |
 | `MAREKVS_SHARDS` | auto (`available_parallelism`) | Shard-thread count; defaults to the number of CPU cores. |
 | `MAREKVS_SCRIPT_TIME_LIMIT_MS` | `20` | `EVAL`/`EVALSHA` wall-clock budget in ms. Live-settable via `CONFIG SET lua-time-limit`. |

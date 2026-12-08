@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::auth::{self, ClusterSecret, Exchange, Role};
 use marekvs_core::NodeId;
 use marekvs_proto::{
     decode, encode, encode_any, features, fragment_frames, ConnKind, Encoded, PeerMsg, ProtoError,
@@ -28,6 +29,15 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 const WRITER_QUEUE: usize = 4096;
+
+/// Largest frame accepted before a peer is identified/authenticated. The
+/// handshake messages are tens of bytes; anything bigger is hostile or broken,
+/// and must not make us buffer up to MAX_FRAME for a stranger.
+const HANDSHAKE_MAX_FRAME: usize = 1024;
+
+/// Whole-handshake deadline (slow-loris bound; per-read timeouts alone let a
+/// trickling client hold a task for as long as it likes).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn env_ms(name: &str, default_ms: u64) -> Duration {
     let ms = std::env::var(name)
@@ -125,6 +135,10 @@ pub struct Mesh {
     pub events_tx: mpsc::UnboundedSender<(NodeId, bool)>,
     /// Droppable heavy-lane messages discarded because the lane was full.
     pub lane_drops: AtomicU64,
+    /// Shared cluster secret (`MAREKVS_CLUSTER_SECRET`); `None` = open mesh.
+    secret: Option<ClusterSecret>,
+    /// Connections refused because the peer failed authentication.
+    pub auth_failures: AtomicU64,
 }
 
 /// How the reader hands a message to the engine.
@@ -197,6 +211,7 @@ impl BulkStream {
 }
 
 impl Mesh {
+    /// Mesh using the secret from `MAREKVS_CLUSTER_SECRET`, if set.
     pub fn new(
         node_id: NodeId,
         incoming_tx: mpsc::Sender<(NodeId, PeerMsg)>,
@@ -205,7 +220,29 @@ impl Mesh {
         traffic: Option<(prometheus::IntCounter, prometheus::IntCounter)>,
         conn_timeouts: Option<prometheus::IntCounter>,
     ) -> Arc<Mesh> {
+        Self::with_secret(
+            node_id,
+            incoming_tx,
+            ae_tx,
+            events_tx,
+            traffic,
+            conn_timeouts,
+            ClusterSecret::from_env(),
+        )
+    }
+
+    pub fn with_secret(
+        node_id: NodeId,
+        incoming_tx: mpsc::Sender<(NodeId, PeerMsg)>,
+        ae_tx: mpsc::Sender<(NodeId, PeerMsg)>,
+        events_tx: mpsc::UnboundedSender<(NodeId, bool)>,
+        traffic: Option<(prometheus::IntCounter, prometheus::IntCounter)>,
+        conn_timeouts: Option<prometheus::IntCounter>,
+        secret: Option<ClusterSecret>,
+    ) -> Arc<Mesh> {
         Arc::new(Mesh {
+            secret,
+            auth_failures: AtomicU64::new(0),
             node_id,
             traffic,
             conn_timeouts,
@@ -218,6 +255,11 @@ impl Mesh {
             events_tx,
             lane_drops: AtomicU64::new(0),
         })
+    }
+
+    /// True when peers must prove knowledge of the cluster secret.
+    pub fn auth_enabled(&self) -> bool {
+        self.secret.is_some()
     }
 
     pub fn peer(&self, node: NodeId) -> Option<PeerHandle> {
@@ -348,32 +390,23 @@ impl Mesh {
 
     async fn handle_inbound(self: &Arc<Self>, mut stream: TcpStream) -> anyhow::Result<()> {
         stream.set_nodelay(true)?;
-        // First frame must be Hello. Bounded: a connection that never sends
-        // one must not hold the task forever.
-        let mut buf = Vec::with_capacity(4096);
-        let (peer, kind) = loop {
-            let mut chunk = [0u8; 4096];
-            let n = tokio::time::timeout(idle_timeout(), stream.read(&mut chunk))
-                .await
-                .map_err(|_| anyhow::anyhow!("timed out waiting for hello"))??;
-            if n == 0 {
-                anyhow::bail!("closed before hello");
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if let Some((msg, consumed)) = decode(&buf)? {
-                buf.drain(..consumed);
-                match msg {
-                    PeerMsg::Hello {
-                        node,
-                        kind,
-                        proto,
-                        features,
-                    } => {
-                        self.note_peer_caps(node, proto, features);
-                        break (node, kind);
-                    }
-                    other => anyhow::bail!("expected Hello, got {other:?}"),
+        let mut buf = Vec::with_capacity(256);
+        // Bounded: a connection that never sends a Hello (or never finishes
+        // authenticating) must not hold the task forever.
+        let handshake = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            self.accept_handshake(&mut stream, &mut buf),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("handshake timed out"))?;
+        let (peer, kind) = match handshake {
+            Ok(v) => v,
+            Err(e) => {
+                if self.secret.is_some() {
+                    self.auth_failures.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(error = %e, "refused inbound mesh connection");
                 }
+                return Err(e);
             }
         };
         tracing::info!(peer, ?kind, "peer connected (inbound)");
@@ -385,7 +418,131 @@ impl Mesh {
         // them and a responder answers only for a requester it knows
         // supports them — could never complete. Older peers forward an
         // unexpected Hello to the engine, which ignores it.
-        self.run_connection(peer, kind, stream, buf, true).await
+        //
+        // With a secret the Hello was already answered inside the handshake.
+        self.run_connection(peer, kind, stream, buf, self.secret.is_none())
+            .await
+    }
+
+    /// First frame must be `Hello`; with a cluster secret the exchange then
+    /// authenticates the dialer (and proves ourselves to it) before anything
+    /// is registered or forwarded. Capabilities are recorded only after the
+    /// peer authenticated, so a stranger cannot rewrite what we believe about
+    /// a real node id.
+    async fn accept_handshake(
+        &self,
+        stream: &mut TcpStream,
+        buf: &mut Vec<u8>,
+    ) -> anyhow::Result<(NodeId, ConnKind)> {
+        let PeerMsg::Hello {
+            node: peer,
+            kind,
+            proto,
+            features,
+        } = read_msg(stream, buf, HANDSHAKE_MAX_FRAME).await?
+        else {
+            anyhow::bail!("expected Hello");
+        };
+        let Some(secret) = &self.secret else {
+            self.note_peer_caps(peer, proto, features);
+            return Ok((peer, kind));
+        };
+        let PeerMsg::AuthChallenge {
+            nonce: dialer_nonce,
+        } = read_msg(stream, buf, HANDSHAKE_MAX_FRAME).await?
+        else {
+            anyhow::bail!("peer {peer} did not authenticate (cluster secret is required)");
+        };
+        let x = Exchange {
+            dialer: peer,
+            acceptor: self.node_id,
+            kind,
+            dialer_nonce,
+            acceptor_nonce: auth::nonce(),
+        };
+        let mut out = encode(&PeerMsg::Hello {
+            node: self.node_id,
+            kind,
+            proto: marekvs_proto::PROTO_VERSION,
+            features: marekvs_proto::features::ALL,
+        })?;
+        out.extend(encode(&PeerMsg::AuthChallenge {
+            nonce: x.acceptor_nonce,
+        })?);
+        out.extend(encode(&PeerMsg::AuthProof {
+            mac: secret.proof(Role::Acceptor, &x),
+        })?);
+        stream.write_all(&out).await?;
+        let PeerMsg::AuthProof { mac } = read_msg(stream, buf, HANDSHAKE_MAX_FRAME).await? else {
+            anyhow::bail!("peer {peer} sent no proof");
+        };
+        if !secret.verify(Role::Dialer, &x, &mac) {
+            anyhow::bail!("peer {peer} failed authentication (wrong cluster secret?)");
+        }
+        self.note_peer_caps(peer, proto, features);
+        Ok((peer, kind))
+    }
+
+    /// Dialer half of the authenticated handshake. Returns the bytes read
+    /// past the handshake, to seed the connection's read buffer.
+    async fn dial_handshake(
+        &self,
+        stream: &mut TcpStream,
+        peer: NodeId,
+        kind: ConnKind,
+        secret: &ClusterSecret,
+    ) -> anyhow::Result<Vec<u8>> {
+        let dialer_nonce = auth::nonce();
+        let mut out = encode(&PeerMsg::Hello {
+            node: self.node_id,
+            kind,
+            proto: marekvs_proto::PROTO_VERSION,
+            features: marekvs_proto::features::ALL,
+        })?;
+        out.extend(encode(&PeerMsg::AuthChallenge {
+            nonce: dialer_nonce,
+        })?);
+        stream.write_all(&out).await?;
+        let mut buf = Vec::new();
+        let PeerMsg::Hello {
+            node,
+            proto,
+            features,
+            ..
+        } = read_msg(stream, &mut buf, HANDSHAKE_MAX_FRAME).await?
+        else {
+            anyhow::bail!("expected Hello (is the cluster secret set on node {peer}?)");
+        };
+        if node != peer {
+            anyhow::bail!("dialed node {peer} but node {node} answered");
+        }
+        let PeerMsg::AuthChallenge {
+            nonce: acceptor_nonce,
+        } = read_msg(stream, &mut buf, HANDSHAKE_MAX_FRAME).await?
+        else {
+            anyhow::bail!("node {peer} sent no challenge");
+        };
+        let PeerMsg::AuthProof { mac } = read_msg(stream, &mut buf, HANDSHAKE_MAX_FRAME).await?
+        else {
+            anyhow::bail!("node {peer} sent no proof");
+        };
+        let x = Exchange {
+            dialer: self.node_id,
+            acceptor: peer,
+            kind,
+            dialer_nonce,
+            acceptor_nonce,
+        };
+        if !secret.verify(Role::Acceptor, &x, &mac) {
+            anyhow::bail!("node {peer} failed authentication (wrong cluster secret?)");
+        }
+        stream
+            .write_all(&encode(&PeerMsg::AuthProof {
+                mac: secret.proof(Role::Dialer, &x),
+            })?)
+            .await?;
+        self.note_peer_caps(peer, proto, features);
+        Ok(buf)
     }
 
     /// Dial loop: keep ctl+bulk connections to `peer` alive while it stays in
@@ -409,16 +566,39 @@ impl Mesh {
                         Ok(mut stream) => {
                             backoff = Duration::from_millis(100);
                             let _ = stream.set_nodelay(true);
-                            let hello = encode(&PeerMsg::Hello {
-                                node: mesh.node_id,
-                                kind,
-                                proto: marekvs_proto::PROTO_VERSION,
-                                features: marekvs_proto::features::ALL,
-                            })
-                            .expect("encode hello");
-                            if stream.write_all(&hello).await.is_ok() {
+                            let established: Option<Vec<u8>> = match &mesh.secret {
+                                None => {
+                                    let hello = encode(&PeerMsg::Hello {
+                                        node: mesh.node_id,
+                                        kind,
+                                        proto: marekvs_proto::PROTO_VERSION,
+                                        features: marekvs_proto::features::ALL,
+                                    })
+                                    .expect("encode hello");
+                                    stream.write_all(&hello).await.is_ok().then(Vec::new)
+                                }
+                                Some(secret) => match tokio::time::timeout(
+                                    HANDSHAKE_TIMEOUT,
+                                    mesh.dial_handshake(&mut stream, peer, kind, secret),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(rest)) => Some(rest),
+                                    Ok(Err(e)) => {
+                                        mesh.auth_failures.fetch_add(1, Ordering::Relaxed);
+                                        tracing::warn!(peer, error = %e, "mesh handshake failed");
+                                        None
+                                    }
+                                    Err(_) => {
+                                        mesh.auth_failures.fetch_add(1, Ordering::Relaxed);
+                                        tracing::warn!(peer, "mesh handshake timed out");
+                                        None
+                                    }
+                                },
+                            };
+                            if let Some(preread) = established {
                                 let _ = mesh
-                                    .run_connection(peer, kind, stream, Vec::new(), false)
+                                    .run_connection(peer, kind, stream, preread, false)
                                     .await;
                             }
                             // What this side knows of the peer's features
@@ -622,6 +802,10 @@ impl Mesh {
                             let _ = tx.try_send(control_frame(&PeerMsg::Pong { nonce }));
                         }
                         PeerMsg::Pong { .. } => {}
+                        // Handshake messages are consumed before a
+                        // connection is registered; a stray one (a peer
+                        // with a secret dialing a node without) is ignored.
+                        PeerMsg::AuthChallenge { .. } | PeerMsg::AuthProof { .. } => {}
                         // The acceptor's answering Hello: the dialer learns
                         // the peer's capabilities here.
                         PeerMsg::Hello {
@@ -712,6 +896,36 @@ impl Mesh {
         }
         tracing::info!(peer, ?kind, "peer connection closed");
         result
+    }
+}
+
+/// Read exactly one message from `stream`, refusing any frame whose declared
+/// length exceeds `max_frame` BEFORE buffering it. Leftover bytes stay in
+/// `buf`. Each read is bounded by the idle timeout.
+async fn read_msg(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    max_frame: usize,
+) -> anyhow::Result<PeerMsg> {
+    loop {
+        if buf.len() >= 4 {
+            let declared = u32::from_le_bytes(buf[..4].try_into().expect("4 bytes")) as usize;
+            if declared > max_frame {
+                anyhow::bail!("handshake frame of {declared} bytes exceeds {max_frame}");
+            }
+        }
+        if let Some((msg, consumed)) = decode(buf)? {
+            buf.drain(..consumed);
+            return Ok(msg);
+        }
+        let mut chunk = [0u8; 1024];
+        let n = tokio::time::timeout(idle_timeout(), stream.read(&mut chunk))
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out in handshake"))??;
+        if n == 0 {
+            anyhow::bail!("closed during handshake");
+        }
+        buf.extend_from_slice(&chunk[..n]);
     }
 }
 
@@ -1002,6 +1216,144 @@ mod tests {
         assert_eq!(got, ack);
         assert!(high.lane_drops.load(Ordering::Relaxed) > 0);
         assert!(high_ae.try_recv().is_ok(), "the lane keeps what fits");
+    }
+
+    fn secured(id: NodeId, secret: Option<&str>) -> (Arc<Mesh>, Rx) {
+        let (incoming_tx, rx1) = mpsc::channel(64);
+        let (ae_tx, rx2) = mpsc::channel(64);
+        let (events_tx, rx3) = mpsc::unbounded_channel();
+        (
+            Mesh::with_secret(
+                id,
+                incoming_tx,
+                ae_tx,
+                events_tx,
+                None,
+                None,
+                secret.and_then(|s| ClusterSecret::new(s.as_bytes())),
+            ),
+            (rx1, rx2, rx3),
+        )
+    }
+
+    /// Node 1 dials node 2 (listening) with the given secrets.
+    async fn dial_pair(
+        low: Option<&str>,
+        high: Option<&str>,
+    ) -> (Arc<Mesh>, Arc<Mesh>, Rx, Rx, SocketAddr) {
+        let (low, low_rx) = secured(1, low);
+        let (high, high_rx) = secured(2, high);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(high.clone().run_listener(listener));
+        low.clone().maintain_peer(2, addr).await;
+        (low, high, low_rx, high_rx, addr)
+    }
+
+    /// Matching secrets: both connections authenticate, capabilities are
+    /// learned on both sides, and traffic flows both ways.
+    #[tokio::test]
+    async fn matching_secrets_authenticate_and_traffic_flows() {
+        let (low, high, mut low_rx, mut high_rx, _) =
+            dial_pair(Some("s3cret"), Some("s3cret")).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while low
+            .peer(2)
+            .is_none_or(|h| h.ctl.is_none() || h.bulk.is_none())
+            || high
+                .peer(1)
+                .is_none_or(|h| h.ctl.is_none() || h.bulk.is_none())
+            || low.peer_features(2).is_none()
+            || high.peer_features(1).is_none()
+        {
+            assert!(tokio::time::Instant::now() < deadline, "never connected");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let ack = PeerMsg::AckSeq { origin: 1, seq: 3 };
+        assert!(low.send_ctl(2, ack.clone()));
+        assert_eq!(high_rx.0.recv().await.unwrap(), (1, ack.clone()));
+        assert!(high.send_ctl(1, ack.clone()));
+        assert_eq!(low_rx.0.recv().await.unwrap(), (2, ack));
+        assert_eq!(low.auth_failures.load(Ordering::Relaxed), 0);
+        assert_eq!(high.auth_failures.load(Ordering::Relaxed), 0);
+    }
+
+    /// A different secret, or none on either side, must never produce a
+    /// registered connection.
+    #[tokio::test]
+    async fn mismatched_or_missing_secrets_never_connect() {
+        for (low, high) in [
+            (Some("right"), Some("wrong")),
+            (Some("right"), None),
+            (None, Some("right")),
+        ] {
+            let (lo, hi, _lrx, mut hrx, _) = dial_pair(low, high).await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert!(lo.peer(2).is_none(), "dialer registered ({low:?},{high:?})");
+            assert!(
+                hi.peer(1).is_none(),
+                "acceptor registered ({low:?},{high:?})"
+            );
+            // A secured side records nothing about a peer that failed to
+            // authenticate (an open node trusts whoever says Hello).
+            if low.is_some() {
+                assert_eq!(lo.peer_features(2), None, "({low:?},{high:?})");
+            }
+            if high.is_some() {
+                assert_eq!(hi.peer_features(1), None, "({low:?},{high:?})");
+            }
+            assert!(hrx.0.try_recv().is_err() && hrx.1.try_recv().is_err());
+        }
+    }
+
+    /// The attack: a stranger says `Hello` as node 1 and injects a write.
+    /// With a secret configured, nothing may reach the engine and the
+    /// claimed identity must not be registered.
+    #[tokio::test]
+    async fn unauthenticated_hello_cannot_inject_messages() {
+        let (high, mut high_rx) = secured(2, Some("s3cret"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(high.clone().run_listener(listener));
+
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let mut bytes = encode(&PeerMsg::Hello {
+            node: 1,
+            kind: ConnKind::Ctl,
+            proto: marekvs_proto::PROTO_VERSION,
+            features: marekvs_proto::features::ALL,
+        })
+        .unwrap();
+        bytes.extend(encode(&big_repl(64)).unwrap());
+        sock.write_all(&bytes).await.unwrap();
+        // The acceptor closes on us without registering anything.
+        let mut sink = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(15), sock.read_to_end(&mut sink)).await;
+        assert!(high.peer(1).is_none());
+        assert_eq!(
+            high.peer_features(1),
+            None,
+            "caps of an unauthenticated peer"
+        );
+        assert!(
+            high_rx.0.try_recv().is_err(),
+            "injected message reached the engine"
+        );
+        assert!(high.auth_failures.load(Ordering::Relaxed) >= 1);
+    }
+
+    /// A stranger must not be able to make us buffer a huge first frame.
+    #[tokio::test]
+    async fn oversized_first_frame_is_refused_without_buffering_it() {
+        let (high, _rx) = secured(2, None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(high.clone().run_listener(listener));
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        sock.write_all(&(5_000_000u32).to_le_bytes()).await.unwrap();
+        let mut sink = Vec::new();
+        let r = tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut sink)).await;
+        assert!(r.is_ok(), "connection should be closed promptly");
     }
 
     /// Forgetting is per-peer: it must not disturb other peers' dial state.

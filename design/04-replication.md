@@ -285,6 +285,20 @@ Cluster size (3–50) → **filtered full-mesh fan-out**, no broadcast tree
   latency lane (Repl/Ack/Fetch/Check/Interest/Publish) and a heavy lane for
   all AE + bootstrap messages, so digest scans and partition streams never
   head-of-line-block read-through fetches.
+- **Oversize messages**: a message whose body exceeds the 8 MiB frame is split
+  into `PeerMsg::Fragment` frames (4 MiB, back to back on one connection) and
+  reassembled by the reader (cap 640 MiB, one message in flight). Gated on
+  `features::FRAGMENT`; toward a peer without it the send fails at the sender.
+  The writer queue holds pre-encoded frames, so an unencodable message is an
+  error returned to the caller, never a silent drop. Batch builders are byte-
+  bounded (`BATCH_MAX_BYTES`) as well as count-bounded.
+- **Authentication** (opt-in, `MAREKVS_CLUSTER_SECRET`): mutual HMAC-SHA256
+  challenge-response after `Hello` (`AuthChallenge`/`AuthProof`, appended
+  variants); see docs/replication.md "Securing the mesh".
+- **Incoming lane policy**: a reader never parks on a full heavy lane for
+  messages the sender re-issues (Merkle/repair/bootstrap requests): they are
+  dropped and counted. Ordered streams (bootstrap chunk/done, seed sync) wait,
+  but only on the bulk connection.
 - **Framing**: `[len: u32 LE][postcard body]`, max frame 8 MiB. The body is
   a single `PeerMsg` enum; postcard's varint discriminant replaces the
   manual msg-type byte (one enum = one registry, still compact).

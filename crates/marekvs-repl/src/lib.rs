@@ -3,6 +3,7 @@
 //! read-through with leases, Merkle repair, partition bootstrap.
 
 pub mod ae;
+pub mod auth;
 pub mod mesh;
 pub mod ring;
 pub mod seed;
@@ -824,6 +825,16 @@ impl ReplEngine {
             )),
             Some(engine.metrics.mesh_conn_timeouts_total.clone()),
         );
+        if mesh.auth_enabled() {
+            tracing::info!("mesh peer authentication enabled ({})", auth::SECRET_ENV);
+        } else {
+            tracing::warn!(
+                "mesh peer authentication is OFF: any host that can reach the mesh \
+                 port can inject writes as any node. Set {} (identical on every node) \
+                 and restrict the mesh port with a network policy",
+                auth::SECRET_ENV
+            );
+        }
         // A restored data directory is a rollback: repair the replication
         // state it carries before anything below reads it.
         apply_restore_repairs(&store).await;
@@ -2534,7 +2545,10 @@ impl ReplEngine {
                 }
             }
             // Consumed by the mesh reader; never reaches the engine.
-            PeerMsg::Hello { .. } | PeerMsg::Fragment { .. } => {}
+            PeerMsg::Hello { .. }
+            | PeerMsg::Fragment { .. }
+            | PeerMsg::AuthChallenge { .. }
+            | PeerMsg::AuthProof { .. } => {}
             PeerMsg::Repl(batch) => {
                 tracing::debug!(peer, n = batch.ops.len(), "recv ReplBatch");
                 self.engine.metrics.repl_batches_received_total.inc();

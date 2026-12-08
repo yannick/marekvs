@@ -17,6 +17,9 @@ xxhash-rust.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
 prometheus.workspace = true
 
 [dev-dependencies]
