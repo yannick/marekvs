@@ -576,6 +576,12 @@ pub async fn xread(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     let n = tail.len() / 2;
     let keys = tail[..n].to_vec();
     let ids = tail[n..].to_vec();
+    // Every ID is validated before any stream is read, as Redis does.
+    for id in &ids {
+        if id != b"$" && parse_range_id(id, true).is_none() {
+            return Reply::err("ERR Invalid stream ID specified as stream command argument");
+        }
+    }
 
     let mut out = Vec::new();
     for (key, id_arg) in keys.into_iter().zip(ids) {
