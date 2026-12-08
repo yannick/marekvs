@@ -245,7 +245,7 @@ impl Cluster {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
         let chitchat_id = ChitchatId {
-            node_id: cfg.node_id.to_string(),
+            node_id: cfg.node_id.to_string().into(),
             generation_id: generation,
             gossip_advertise_addr: cfg.gossip_advertise,
         };
@@ -262,6 +262,10 @@ impl Cluster {
             marked_for_deletion_grace_period: Duration::from_secs(3600),
             catchup_callback: None,
             extra_liveness_predicate: None,
+            extra_cluster_ids: Default::default(),
+            // MUST stay V0 (the 0.9 wire format) until every node runs a
+            // build that decodes V1; see docs/membership.md.
+            protocol_version: chitchat::ProtocolVersion::V0,
         };
         let mut initial_kvs = vec![
             ("mesh_addr".to_string(), cfg.mesh_advertise.to_string()),

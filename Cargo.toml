@@ -35,7 +35,7 @@ parking_lot = "0.12"
 smallvec = { version = "1", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "registry"] }
-chitchat = "0.9"
+chitchat = "0.14"
 anyhow = "1"
 thiserror = "2"
 proptest = "1"
