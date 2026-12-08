@@ -319,7 +319,11 @@ pub enum PeerMsg {
     /// Fragments of one message are written back to back on one connection,
     /// ending with `last`; the receiver concatenates the `data` and decodes
     /// the result as a [`PeerMsg`]. Gated on [`features::FRAGMENT`].
-    Fragment { id: u64, last: bool, data: Vec<u8> },
+    Fragment {
+        id: u64,
+        last: bool,
+        data: Vec<u8>,
+    },
 }
 
 /// One range of a [`PeerMsg::SeedDigests`] batch.
@@ -727,10 +731,7 @@ mod fragment_tests {
         let msg = big_repl(MAX_FRAME + 1);
         assert!(matches!(encode(&msg), Err(ProtoError::TooLarge(_))));
         assert!(matches!(encode_any(&msg), Ok(Encoded::Oversize(_))));
-        assert!(matches!(
-            encode_any(&big_repl(1024)),
-            Ok(Encoded::Frame(_))
-        ));
+        assert!(matches!(encode_any(&big_repl(1024)), Ok(Encoded::Frame(_))));
     }
 
     #[test]

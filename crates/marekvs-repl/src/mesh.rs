@@ -12,8 +12,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -868,7 +868,9 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while low.peer_features(2).is_none()
             || high.peer_features(1).is_none()
-            || low.peer(2).is_none_or(|h| h.ctl.is_none() || h.bulk.is_none())
+            || low
+                .peer(2)
+                .is_none_or(|h| h.ctl.is_none() || h.bulk.is_none())
         {
             assert!(tokio::time::Instant::now() < deadline, "no connection");
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -940,7 +942,7 @@ mod tests {
             Err(SendError::Unsupported)
         ));
         assert!(rx.try_recv().is_err(), "nothing may be queued");
-        // Above the absolute cap is an encode error for everyone.
+        // With the capability announced, an ordinary message still queues.
         m.note_peer_caps(7, 2, features::ALL);
         assert!(m.try_send_ctl(7, &big_repl(1024)).is_ok());
     }
@@ -959,7 +961,10 @@ mod tests {
         );
         m.note_peer_caps(7, 2, features::ALL);
         let stream = m.bulk_stream(7).unwrap();
-        stream.send(&PeerMsg::AckSeq { origin: 1, seq: 1 }).await.unwrap();
+        stream
+            .send(&PeerMsg::AckSeq { origin: 1, seq: 1 })
+            .await
+            .unwrap();
         // The connection dies (writer aborted: receiver dropped) and a
         // reconnect installs a fresh queue under the same peer id.
         drop(rx);
@@ -969,7 +974,10 @@ mod tests {
             stream.send(&PeerMsg::AckSeq { origin: 1, seq: 2 }).await,
             Err(SendError::Closed)
         ));
-        assert!(rx2.try_recv().is_err(), "must not leak onto the new connection");
+        assert!(
+            rx2.try_recv().is_err(),
+            "must not leak onto the new connection"
+        );
     }
 
     /// A full heavy lane must not park the connection's reader: Repl/Ack
