@@ -8,9 +8,15 @@ New entries go under **Unreleased** in the same pull request as the change.
 
 ## Unreleased
 
-A sweep of crash and correctness fixes, client and replication resource
-limits, opt-in mesh authentication, safer operator scale-downs, and
-dependency upgrades. ondaDB 0.23.1 → 0.23.4, with no on-disk format change.
+Nothing yet.
+
+## 0.6.0 — 2026-12-09
+
+A hardening release: crash and correctness fixes, client and replication
+resource limits, large values across the mesh, opt-in mesh authentication,
+safer operator scale-downs, and dependency upgrades. ondaDB 0.23.1 → 0.23.4,
+with no on-disk format change: 0.5.0 still opens a directory 0.6.0 has used.
+[Full release notes](https://marekvs.com/docs/releases/0.6.0/).
 
 ### Before you upgrade
 
