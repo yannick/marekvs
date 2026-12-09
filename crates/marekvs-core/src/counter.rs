@@ -31,6 +31,11 @@ use crate::NodeId;
 
 pub const MAX_SLOTS: usize = 255;
 
+/// A [`CounterState::try_bump`] that would overflow the `i64` value or a
+/// `u64` slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CounterOverflow;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CounterState {
     pub base_hlc: u64,
@@ -68,7 +73,38 @@ impl CounterState {
         i64::try_from(v).ok()
     }
 
+    /// Checked local increment (negative delta = decrement) to `node`'s slot.
+    ///
+    /// Fails, leaving the state untouched, when either the resulting logical
+    /// value does not fit an `i64` or the node's monotonic `pos`/`neg` slot
+    /// would pass `u64::MAX`. Slots may not be rebased (pointwise-max merge
+    /// would resurrect the larger pre-rebase values from a peer), so a slot
+    /// that is full is a refusal, never a silent saturation.
+    pub fn try_bump(&mut self, node: NodeId, delta: i64) -> Result<(), CounterOverflow> {
+        let cur = self.value().ok_or(CounterOverflow)?;
+        cur.checked_add(delta).ok_or(CounterOverflow)?;
+        let idx = match self.slots.binary_search_by_key(&node, |s| s.0) {
+            Ok(i) => i,
+            Err(_) if self.slots.len() >= MAX_SLOTS => return Err(CounterOverflow),
+            Err(i) => {
+                self.slots.insert(i, (node, 0, 0));
+                i
+            }
+        };
+        let slot = &mut self.slots[idx];
+        let field = if delta >= 0 { &mut slot.1 } else { &mut slot.2 };
+        match field.checked_add(delta.unsigned_abs()) {
+            Some(v) => {
+                *field = v;
+                Ok(())
+            }
+            None => Err(CounterOverflow),
+        }
+    }
+
     /// Apply a local increment (negative delta = decrement) to `node`'s slot.
+    /// Saturating and unchecked: prefer [`CounterState::try_bump`] for client
+    /// commands.
     pub fn bump(&mut self, node: NodeId, delta: i64) {
         let idx = match self.slots.binary_search_by_key(&node, |s| s.0) {
             Ok(i) => i,

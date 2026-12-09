@@ -156,10 +156,18 @@ default:
 | `MAREKVS_ADVERTISE_IP` | `127.0.0.1` | IP or hostname peers should dial; `auto` self-detects the primary-interface IP. |
 | `MAREKVS_SEEDS` | *(empty)* | Comma-separated gossip seeds, `host:7946`. One DNS name suffices — chitchat re-resolves it. Empty + `REPLICAS_N=1` = standalone. |
 | `MAREKVS_REPLICAS_N` | `3` | Home replicas per partition. `1` for a single node. |
+| `MAREKVS_CLUSTER_SECRET` | *(empty — mesh open)* | Shared secret for mesh peer authentication; must be identical on every node. When set, every mesh connection runs a mutual HMAC-SHA256 challenge-response and unauthenticated peers are dropped. Enabling it is **not** rolling-safe — see [Securing the mesh](../replication/#securing-the-mesh). |
+| `MAREKVS_BOOTSTRAP_MAX_STREAMS` | `4` | Partition streams a donor serves concurrently; further requests queue. |
 | `MAREKVS_REQUIREPASS` | *(empty — auth off)* | `AUTH` password. Live-settable via `CONFIG SET requirepass`. |
 | `MAREKVS_SHARDS` | auto (`available_parallelism`) | Shard-thread count; defaults to the number of CPU cores. |
 | `MAREKVS_SCRIPT_TIME_LIMIT_MS` | `20` | `EVAL`/`EVALSHA` wall-clock budget in ms. Live-settable via `CONFIG SET lua-time-limit`. |
 | `MAREKVS_REPLICAOF` | *(unset)* | `host:port` of an upstream Redis to replicate from at boot (the `REPLICAOF` live-migration path). |
+| `MAREKVS_MAXCLIENTS` | `10000` | Redis `maxclients`. Connections beyond it get `-ERR max number of clients reached` and are closed. |
+| `MAREKVS_CLIENT_QUERY_BUFFER_LIMIT` | `1073741824` (1 GiB) | Redis `client-query-buffer-limit`, in bytes: a connection whose unparsed request exceeds it is sent a protocol error and closed. Inline commands and `*N`/`$N` header lines are separately capped at 64 KiB, and before `AUTH` (when `MAREKVS_REQUIREPASS` is set) requests are limited to 10 arguments and 16 KiB per argument, as in Redis. |
+| `MAREKVS_PROTO_MAX_BULK_LEN` | `536870912` (512 MiB) | Redis `proto-max-bulk-len`, in bytes: largest single argument a client may send. |
+| `MAREKVS_PUBSUB_OUTPUT_BUFFER_LIMIT` | `33554432` (32 MiB) | Redis `client-output-buffer-limit pubsub` hard limit, in bytes: a subscriber with more undelivered messages than this is disconnected. Publishers never block on a slow subscriber. |
+| `MAREKVS_REPL_TIMEOUT_SECS` | `60` | Redis `repl-timeout`: connect/read/write timeout toward an upstream Redis master (`REPLICAOF`), and the longest the live stream may stay silent before the link is dropped and re-established. |
+| `MAREKVS_ADMIN_TOKEN` | *(unset — open)* | When set, `/drain` and `/undrain` on the metrics port require `Authorization: Bearer <token>`. Kubernetes `httpGet` hooks (the operator's preStop) cannot send that header unless the manifest adds `httpHeaders`, so enable it only where the hook is configured accordingly. |
 | `MAREKVS_BACKUP_URL` | *(unset — backups off)* | Backup destination, `s3://bucket[/prefix]` or `file:///abs/path`. The other `MAREKVS_BACKUP_*` and `MAREKVS_RESTORE_*` variables are listed on [Backup & restore](../backup/). |
 
 ```note

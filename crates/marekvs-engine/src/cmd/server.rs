@@ -44,7 +44,7 @@ pub fn hello(
                 return Reply::syntax();
             };
             let rp = engine.requirepass.read();
-            if !rp.is_empty() && pass != rp.as_bytes() {
+            if !rp.is_empty() && !crate::cmd::ct_eq(pass, rp.as_bytes()) {
                 return Reply::err("WRONGPASS invalid username-password pair or user is disabled.");
             }
             drop(rp);
@@ -90,7 +90,7 @@ pub fn auth(engine: &Arc<Engine>, sess: &mut Session, args: &[Vec<u8>]) -> Reply
     if rp.is_empty() {
         return Reply::err("ERR Client sent AUTH, but no password is set.");
     }
-    if pass == rp.as_bytes() {
+    if crate::cmd::ct_eq(pass, rp.as_bytes()) {
         sess.authenticated = true;
         Reply::ok()
     } else {
@@ -836,12 +836,14 @@ pub async fn debug(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return debug_reclaim(engine, &args[2..]);
     }
     if args.len() >= 2 && eq_ignore_case(&args[1], "SLEEP") {
-        if let Some(secs) = args
-            .get(2)
-            .and_then(|b| std::str::from_utf8(b).ok()?.parse::<f64>().ok())
-        {
-            tokio::time::sleep(std::time::Duration::from_secs_f64(secs)).await;
-            return Reply::ok();
+        if let Some(arg) = args.get(2) {
+            return match crate::cmd::parse_timeout(arg) {
+                Ok(d) => {
+                    tokio::time::sleep(d).await;
+                    Reply::ok()
+                }
+                Err(r) => r,
+            };
         }
     }
     Reply::ok()

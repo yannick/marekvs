@@ -16,11 +16,24 @@
 //!    answer `REPLCONF GETACK *` with `REPLCONF ACK <offset>` (plus an
 //!    unsolicited ACK every second) so the master keeps us.
 //! 2. **Snapshot copy** — in parallel, a `SCAN`-based copier over a second
-//!    ordinary client connection walks every key and re-applies it locally.
-//!    Because the live stream is already flowing, the copy is a read-behind;
-//!    transient ordering races self-heal via marekvs' LWW/merge semantics and
-//!    subsequent stream updates.
+//!    ordinary client connection walks every key and installs it locally.
+//!    The copy is fuzzy (taken key by key while the master keeps writing), so
+//!    each key is read together with the master's replication offset `Y` in a
+//!    single `MULTI`/`EXEC`, and installed as a *replacement* under the same
+//!    lock the stream applier holds while applying a command ([`CopySync`]):
+//!
+//!    * stream commands on that key with end offset `<= Y` are already part
+//!      of the copied state and are skipped (no double `RPUSH`/`INCR`);
+//!    * if the stream already applied a command on the key with end offset
+//!      `> Y`, the copy is stale and is re-read (no rollback, no resurrection
+//!      of a key the stream deleted).
+//!
+//!    Known gap: commands whose keys cannot be derived from the static key
+//!    spec (`EVAL`, `ZUNIONSTORE`'s `numkeys`, ...) are applied without
+//!    this bookkeeping, so such a command landing in a key's copy window can
+//!    still be applied twice.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,6 +43,40 @@ use marekvs_engine::{Engine, ReplicaOfCtl, ReplicaOfInfo, Session};
 use marekvs_resp::{ReplyBuf, RespParser};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+/// Default `repl-timeout` (Redis default 60 s): a master that sends nothing
+/// for this long is considered dead and the link is re-established.
+const DEFAULT_REPL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Longest single protocol line accepted from the master.
+const MAX_LINE: usize = 64 * 1024;
+
+/// Deepest reply nesting accepted from the master.
+const MAX_DEPTH: usize = 32;
+
+/// Largest bulk reply accepted from the master (Redis `proto-max-bulk-len`).
+const MAX_BULK_REPLY: usize = 512 * 1024 * 1024;
+
+/// How often the copier re-reads a key the stream keeps writing before
+/// leaving that key to the stream.
+const MAX_KEY_ATTEMPTS: usize = 5;
+
+/// `MAREKVS_REPL_TIMEOUT_SECS` (default 60; `0` is rejected as invalid).
+fn repl_timeout_from_env() -> Duration {
+    match std::env::var("MAREKVS_REPL_TIMEOUT_SECS") {
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(n) if n > 0 => Duration::from_secs(n),
+            _ => {
+                tracing::warn!(
+                    value = v,
+                    "MAREKVS_REPL_TIMEOUT_SECS must be a positive integer; using 60"
+                );
+                DEFAULT_REPL_TIMEOUT
+            }
+        },
+        Err(_) => DEFAULT_REPL_TIMEOUT,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Link status (INFO replication)
@@ -68,6 +115,8 @@ struct Shared {
     target: Mutex<Option<(String, u16)>>,
     /// Log the "ignoring SELECT n>0" warning only once.
     select_warned: AtomicBool,
+    /// Idle limit for every read/connect against the master.
+    timeout: Duration,
 }
 
 /// Server-side implementation of the engine's [`ReplicaOfCtl`] hook.
@@ -89,6 +138,7 @@ impl RedisRepl {
                 offset: AtomicU64::new(0),
                 target: Mutex::new(None),
                 select_warned: AtomicBool::new(false),
+                timeout: repl_timeout_from_env(),
             }),
         })
     }
@@ -193,6 +243,16 @@ async fn follow_loop(
     }
 }
 
+/// Aborts the wrapped task when dropped, so a copier never outlives the sync
+/// attempt (reconnect, `REPLICAOF NO ONE`, error) that spawned it.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn sync_once(
     engine: &Arc<Engine>,
     shared: &Arc<Shared>,
@@ -201,7 +261,7 @@ async fn sync_once(
     listening_port: u16,
     gen: u64,
 ) -> anyhow::Result<()> {
-    let mut conn = Conn::connect(host, port).await?;
+    let mut conn = Conn::connect(host, port, shared.timeout).await?;
 
     // --- replica handshake ---
     conn.send(&encode(&[b"PING"])).await?;
@@ -235,27 +295,30 @@ async fn sync_once(
     tracing::info!(%host, port, "RDB consumed; live stream established");
 
     // --- kick off the parallel SCAN snapshot copy on a second connection ---
-    {
+    let sync = Arc::new(CopySync::default());
+    let _copier = {
         let engine = engine.clone();
         let shared = shared.clone();
+        let sync = sync.clone();
         let host = host.to_string();
-        tokio::spawn(async move {
-            match snapshot_copy(&engine, &shared, &host, port, gen).await {
+        AbortOnDrop(tokio::spawn(async move {
+            match snapshot_copy(&engine, &shared, &sync, &host, port, gen).await {
                 Ok(n) => tracing::info!(keys = n, "upstream snapshot copy complete"),
                 Err(e) => tracing::warn!(error = %e, "upstream snapshot copy failed"),
             }
-        });
-    }
+        }))
+    };
 
     // --- apply the live command stream ---
     let (stream, leftover) = conn.into_parts();
-    stream_loop(engine, shared, gen, stream, leftover).await
+    stream_loop(engine, shared, &sync, gen, stream, leftover).await
 }
 
 /// Drive the post-RDB command stream: apply writes, track offset, send ACKs.
 async fn stream_loop(
     engine: &Arc<Engine>,
     shared: &Arc<Shared>,
+    sync: &CopySync,
     gen: u64,
     stream: TcpStream,
     leftover: Vec<u8>,
@@ -267,6 +330,9 @@ async fn stream_loop(
     let mut ack = tokio::time::interval(Duration::from_secs(1));
     ack.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut buf = vec![0u8; 64 * 1024];
+    // The master pings every 10 s by default, so silence means a dead link
+    // (half-open TCP after a master crash or a network partition).
+    let mut last_rx = tokio::time::Instant::now();
 
     loop {
         // Drain every complete command currently buffered.
@@ -281,10 +347,11 @@ async fn stream_loop(
                     // transparently-skipped empty frames) consumed.
                     let consumed = (before - parser.buffered()) as u64;
                     let offset = shared.offset.fetch_add(consumed, Ordering::SeqCst) + consumed;
-                    apply_stream_cmd(engine, shared, &mut sess, args, offset, &mut wr).await?;
+                    apply_stream_cmd(engine, shared, sync, &mut sess, args, offset, &mut wr)
+                        .await?;
                 }
                 Ok(None) => break,
-                Err(e) => anyhow::bail!("replication stream protocol error: {e:?}"),
+                Err(e) => anyhow::bail!("replication stream protocol error: {e}"),
             }
         }
 
@@ -294,11 +361,23 @@ async fn stream_loop(
                 if n == 0 {
                     return Ok(()); // master closed the link
                 }
+                last_rx = tokio::time::Instant::now();
                 parser.feed(&buf[..n]);
             }
             _ = ack.tick() => {
+                if last_rx.elapsed() > shared.timeout {
+                    anyhow::bail!(
+                        "no data from master for {:?} (repl-timeout); dropping link",
+                        shared.timeout
+                    );
+                }
                 let off = shared.offset.load(Ordering::SeqCst).to_string();
-                wr.write_all(&encode(&[b"REPLCONF", b"ACK", off.as_bytes()])).await?;
+                tokio::time::timeout(
+                    shared.timeout,
+                    wr.write_all(&encode(&[b"REPLCONF", b"ACK", off.as_bytes()])),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out writing ACK to master"))??;
             }
         }
     }
@@ -308,6 +387,7 @@ async fn stream_loop(
 async fn apply_stream_cmd(
     engine: &Arc<Engine>,
     shared: &Shared,
+    sync: &CopySync,
     sess: &mut Session,
     args: Vec<Vec<u8>>,
     offset: u64,
@@ -327,8 +407,12 @@ async fn apply_stream_cmd(
                 .is_some_and(|s| s.eq_ignore_ascii_case(b"GETACK"))
             {
                 let off = offset.to_string();
-                wr.write_all(&encode(&[b"REPLCONF", b"ACK", off.as_bytes()]))
-                    .await?;
+                tokio::time::timeout(
+                    shared.timeout,
+                    wr.write_all(&encode(&[b"REPLCONF", b"ACK", off.as_bytes()])),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out writing ACK to master"))??;
             }
         }
         // Single logical DB: accept SELECT 0, ignore anything else (log once).
@@ -345,12 +429,9 @@ async fn apply_stream_cmd(
             }
         }
         // Everything else is a real write. Drive it through normal dispatch so
-        // it gets envelopes/HLC/cluster replication like any local write. This
-        // also transparently handles MULTI/EXEC batches the master may send.
-        _ => {
-            let mut out = ReplyBuf::new(false);
-            engine.dispatch(sess, args, &mut out).await;
-        }
+        // it gets envelopes/HLC/cluster replication for free. This also
+        // transparently handles MULTI/EXEC batches the master may send.
+        _ => sync.apply_stream_write(engine, sess, args, offset).await,
     }
     Ok(())
 }
@@ -373,14 +454,124 @@ fn apply_session() -> Session {
 // Phase 2: SCAN-based snapshot copier (second ordinary client connection).
 // ---------------------------------------------------------------------------
 
+/// Coordination between the live stream applier and the snapshot copier. See
+/// the module docs for the protocol.
+#[derive(Default)]
+pub(crate) struct CopySync {
+    state: tokio::sync::Mutex<SyncState>,
+}
+
+#[derive(Default)]
+struct SyncState {
+    /// Keys the copier installed from a snapshot taken at master offset `Y`:
+    /// stream commands on them with end offset `<= Y` are already reflected
+    /// and must not be applied again.
+    skip: HashMap<Vec<u8>, u64>,
+    /// While the copier reads a key: end offset of the last stream command
+    /// applied to each key since the read began.
+    watch: Option<HashMap<Vec<u8>, u64>>,
+    /// `skip` is purged of obsolete entries when it grows past this.
+    purge_at: usize,
+}
+
+/// Keys a stream command writes, from the static command table. Commands
+/// without a fixed key spec (EVAL, numkeys-style, ...) yield none.
+fn stream_keys(args: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let Some(name) = args.first().and_then(|n| std::str::from_utf8(n).ok()) else {
+        return Vec::new();
+    };
+    let Some(doc) = marekvs_engine::cmd::command_docs::find(name) else {
+        return Vec::new();
+    };
+    marekvs_engine::cmd::command_docs::extract_keys(doc, args)
+        .into_iter()
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+impl CopySync {
+    /// Apply one write from the master's stream; `end` is the stream offset
+    /// just after this command.
+    async fn apply_stream_write(
+        &self,
+        engine: &Arc<Engine>,
+        sess: &mut Session,
+        args: Vec<Vec<u8>>,
+        end: u64,
+    ) {
+        let mut st = self.state.lock().await;
+        // Table lookups only while the copier has something outstanding.
+        if !st.skip.is_empty() || st.watch.is_some() {
+            let keys = stream_keys(&args);
+            if !keys.is_empty()
+                && keys
+                    .iter()
+                    .all(|k| st.skip.get(k).is_some_and(|&y| y >= end))
+            {
+                return; // already part of the installed snapshot
+            }
+            if let Some(w) = st.watch.as_mut() {
+                for k in keys {
+                    w.insert(k, end);
+                }
+            }
+        }
+        // Held across the apply: the copier must not install a snapshot
+        // between "decided to apply" and "applied".
+        apply(engine, sess, args).await;
+        if st.skip.len() >= st.purge_at.max(64) {
+            // Entries at or below `end` can never match a later command.
+            st.skip.retain(|_, y| *y > end);
+            st.purge_at = st.skip.len() * 2;
+        }
+    }
+
+    /// Start observing stream writes (before the copier reads a key).
+    async fn begin_watch(&self) {
+        self.state.lock().await.watch = Some(HashMap::new());
+    }
+
+    async fn end_watch(&self) {
+        self.state.lock().await.watch = None;
+    }
+
+    /// Install `snap` for `key` unless the stream applied a newer command to
+    /// it since [`begin_watch`](Self::begin_watch). Returns `false` when the
+    /// snapshot is stale and the key must be re-read.
+    async fn install(
+        &self,
+        engine: &Arc<Engine>,
+        sess: &mut Session,
+        key: &[u8],
+        snap: &KeySnap,
+    ) -> bool {
+        let mut st = self.state.lock().await;
+        let newer = st
+            .watch
+            .as_ref()
+            .and_then(|w| w.get(key))
+            .is_some_and(|&e| e > snap.offset);
+        if newer {
+            if let Some(w) = st.watch.as_mut() {
+                w.clear();
+            }
+            return false;
+        }
+        replace_key(engine, sess, key, snap).await;
+        st.skip.insert(key.to_vec(), snap.offset);
+        true
+    }
+}
+
 async fn snapshot_copy(
     engine: &Arc<Engine>,
     shared: &Shared,
+    sync: &CopySync,
     host: &str,
     port: u16,
     gen: u64,
 ) -> anyhow::Result<u64> {
-    let mut conn = Conn::connect(host, port).await?;
+    let mut conn = Conn::connect(host, port, shared.timeout).await?;
     let mut sess = apply_session();
     let mut cursor = b"0".to_vec();
     let mut total = 0u64;
@@ -395,7 +586,7 @@ async fn snapshot_copy(
             if cancelled(shared, gen) {
                 return Ok(total);
             }
-            if copy_key(engine, &mut conn, &mut sess, &key).await? {
+            if copy_key(engine, sync, &mut conn, &mut sess, &key).await? {
                 total += 1;
             }
         }
@@ -406,99 +597,231 @@ async fn snapshot_copy(
     }
 }
 
-/// Copy a single key from the master into the local store. Returns whether a
-/// value was applied (missing/empty keys are skipped).
+/// One key's value at a known master offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeySnap {
+    /// Master replication offset at which `value` was read.
+    offset: u64,
+    value: KeyVal,
+    /// Remaining TTL in ms (`<= 0` = none).
+    pttl: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyVal {
+    Absent,
+    Str(Vec<u8>),
+    Hash(Vec<Vec<u8>>),
+    Set(Vec<Vec<u8>>),
+    /// `member, score, member, score ...`
+    ZSet(Vec<Vec<u8>>),
+    List(Vec<Vec<u8>>),
+    Stream(Val),
+    Unsupported,
+}
+
+/// `master_repl_offset:<n>` out of an `INFO replication` reply.
+fn parse_master_offset(info: &[u8]) -> Option<u64> {
+    std::str::from_utf8(info)
+        .ok()?
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("master_repl_offset:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// Read `key` and the master's replication offset in one `MULTI`/`EXEC`, so
+/// the two are mutually consistent.
+async fn read_key_snapshot(conn: &mut Conn, key: &[u8]) -> anyhow::Result<KeySnap> {
+    for _ in 0..3 {
+        conn.send(&encode(&[b"TYPE", key])).await?;
+        let ty = conn.read_value().await?.into_string().unwrap_or_default();
+        let read: Option<Vec<&[u8]>> = match ty.as_str() {
+            "string" => Some(vec![b"GET", key]),
+            "hash" => Some(vec![b"HGETALL", key]),
+            "set" => Some(vec![b"SMEMBERS", key]),
+            "zset" => Some(vec![b"ZRANGE", key, b"0", b"-1", b"WITHSCORES"]),
+            "list" => Some(vec![b"LRANGE", key, b"0", b"-1"]),
+            "stream" => Some(vec![b"XRANGE", key, b"-", b"+"]),
+            _ => None,
+        };
+        let mut req = encode(&[b"MULTI"]);
+        req.extend(encode(&[b"TYPE", key]));
+        req.extend(encode(&[b"PTTL", key]));
+        if let Some(r) = &read {
+            req.extend(encode(r));
+        }
+        req.extend(encode(&[b"INFO", b"replication"]));
+        req.extend(encode(&[b"EXEC"]));
+        conn.send(&req).await?;
+        let queued = 3 + usize::from(read.is_some());
+        for _ in 0..=queued {
+            // +OK for MULTI, +QUEUED for each command.
+            if let Val::Error(e) = conn.read_value().await? {
+                anyhow::bail!(
+                    "upstream refused snapshot read: {}",
+                    String::from_utf8_lossy(&e)
+                );
+            }
+        }
+        let Val::Array(Some(mut results)) = conn.read_value().await? else {
+            anyhow::bail!("upstream aborted the snapshot transaction");
+        };
+        if results.len() != queued {
+            anyhow::bail!("unexpected EXEC reply length {}", results.len());
+        }
+        let info = results.pop().and_then(Val::into_bulk).unwrap_or_default();
+        let Some(offset) = parse_master_offset(&info) else {
+            anyhow::bail!("upstream INFO replication has no master_repl_offset");
+        };
+        let data = if read.is_some() { results.pop() } else { None };
+        let pttl = results.pop().and_then(|v| v.as_int()).unwrap_or(-1);
+        let ty2 = results.pop().and_then(Val::into_string).unwrap_or_default();
+        if ty2 != ty {
+            continue; // the key changed type between TYPE and MULTI; re-read
+        }
+        let data = data.unwrap_or(Val::Bulk(None));
+        if let Val::Error(e) = &data {
+            anyhow::bail!(
+                "upstream read of key failed: {}",
+                String::from_utf8_lossy(e)
+            );
+        }
+        let value = match ty.as_str() {
+            "string" => data.into_bulk().map_or(KeyVal::Absent, KeyVal::Str),
+            "hash" => nonempty(data.into_flat(), KeyVal::Hash),
+            "set" => nonempty(data.into_flat(), KeyVal::Set),
+            "zset" => {
+                let flat = data.into_flat();
+                if flat.len() < 2 {
+                    KeyVal::Absent
+                } else {
+                    KeyVal::ZSet(flat)
+                }
+            }
+            "list" => nonempty(data.into_flat(), KeyVal::List),
+            "stream" => KeyVal::Stream(data),
+            "none" => KeyVal::Absent,
+            _ => KeyVal::Unsupported,
+        };
+        return Ok(KeySnap {
+            offset,
+            value,
+            pttl,
+        });
+    }
+    anyhow::bail!("key kept changing type while being read")
+}
+
+fn nonempty(v: Vec<Vec<u8>>, f: fn(Vec<Vec<u8>>) -> KeyVal) -> KeyVal {
+    if v.is_empty() {
+        KeyVal::Absent
+    } else {
+        f(v)
+    }
+}
+
+/// Copy a single key from the master into the local store, retrying while the
+/// live stream keeps overtaking the snapshot. Returns whether a value was
+/// installed (missing, unsupported or stream-owned keys are not counted).
 async fn copy_key(
     engine: &Arc<Engine>,
+    sync: &CopySync,
     conn: &mut Conn,
     sess: &mut Session,
     key: &[u8],
 ) -> anyhow::Result<bool> {
-    conn.send(&encode(&[b"TYPE", key])).await?;
-    let ty = conn.read_value().await?.into_string();
-    conn.send(&encode(&[b"PTTL", key])).await?;
-    let pttl = conn.read_value().await?.as_int().unwrap_or(-1);
-
-    let mut applied = true;
-    match ty.as_deref() {
-        Some("string") => {
-            conn.send(&encode(&[b"GET", key])).await?;
-            match conn.read_value().await?.into_bulk() {
-                Some(v) => apply(engine, sess, vec![b"SET".to_vec(), key.to_vec(), v]).await,
-                None => applied = false,
+    for _ in 0..MAX_KEY_ATTEMPTS {
+        sync.begin_watch().await;
+        let snap = match read_key_snapshot(conn, key).await {
+            Ok(s) => s,
+            Err(e) => {
+                sync.end_watch().await;
+                return Err(e);
             }
+        };
+        let installed = sync.install(engine, sess, key, &snap).await;
+        sync.end_watch().await;
+        if installed {
+            return Ok(!matches!(snap.value, KeyVal::Absent | KeyVal::Unsupported));
         }
-        Some("hash") => {
-            conn.send(&encode(&[b"HGETALL", key])).await?;
-            let flat = conn.read_value().await?.into_flat();
-            if flat.is_empty() {
-                applied = false;
-            } else {
-                let mut a = vec![b"HSET".to_vec(), key.to_vec()];
-                a.extend(flat);
-                apply(engine, sess, a).await;
-            }
-        }
-        Some("set") => {
-            conn.send(&encode(&[b"SMEMBERS", key])).await?;
-            let members = conn.read_value().await?.into_flat();
-            if members.is_empty() {
-                applied = false;
-            } else {
-                let mut a = vec![b"SADD".to_vec(), key.to_vec()];
-                a.extend(members);
-                apply(engine, sess, a).await;
-            }
-        }
-        Some("zset") => {
-            conn.send(&encode(&[b"ZRANGE", key, b"0", b"-1", b"WITHSCORES"]))
-                .await?;
-            // Reply is member,score,member,score …; ZADD wants score member.
-            let flat = conn.read_value().await?.into_flat();
-            if flat.len() < 2 {
-                applied = false;
-            } else {
-                let mut a = vec![b"ZADD".to_vec(), key.to_vec()];
-                for pair in flat.chunks_exact(2) {
-                    a.push(pair[1].clone());
-                    a.push(pair[0].clone());
-                }
-                apply(engine, sess, a).await;
-            }
-        }
-        Some("list") => {
-            conn.send(&encode(&[b"LRANGE", key, b"0", b"-1"])).await?;
-            let items = conn.read_value().await?.into_flat();
-            if items.is_empty() {
-                applied = false;
-            } else {
-                let mut a = vec![b"RPUSH".to_vec(), key.to_vec()];
-                a.extend(items);
-                apply(engine, sess, a).await;
-            }
-        }
-        Some("stream") => {
-            conn.send(&encode(&[b"XRANGE", key, b"-", b"+"])).await?;
-            let entries = conn.read_value().await?;
-            applied = copy_stream(engine, sess, key, entries).await;
-        }
-        // "none" (key vanished between SCAN and TYPE) or an unknown type.
-        _ => applied = false,
     }
+    // A key the stream rewrites faster than we can read it: the stream's
+    // writes keep it current.
+    tracing::debug!(
+        key = %String::from_utf8_lossy(key),
+        "snapshot copy left a hot key to the live stream"
+    );
+    Ok(false)
+}
 
-    if applied && pttl > 0 {
+/// Whether `key` exists in the local store.
+async fn local_exists(engine: &Arc<Engine>, sess: &mut Session, key: &[u8]) -> bool {
+    let mut out = ReplyBuf::new(false);
+    engine
+        .dispatch(sess, vec![b"EXISTS".to_vec(), key.to_vec()], &mut out)
+        .await;
+    out.as_slice() != b":0\r\n"
+}
+
+/// Make the local `key` equal `snap` (replacing whatever the stream built on
+/// top of a missing base). Only deletes when something is there to delete.
+async fn replace_key(engine: &Arc<Engine>, sess: &mut Session, key: &[u8], snap: &KeySnap) {
+    let is_str = matches!(snap.value, KeyVal::Str(_));
+    if matches!(snap.value, KeyVal::Unsupported) {
+        return;
+    }
+    if !is_str && local_exists(engine, sess, key).await {
+        apply(engine, sess, vec![b"DEL".to_vec(), key.to_vec()]).await;
+    }
+    let k = key.to_vec();
+    let applied = match &snap.value {
+        KeyVal::Absent | KeyVal::Unsupported => false,
+        KeyVal::Str(v) => {
+            apply(engine, sess, vec![b"SET".to_vec(), k, v.clone()]).await;
+            true
+        }
+        KeyVal::Hash(flat) => {
+            let mut a = vec![b"HSET".to_vec(), k];
+            a.extend(flat.iter().cloned());
+            apply(engine, sess, a).await;
+            true
+        }
+        KeyVal::Set(members) => {
+            let mut a = vec![b"SADD".to_vec(), k];
+            a.extend(members.iter().cloned());
+            apply(engine, sess, a).await;
+            true
+        }
+        KeyVal::ZSet(flat) => {
+            // Reply is member,score,member,score …; ZADD wants score member.
+            let mut a = vec![b"ZADD".to_vec(), k];
+            for pair in flat.as_chunks::<2>().0 {
+                a.push(pair[1].clone());
+                a.push(pair[0].clone());
+            }
+            apply(engine, sess, a).await;
+            true
+        }
+        KeyVal::List(items) => {
+            let mut a = vec![b"RPUSH".to_vec(), k];
+            a.extend(items.iter().cloned());
+            apply(engine, sess, a).await;
+            true
+        }
+        KeyVal::Stream(entries) => copy_stream(engine, sess, key, entries.clone()).await,
+    };
+    if applied && snap.pttl > 0 {
         apply(
             engine,
             sess,
             vec![
                 b"PEXPIRE".to_vec(),
                 key.to_vec(),
-                pttl.to_string().into_bytes(),
+                snap.pttl.to_string().into_bytes(),
             ],
         )
         .await;
     }
-    Ok(applied)
 }
 
 /// Replay an XRANGE reply as XADDs preserving ids. Returns whether anything was
@@ -646,6 +969,9 @@ impl RdbSink {
                             continue;
                         }
                         self.hdr.push(b);
+                        if self.hdr.len() > MAX_LINE {
+                            return Err("RDB header line too long".into());
+                        }
                         if self.hdr.ends_with(b"\r\n") {
                             let line = self.hdr[..self.hdr.len() - 2].to_vec();
                             self.hdr.clear();
@@ -784,22 +1110,49 @@ struct Conn {
     stream: TcpStream,
     buf: Vec<u8>,
     pos: usize,
+    /// Idle limit applied to each connect, read and write.
+    timeout: Duration,
+    /// Resumable reply parser (state of the reply in flight).
+    reader: ValueReader,
+}
+
+/// Run `fut` under `limit`, mapping expiry to an error naming `what`.
+async fn within<T>(
+    limit: Duration,
+    what: &str,
+    fut: impl std::future::Future<Output = std::io::Result<T>>,
+) -> anyhow::Result<T> {
+    match tokio::time::timeout(limit, fut).await {
+        Ok(r) => Ok(r?),
+        Err(_) => anyhow::bail!("timed out after {limit:?} {what} (repl-timeout)"),
+    }
 }
 
 impl Conn {
-    async fn connect(host: &str, port: u16) -> anyhow::Result<Conn> {
-        let stream = TcpStream::connect((host, port)).await?;
+    async fn connect(host: &str, port: u16, timeout: Duration) -> anyhow::Result<Conn> {
+        let stream = within(
+            timeout,
+            "connecting to master",
+            TcpStream::connect((host, port)),
+        )
+        .await?;
         stream.set_nodelay(true).ok();
         Ok(Conn {
             stream,
             buf: Vec::with_capacity(64 * 1024),
             pos: 0,
+            timeout,
+            reader: ValueReader::default(),
         })
     }
 
     async fn send(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
-        self.stream.write_all(bytes).await?;
-        Ok(())
+        within(
+            self.timeout,
+            "writing to master",
+            self.stream.write_all(bytes),
+        )
+        .await
     }
 
     /// Read more bytes from the socket, compacting already-consumed bytes first.
@@ -808,28 +1161,43 @@ impl Conn {
             self.buf.drain(0..self.pos);
             self.pos = 0;
         }
-        let mut tmp = [0u8; 64 * 1024];
-        let n = self.stream.read(&mut tmp).await?;
-        self.buf.extend_from_slice(&tmp[..n]);
-        Ok(n)
+        // Straight into the buffer's spare capacity: no stack or temporary
+        // buffer (the 64 KiB array this replaced bloated every future that
+        // awaited a read).
+        self.buf.reserve(64 * 1024);
+        within(
+            self.timeout,
+            "waiting for master",
+            self.stream.read_buf(&mut self.buf),
+        )
+        .await
     }
 
     /// Read one CRLF-terminated line (returned without the CRLF).
     async fn read_line(&mut self) -> anyhow::Result<Vec<u8>> {
+        let mut scanned = 0;
         loop {
-            if let Some(rel) = self.buf[self.pos..].iter().position(|&b| b == b'\n') {
-                let nl = self.pos + rel;
+            let avail = &self.buf[self.pos..];
+            if let Some(rel) = avail[scanned..].iter().position(|&b| b == b'\n') {
+                let nl = scanned + rel;
                 let mut end = nl;
-                if end > self.pos && self.buf[end - 1] == b'\r' {
+                if end > 0 && avail[end - 1] == b'\r' {
                     end -= 1;
                 }
-                let line = self.buf[self.pos..end].to_vec();
-                self.pos = nl + 1;
+                let line = avail[..end].to_vec();
+                self.pos += nl + 1;
                 return Ok(line);
             }
+            anyhow::ensure!(
+                avail.len() <= MAX_LINE,
+                "line from master exceeds {MAX_LINE} bytes"
+            );
+            scanned = avail.len();
             if self.fill().await? == 0 {
                 anyhow::bail!("connection closed while reading line");
             }
+            // `fill` compacted the buffer: `pos` is 0 and `scanned` still
+            // indexes the same bytes.
         }
     }
 
@@ -855,11 +1223,11 @@ impl Conn {
         }
     }
 
-    /// Read one complete RESP reply value.
+    /// Read one complete RESP reply value. Parsing resumes where the previous
+    /// read stopped, so a large reply costs linear work however it is split.
     async fn read_value(&mut self) -> anyhow::Result<Val> {
         loop {
-            if let Some((val, consumed)) = parse_value(&self.buf[self.pos..])? {
-                self.pos += consumed;
+            if let Some(val) = self.reader.advance(&self.buf, &mut self.pos)? {
                 return Ok(val);
             }
             if self.fill().await? == 0 {
@@ -874,83 +1242,149 @@ impl Conn {
     }
 }
 
+/// An aggregate reply being assembled.
+#[derive(Debug)]
+struct Frame {
+    remaining: usize,
+    items: Vec<Val>,
+}
+
+/// Resumable RESP reply parser.
+///
+/// [`advance`](Self::advance) consumes whole protocol elements from the front
+/// of a buffer and remembers the aggregates it is in the middle of, so a
+/// reply split across many reads is parsed once, not once per read. Nesting is
+/// capped at [`MAX_DEPTH`], lines at [`MAX_LINE`], bulks at [`MAX_BULK_REPLY`],
+/// and nothing is allocated from a master-supplied count up front.
+#[derive(Debug, Default)]
+struct ValueReader {
+    stack: Vec<Frame>,
+    /// Payload length of a bulk whose `$len` header was already consumed.
+    bulk: Option<usize>,
+}
+
+impl ValueReader {
+    /// Consume from `data[*pos..]`. `Ok(Some(v))` when a top-level value
+    /// completed; `Ok(None)` when more bytes are needed (`*pos` then marks
+    /// the resume point).
+    fn advance(&mut self, data: &[u8], pos: &mut usize) -> anyhow::Result<Option<Val>> {
+        loop {
+            let val = if let Some(len) = self.bulk {
+                if data.len() < *pos + len + 2 {
+                    return Ok(None);
+                }
+                let payload = data[*pos..*pos + len].to_vec();
+                *pos += len + 2;
+                self.bulk = None;
+                Val::Bulk(Some(payload))
+            } else {
+                let Some(nl) = data[*pos..].iter().position(|&b| b == b'\n') else {
+                    anyhow::ensure!(
+                        data.len() - *pos <= MAX_LINE,
+                        "reply line from master exceeds {MAX_LINE} bytes"
+                    );
+                    return Ok(None);
+                };
+                anyhow::ensure!(
+                    nl <= MAX_LINE,
+                    "reply line from master exceeds {MAX_LINE} bytes"
+                );
+                let mut end = nl;
+                if end > 0 && data[*pos + end - 1] == b'\r' {
+                    end -= 1;
+                }
+                let line = &data[*pos..*pos + end];
+                let header_len = nl + 1;
+                let Some((&kind, body)) = line.split_first() else {
+                    anyhow::bail!("empty RESP frame");
+                };
+                match kind {
+                    b'+' => {
+                        *pos += header_len;
+                        Val::Simple(body.to_vec())
+                    }
+                    b'-' => {
+                        *pos += header_len;
+                        Val::Error(body.to_vec())
+                    }
+                    b':' => {
+                        let n = std::str::from_utf8(body)?.trim().parse::<i64>()?;
+                        *pos += header_len;
+                        Val::Int(n)
+                    }
+                    b'$' => {
+                        let len = std::str::from_utf8(body)?.trim().parse::<i64>()?;
+                        *pos += header_len;
+                        if len < 0 {
+                            Val::Bulk(None)
+                        } else {
+                            let len = usize::try_from(len)?;
+                            anyhow::ensure!(len <= MAX_BULK_REPLY, "bulk reply of {len} bytes");
+                            self.bulk = Some(len);
+                            continue;
+                        }
+                    }
+                    b'*' | b'~' | b'>' | b'%' => {
+                        let n = std::str::from_utf8(body)?.trim().parse::<i64>()?;
+                        *pos += header_len;
+                        if n < 0 {
+                            Val::Array(None)
+                        } else {
+                            let n = usize::try_from(n)?;
+                            // RESP3 map: %N carries 2N elements.
+                            let count = if kind == b'%' {
+                                n.checked_mul(2)
+                                    .ok_or_else(|| anyhow::anyhow!("map length overflow"))?
+                            } else {
+                                n
+                            };
+                            if count == 0 {
+                                Val::Array(Some(Vec::new()))
+                            } else {
+                                anyhow::ensure!(
+                                    self.stack.len() < MAX_DEPTH,
+                                    "reply nesting deeper than {MAX_DEPTH}"
+                                );
+                                self.stack.push(Frame {
+                                    remaining: count,
+                                    // Capacity from the master's count is
+                                    // capped; the Vec grows with real data.
+                                    items: Vec::with_capacity(count.min(1024)),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    other => anyhow::bail!("unexpected RESP type byte: {:?}", other as char),
+                }
+            };
+            // A value completed: hand it to the enclosing aggregate(s).
+            let mut done = val;
+            loop {
+                let Some(top) = self.stack.last_mut() else {
+                    return Ok(Some(done));
+                };
+                top.items.push(done);
+                top.remaining -= 1;
+                if top.remaining > 0 {
+                    break;
+                }
+                let frame = self.stack.pop().expect("frame was just borrowed");
+                done = Val::Array(Some(frame.items));
+            }
+        }
+    }
+}
+
 /// Parse one RESP reply from the front of `data`.
 ///
 /// `Ok(Some((val, consumed)))` on a complete value, `Ok(None)` if more bytes
 /// are needed, `Err` on a malformed frame.
+#[cfg(test)]
 fn parse_value(data: &[u8]) -> anyhow::Result<Option<(Val, usize)>> {
-    let Some((line, mut consumed)) = read_line_at(data, 0) else {
-        return Ok(None);
-    };
-    if line.is_empty() {
-        anyhow::bail!("empty RESP frame");
-    }
-    let (kind, body) = (line[0], &line[1..]);
-    match kind {
-        b'+' => Ok(Some((Val::Simple(body.to_vec()), consumed))),
-        b'-' => Ok(Some((Val::Error(body.to_vec()), consumed))),
-        b':' => {
-            let n = std::str::from_utf8(body)?.trim().parse::<i64>()?;
-            Ok(Some((Val::Int(n), consumed)))
-        }
-        b'$' => {
-            let len = std::str::from_utf8(body)?.trim().parse::<i64>()?;
-            if len < 0 {
-                return Ok(Some((Val::Bulk(None), consumed)));
-            }
-            let len = len as usize;
-            if data.len() < consumed + len + 2 {
-                return Ok(None);
-            }
-            let payload = data[consumed..consumed + len].to_vec();
-            Ok(Some((Val::Bulk(Some(payload)), consumed + len + 2)))
-        }
-        b'*' | b'~' | b'>' => {
-            let count = std::str::from_utf8(body)?.trim().parse::<i64>()?;
-            if count < 0 {
-                return Ok(Some((Val::Array(None), consumed)));
-            }
-            let mut items = Vec::with_capacity(count as usize);
-            for _ in 0..count {
-                match parse_value(&data[consumed..])? {
-                    Some((v, used)) => {
-                        items.push(v);
-                        consumed += used;
-                    }
-                    None => return Ok(None),
-                }
-            }
-            Ok(Some((Val::Array(Some(items)), consumed)))
-        }
-        // RESP3 map: %N → 2N elements. Flatten into an array for our purposes.
-        b'%' => {
-            let pairs = std::str::from_utf8(body)?.trim().parse::<i64>()?;
-            let count = pairs.max(0) * 2;
-            let mut items = Vec::with_capacity(count as usize);
-            for _ in 0..count {
-                match parse_value(&data[consumed..])? {
-                    Some((v, used)) => {
-                        items.push(v);
-                        consumed += used;
-                    }
-                    None => return Ok(None),
-                }
-            }
-            Ok(Some((Val::Array(Some(items)), consumed)))
-        }
-        other => anyhow::bail!("unexpected RESP type byte: {:?}", other as char),
-    }
-}
-
-/// Read a CRLF line starting at `start`; returns `(content, consumed_from_start)`.
-fn read_line_at(data: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
-    let rel = data[start..].iter().position(|&b| b == b'\n')?;
-    let nl = start + rel;
-    let mut end = nl;
-    if end > start && data[end - 1] == b'\r' {
-        end -= 1;
-    }
-    Some((data[start..end].to_vec(), (nl + 1) - start))
+    let mut reader = ValueReader::default();
+    let mut pos = 0;
+    Ok(reader.advance(data, &mut pos)?.map(|v| (v, pos)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,5 +1539,272 @@ mod tests {
         let off =
             parse_fullresync(b"+FULLRESYNC 8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb 1234").unwrap();
         assert_eq!(off, 1234);
+    }
+
+    // ---- reply reader: limits and incremental parsing ----
+
+    fn read_chunked(data: &[u8], size: usize) -> anyhow::Result<Option<(Val, usize)>> {
+        let mut r = ValueReader::default();
+        let mut buf = Vec::new();
+        let mut pos = 0;
+        for chunk in data.chunks(size) {
+            buf.extend_from_slice(chunk);
+            if let Some(v) = r.advance(&buf, &mut pos)? {
+                return Ok(Some((v, pos)));
+            }
+        }
+        Ok(None)
+    }
+
+    #[test]
+    fn reader_gives_same_result_for_every_chunk_size() {
+        let data: &[u8] = b"*3\r\n$3\r\nfoo\r\n*2\r\n:7\r\n+OK\r\n%1\r\n$1\r\nk\r\n$-1\r\n";
+        let whole = parse_value(data).unwrap().unwrap();
+        assert_eq!(whole.1, data.len());
+        for size in 1..=data.len() {
+            assert_eq!(read_chunked(data, size).unwrap().unwrap(), whole, "{size}");
+        }
+    }
+
+    #[test]
+    fn reader_rejects_deep_nesting() {
+        let mut data = Vec::new();
+        for _ in 0..(MAX_DEPTH + 5) {
+            data.extend_from_slice(b"*1\r\n");
+        }
+        data.extend_from_slice(b":1\r\n");
+        assert!(parse_value(&data).is_err());
+        // The limit is on depth, not on a legal reply of that depth.
+        let mut ok = Vec::new();
+        for _ in 0..MAX_DEPTH {
+            ok.extend_from_slice(b"*1\r\n");
+        }
+        ok.extend_from_slice(b":1\r\n");
+        assert!(parse_value(&ok).unwrap().is_some());
+    }
+
+    #[test]
+    fn reader_does_not_trust_master_counts() {
+        // A count of 2^40 must not allocate 2^40 slots (it would abort).
+        let r = parse_value(b"*1099511627776\r\n:1\r\n").unwrap();
+        assert!(r.is_none());
+        assert!(parse_value(b"%4611686018427387904\r\n").unwrap().is_none());
+        // Absurd bulk lengths are refused instead of waited for.
+        assert!(parse_value(b"$99999999999\r\n").is_err());
+        assert!(parse_value(&vec![b'+'; MAX_LINE + 10]).is_err());
+    }
+
+    #[test]
+    fn reader_is_linear_on_large_replies() {
+        // 100k elements in 5-byte pieces: re-parsing from the start on every
+        // read would be ~10^10 element visits.
+        let n = 100_000;
+        let mut data = format!("*{n}\r\n").into_bytes();
+        for _ in 0..n {
+            data.extend_from_slice(b":1\r\n");
+        }
+        let started = std::time::Instant::now();
+        let (v, used) = read_chunked(&data, 5).unwrap().unwrap();
+        assert_eq!(used, data.len());
+        assert!(matches!(v, Val::Array(Some(items)) if items.len() == n));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn rdb_header_without_crlf_is_bounded() {
+        let mut sink = RdbSink::new();
+        let junk = vec![b'$'; MAX_LINE + 2];
+        assert!(sink.feed(&junk).is_err());
+    }
+
+    // ---- repl-timeout ----
+
+    #[tokio::test]
+    async fn silent_master_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accepts and then says nothing, like a half-open master.
+        let _held = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(sock);
+        });
+        let started = std::time::Instant::now();
+        let mut conn = Conn::connect("127.0.0.1", port, Duration::from_millis(200))
+            .await
+            .unwrap();
+        let e = conn.read_line().await.unwrap_err().to_string();
+        assert!(e.contains("timed out"), "{e}");
+        assert!(conn.read_value().await.is_err());
+        assert!(conn.consume_rdb().await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn endless_line_is_cut_off() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let chunk = vec![b'x'; 16 * 1024];
+            while sock.write_all(&chunk).await.is_ok() {}
+        });
+        let mut conn = Conn::connect("127.0.0.1", port, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(conn.read_line().await.is_err());
+    }
+
+    // ---- snapshot copy vs live stream ----
+
+    fn cmd(parts: &[&str]) -> Vec<Vec<u8>> {
+        parts.iter().map(|p| p.as_bytes().to_vec()).collect()
+    }
+
+    async fn local(engine: &Arc<Engine>, parts: &[&str]) -> String {
+        let mut sess = apply_session();
+        let mut out = ReplyBuf::new(false);
+        engine.dispatch(&mut sess, cmd(parts), &mut out).await;
+        String::from_utf8_lossy(out.as_slice()).into_owned()
+    }
+
+    fn list_snap(offset: u64, items: &[&str]) -> KeySnap {
+        KeySnap {
+            offset,
+            value: KeyVal::List(items.iter().map(|i| i.as_bytes().to_vec()).collect()),
+            pttl: -1,
+        }
+    }
+
+    #[tokio::test]
+    async fn lagging_stream_does_not_duplicate_list_elements() {
+        // Master: list [a,b], then `RPUSH l c` (stream bytes end at offset
+        // 100). The copier reads [a,b,c] at offset 100 before the stream
+        // applier gets to the RPUSH.
+        let (engine, _d) = crate::testutil::test_engine("dup");
+        let sync = CopySync::default();
+        let mut sess = apply_session();
+
+        sync.begin_watch().await;
+        assert!(
+            sync.install(&engine, &mut sess, b"l", &list_snap(100, &["a", "b", "c"]))
+                .await
+        );
+        sync.end_watch().await;
+
+        sync.apply_stream_write(&engine, &mut sess, cmd(&["RPUSH", "l", "c"]), 100)
+            .await;
+        // A later write is not covered by the snapshot and does apply.
+        sync.apply_stream_write(&engine, &mut sess, cmd(&["RPUSH", "l", "d"]), 120)
+            .await;
+        let got = local(&engine, &["LRANGE", "l", "0", "-1"]).await;
+        assert_eq!(got, "*4\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n");
+    }
+
+    #[tokio::test]
+    async fn stream_write_after_snapshot_forces_a_reread() {
+        // The copier read `l` at offset 100; before it could install, the
+        // stream applied a command ending at 130. Installing the old
+        // snapshot would roll that back.
+        let (engine, _d) = crate::testutil::test_engine("stale");
+        let sync = CopySync::default();
+        let mut sess = apply_session();
+
+        sync.begin_watch().await;
+        sync.apply_stream_write(&engine, &mut sess, cmd(&["RPUSH", "l", "x"]), 130)
+            .await;
+        let installed = sync
+            .install(&engine, &mut sess, b"l", &list_snap(100, &["a", "b"]))
+            .await;
+        assert!(!installed, "stale snapshot must be rejected");
+        assert_eq!(
+            local(&engine, &["LRANGE", "l", "0", "-1"]).await,
+            "*1\r\n$1\r\nx\r\n"
+        );
+
+        // Re-read at offset 130 (covers the RPUSH) installs and supplies the base.
+        assert!(
+            sync.install(&engine, &mut sess, b"l", &list_snap(130, &["a", "b", "x"]))
+                .await
+        );
+        sync.end_watch().await;
+        assert_eq!(
+            local(&engine, &["LRANGE", "l", "0", "-1"]).await,
+            "*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nx\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_key_is_not_resurrected() {
+        // Copier read `k` = v at offset 100; the stream then applied
+        // `DEL k` (ends at 110) before the install.
+        let (engine, _d) = crate::testutil::test_engine("resurrect");
+        let sync = CopySync::default();
+        let mut sess = apply_session();
+        local(&engine, &["SET", "k", "v"]).await;
+
+        sync.begin_watch().await;
+        sync.apply_stream_write(&engine, &mut sess, cmd(&["DEL", "k"]), 110)
+            .await;
+        let snap = KeySnap {
+            offset: 100,
+            value: KeyVal::Str(b"v".to_vec()),
+            pttl: -1,
+        };
+        assert!(!sync.install(&engine, &mut sess, b"k", &snap).await);
+        sync.end_watch().await;
+        assert_eq!(local(&engine, &["EXISTS", "k"]).await, ":0\r\n");
+    }
+
+    #[tokio::test]
+    async fn snapshot_replaces_stale_local_state() {
+        // Reconnect: local copy of `h` has a field the master has since
+        // deleted; the installed snapshot must not keep it.
+        let (engine, _d) = crate::testutil::test_engine("replace");
+        let sync = CopySync::default();
+        let mut sess = apply_session();
+        local(&engine, &["HSET", "h", "old", "1", "keep", "2"]).await;
+        let snap = KeySnap {
+            offset: 50,
+            value: KeyVal::Hash(vec![b"keep".to_vec(), b"2".to_vec()]),
+            pttl: -1,
+        };
+        sync.begin_watch().await;
+        assert!(sync.install(&engine, &mut sess, b"h", &snap).await);
+        sync.end_watch().await;
+        assert_eq!(local(&engine, &["HLEN", "h"]).await, ":1\r\n");
+    }
+
+    #[test]
+    fn master_offset_is_parsed_from_info() {
+        let info =
+            b"# Replication\r\nrole:master\r\nmaster_repl_offset:4242\r\nrepl_backlog_active:1\r\n";
+        assert_eq!(parse_master_offset(info), Some(4242));
+        assert_eq!(parse_master_offset(b"role:master\r\n"), None);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_guard_aborts_the_copier() {
+        let flag = Arc::new(AtomicBool::new(false));
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let f = flag.clone();
+        let guard = AbortOnDrop(tokio::spawn(async move {
+            let _s = SetOnDrop(f);
+            std::future::pending::<()>().await;
+        }));
+        tokio::task::yield_now().await;
+        drop(guard);
+        for _ in 0..50 {
+            if flag.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("copier task was not aborted");
     }
 }

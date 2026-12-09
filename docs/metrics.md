@@ -178,7 +178,7 @@ at.
 |---|---|---|
 | `marekvs_db_read_profile_enabled` | gauge | 1 while read profiling is on. Alert if it stays on longer than intended. |
 | `marekvs_db_read_profile_point_reads_total`, `_multi_get_calls_total`, `_multi_get_keys_total`, `_iterator_ops_total` | counter | Profiled operations: single-key reads, `multi_get` calls and the keys they asked for, iterator seeks and steps. |
-| `marekvs_db_read_profile_<field>_total` | counter | One per ondaDB `PerfContext` field: `bloom_probes`, `bloom_negatives`, `memtable_probes`, `sstable_probes`, `index_seeks`, `block_cache_hits`, `block_misses`, `block_read_bytes`, `bytes_decompressed`, `vlog_reads`, `vlog_read_bytes`, `vlog_cache_hits`, `iterator_seeks`, `iterator_steps`, `multiget_blocks_deduped`, `range_sources`, `range_masked`, `multiget_parallel_reads`, `multiget_io_waits`. |
+| `marekvs_db_read_profile_<field>_total` | counter | One per ondaDB `PerfContext` field: `bloom_probes`, `bloom_negatives`, `memtable_probes`, `sstable_probes`, `index_seeks`, `block_cache_hits`, `block_misses`, `block_read_bytes`, `bytes_decompressed`, `vlog_reads`, `vlog_read_bytes`, `vlog_cache_hits`, `iterator_seeks`, `iterator_steps`, `multiget_blocks_deduped`, `range_sources`, `range_masked`, `multiget_parallel_reads`, `multiget_io_waits`, `table_open_requests`, `table_open_bytes`, `table_open_overread_bytes` (SSTable opens: metadata requests, bytes read, and bytes the tail hint over-read). |
 
 ondaDB zeroes its counters on every enable; these series are mirrored by
 delta so they stay monotonic across toggles and resets. They sum both
@@ -188,13 +188,16 @@ the profiler's own operation counts, not by `marekvs_commands_total`.
 
 ### Engine statistics not exported
 
-Checked against ondaDB 0.23.1 and left out on purpose:
+Checked against ondaDB 0.23.4 and left out on purpose:
 
 - `DbStats::managed_*` (five counters): marekvs does not use managed mode.
 - `PerfContext::multiget_parallel_reads`, `multiget_io_waits`: only cold
   blocks on a storage tier that cannot mmap take that path; marekvs runs on
   local storage only. `DEBUG PERFCTX` omits them for the same reason.
 - `DB::local_cache_stats()`: `None` without a remote storage tier.
+- `DbStats::table_open_*` and `DB::open_stats()` (ondaDB 0.23.2): database-wide
+  table-open totals. Not exported yet; the read profile has the same counters
+  for profiled reads.
 - `ReadResources::stats()`: shared read resources are for read-only opens.
 - `DB::visible_seq()`, `discard_seq()`: managed-mode history bounds.
 - A block cache entry count: ondaDB does not surface one in `DbStats`, so

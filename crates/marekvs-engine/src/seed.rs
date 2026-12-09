@@ -91,7 +91,9 @@ impl SeedState {
             return None;
         }
         let verified = body
-            .chunks_exact(10)
+            .as_chunks::<10>()
+            .0
+            .iter()
             .map(|c| {
                 (
                     u16::from_be_bytes([c[0], c[1]]),

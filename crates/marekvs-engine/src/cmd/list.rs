@@ -482,7 +482,7 @@ pub async fn pop(engine: &Arc<Engine>, args: &[Vec<u8>], left: bool) -> Reply {
                     if list_range(ctx, &key, del).is_none() {
                         return Reply::NullArray;
                     }
-                    let mut popped = Vec::with_capacity(n);
+                    let mut popped = Vec::with_capacity(crate::cmd::bounded_capacity(n));
                     for _ in 0..n {
                         match do_pop(ctx, &key, left, del) {
                             Some(v) => popped.push(Reply::Bulk(v)),
@@ -513,7 +513,7 @@ async fn try_pop_many(
             if list_range(ctx, &k, del).is_none() {
                 return Ok(Vec::new());
             }
-            let mut popped = Vec::with_capacity(count);
+            let mut popped = Vec::with_capacity(crate::cmd::bounded_capacity(count));
             for _ in 0..count {
                 match do_pop(ctx, &k, left, del) {
                     Some(v) => popped.push(v),
@@ -549,12 +549,16 @@ fn parse_lmpop_tail(args: &[Vec<u8>], start: usize) -> Result<(Vec<Vec<u8>>, boo
     if numkeys <= 0 {
         return Err(Reply::syntax());
     }
-    let numkeys = numkeys as usize;
     let keys_start = start + 1;
-    let dir_idx = keys_start + numkeys;
-    if args.len() <= dir_idx {
+    // The direction keyword must follow the keys, so one more argument.
+    let Some(numkeys) = crate::cmd::numkeys_fit(
+        numkeys.unsigned_abs(),
+        keys_start,
+        args.len().saturating_sub(1),
+    ) else {
         return Err(Reply::syntax());
-    }
+    };
+    let dir_idx = keys_start + numkeys;
     let left = if eq_ignore_case(&args[dir_idx], "LEFT") {
         true
     } else if eq_ignore_case(&args[dir_idx], "RIGHT") {
@@ -987,6 +991,41 @@ async fn do_move(
             .await;
     }
 
+    // Both lists on one shard: the whole move is ONE shard job, so no other
+    // command can change the destination's type between the check and the
+    // pop.
+    let same_shard = engine.store.shard_of(marekvs_core::pid_of(&src))
+        == engine.store.shard_of(marekvs_core::pid_of(&dst));
+    if same_shard {
+        let (s, d) = (src.clone(), dst.clone());
+        return engine
+            .store
+            .run_key(&src, move |ctx| {
+                // Redis order: nil for an empty/missing source wins over the
+                // destination's type.
+                let src_del = check_type(ctx, &s, head::CTYPE_LIST);
+                let Ok(dst_del) = check_type(ctx, &d, head::CTYPE_LIST) else {
+                    return match src_del {
+                        Ok(del) if list_range(ctx, &s, del).is_none() => Reply::Null,
+                        _ => Reply::wrongtype(),
+                    };
+                };
+                let Ok(src_del) = src_del else {
+                    return Reply::wrongtype();
+                };
+                let Some(v) = do_pop(ctx, &s, from_left, src_del) else {
+                    return Reply::Null;
+                };
+                ensure_head(ctx, &d, head::CTYPE_LIST);
+                do_push(ctx, &d, std::slice::from_ref(&v), to_left, dst_del);
+                Reply::Bulk(v)
+            })
+            .await;
+    }
+
+    // Different shards: the two halves cannot share a job. Validate the
+    // destination first, pop, push, and put the element back if the
+    // destination changed type in between (see below).
     // Validate the destination BEFORE popping, as Redis does: a WRONGTYPE
     // or a storage fault on dst must fail the command while nothing has been
     // written, not after the element has left src (it would be lost).
@@ -1039,18 +1078,34 @@ async fn do_move(
 
     let d = dst.clone();
     let v = value.clone();
-    engine
+    let pushed = engine
         .store
         .run_key(&dst, move |ctx| {
-            let del = match check_type(ctx, &d, head::CTYPE_LIST) {
-                Err(()) => return Reply::wrongtype(),
-                Ok(d) => d,
+            let Ok(del) = check_type(ctx, &d, head::CTYPE_LIST) else {
+                return false;
             };
             ensure_head(ctx, &d, head::CTYPE_LIST);
             do_push(ctx, &d, std::slice::from_ref(&v), to_left, del);
-            Reply::Bulk(v)
+            true
         })
-        .await
+        .await;
+    if pushed {
+        return Reply::Bulk(value);
+    }
+    // The destination turned into another type after the pre-check: the
+    // element must not be lost with the error. Put it back where it came
+    // from (same end).
+    let (s, v) = (src.clone(), value);
+    engine
+        .store
+        .run_key(&src, move |ctx| {
+            if let Ok(del) = check_type(ctx, &s, head::CTYPE_LIST) {
+                ensure_head(ctx, &s, head::CTYPE_LIST);
+                do_push(ctx, &s, std::slice::from_ref(&v), from_left, del);
+            }
+        })
+        .await;
+    Reply::wrongtype()
 }
 
 // ---------------------------------------------------------------------------
@@ -1062,18 +1117,6 @@ async fn do_move(
 // ---------------------------------------------------------------------------
 
 const POLL_MS: u64 = 50;
-
-fn parse_timeout(b: &[u8]) -> Option<Option<std::time::Duration>> {
-    let secs = crate::cmd::parse_f64(b)?;
-    if secs < 0.0 {
-        return None;
-    }
-    Some(if secs == 0.0 {
-        None // block forever
-    } else {
-        Some(std::time::Duration::from_secs_f64(secs))
-    })
-}
 
 /// Try to pop one element from one key (no count, no blocking).
 async fn try_pop_one(engine: &Arc<Engine>, key: &[u8], left: bool) -> Result<Option<Vec<u8>>, ()> {
@@ -1094,8 +1137,9 @@ pub async fn bpop(engine: &Arc<Engine>, args: &[Vec<u8>], left: bool) -> Reply {
     if args.len() < 3 {
         return Reply::wrong_args("blpop");
     }
-    let Some(timeout) = parse_timeout(args.last().unwrap()) else {
-        return Reply::err("ERR timeout is negative or not a float");
+    let timeout = match crate::cmd::parse_block_timeout(args.last().unwrap()) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let keys: Vec<Vec<u8>> = args[1..args.len() - 1].to_vec();
     let deadline = timeout.map(|d| std::time::Instant::now() + d);
@@ -1123,8 +1167,9 @@ pub async fn blmove(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if args.len() != 6 {
         return Reply::wrong_args("blmove");
     }
-    let Some(timeout) = parse_timeout(&args[5]) else {
-        return Reply::err("ERR timeout is negative or not a float");
+    let timeout = match crate::cmd::parse_block_timeout(&args[5]) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let inner: Vec<Vec<u8>> = vec![
         b"LMOVE".to_vec(),
@@ -1141,8 +1186,9 @@ pub async fn brpoplpush(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if args.len() != 4 {
         return Reply::wrong_args("brpoplpush");
     }
-    let Some(timeout) = parse_timeout(&args[3]) else {
-        return Reply::err("ERR timeout is negative or not a float");
+    let timeout = match crate::cmd::parse_block_timeout(&args[3]) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let inner: Vec<Vec<u8>> = vec![
         b"LMOVE".to_vec(),
@@ -1158,8 +1204,9 @@ pub async fn blmpop(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if args.len() < 5 {
         return Reply::wrong_args("blmpop");
     }
-    let Some(timeout) = parse_timeout(&args[1]) else {
-        return Reply::err("ERR timeout is negative or not a float");
+    let timeout = match crate::cmd::parse_block_timeout(&args[1]) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let (keys, left, count) = match parse_lmpop_tail(args, 2) {
         Ok(v) => v,

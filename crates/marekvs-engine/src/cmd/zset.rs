@@ -324,7 +324,10 @@ fn apply_limit(v: Vec<(f64, Vec<u8>)>, limit: Option<(i64, i64)>) -> Vec<(f64, V
     match limit {
         None => v,
         Some((off, cnt)) => {
-            let off = off.max(0) as usize;
+            // Redis: a negative offset selects nothing.
+            let Ok(off) = usize::try_from(off) else {
+                return Vec::new();
+            };
             if off >= v.len() {
                 return Vec::new();
             }
@@ -890,7 +893,8 @@ pub async fn zpop(engine: &Arc<Engine>, args: &[Vec<u8>], max: bool) -> Reply {
             // ZPOPMAX needs the tail: one full pass keeping a bounded window
             // (no reverse iterator in the scan API; memory stays O(count)).
             let victims: Vec<(f64, Vec<u8>)> = if max {
-                let mut window = std::collections::VecDeque::with_capacity(n + 1);
+                let mut window =
+                    std::collections::VecDeque::with_capacity(crate::cmd::bounded_capacity(n));
                 for pair in scored_members(ctx, &key, del) {
                     window.push_back(pair);
                     if window.len() > n {
@@ -948,7 +952,14 @@ pub async fn zrandmember(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("zrandmember");
     }
     let key = args[1].clone();
-    let count = args.get(2).and_then(|b| parse_i64(b));
+    let count = match args
+        .get(2)
+        .map(|b| crate::cmd::parse_rand_count(b, i64::MAX / 2))
+    {
+        None => None,
+        Some(Ok(n)) => Some(n),
+        Some(Err(r)) => return r,
+    };
     let withscores = match args.get(3) {
         None => false,
         Some(a) if eq_ignore_case(a, "WITHSCORES") => true,
@@ -983,7 +994,9 @@ pub async fn zrandmember(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                 }
                 Some(n) => {
                     let take = if n < 0 { want } else { want.min(items.len()) };
-                    let mut out = Vec::with_capacity(take * if withscores { 2 } else { 1 });
+                    let mut out = Vec::with_capacity(crate::cmd::bounded_capacity(
+                        take * if withscores { 2 } else { 1 },
+                    ));
                     for i in 0..take {
                         let (s, m) = &items[i % items.len()];
                         out.push(Reply::Bulk(m.clone()));
@@ -1149,7 +1162,8 @@ fn try_zpop(
 ) -> Result<Vec<(f64, Vec<u8>)>, ()> {
     let del = zset_del_hlc(ctx, key)?;
     let victims: Vec<(f64, Vec<u8>)> = if max {
-        let mut window = std::collections::VecDeque::with_capacity(count + 1);
+        let mut window =
+            std::collections::VecDeque::with_capacity(crate::cmd::bounded_capacity(count));
         for pair in scored_members(ctx, key, del) {
             window.push_back(pair);
             if window.len() > count {
@@ -1217,12 +1231,13 @@ fn parse_zmpop_tail(args: &[Vec<u8>], start: usize) -> Result<(Vec<Vec<u8>>, boo
     if numkeys == 0 {
         return Err(Reply::syntax());
     }
-    let numkeys = numkeys as usize;
     let keys_start = start + 1;
-    let where_idx = keys_start + numkeys;
-    if args.len() <= where_idx {
+    // The direction keyword must follow the keys, so one more argument.
+    let Some(numkeys) = crate::cmd::numkeys_fit(numkeys, keys_start, args.len().saturating_sub(1))
+    else {
         return Err(Reply::syntax());
-    }
+    };
+    let where_idx = keys_start + numkeys;
     let max = if eq_ignore_case(&args[where_idx], "MAX") {
         true
     } else if eq_ignore_case(&args[where_idx], "MIN") {
@@ -1263,24 +1278,13 @@ pub async fn zmpop(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     }
 }
 
-fn parse_timeout(b: &[u8]) -> Option<Option<std::time::Duration>> {
-    let secs = parse_f64(b)?;
-    if secs < 0.0 {
-        return None;
-    }
-    Some(if secs == 0.0 {
-        None
-    } else {
-        Some(std::time::Duration::from_secs_f64(secs))
-    })
-}
-
 pub async fn bzpop(engine: &Arc<Engine>, args: &[Vec<u8>], max: bool) -> Reply {
     if args.len() < 3 {
         return Reply::wrong_args("bzpop");
     }
-    let Some(timeout) = parse_timeout(args.last().unwrap()) else {
-        return Reply::err("ERR timeout is negative or not a float");
+    let timeout = match crate::cmd::parse_block_timeout(args.last().unwrap()) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let keys: Vec<Vec<u8>> = args[1..args.len() - 1].to_vec();
     let deadline = timeout.map(|d| std::time::Instant::now() + d);
@@ -1311,8 +1315,9 @@ pub async fn bzmpop(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if args.len() < 5 {
         return Reply::wrong_args("bzmpop");
     }
-    let Some(timeout) = parse_timeout(&args[1]) else {
-        return Reply::err("ERR timeout is negative or not a float");
+    let timeout = match crate::cmd::parse_block_timeout(&args[1]) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     let (keys, max, count) = match parse_zmpop_tail(args, 2) {
         Ok(v) => v,
@@ -1384,11 +1389,10 @@ pub async fn zsetop(engine: &Arc<Engine>, args: &[Vec<u8>], op: ZSetOp, store_ds
     if numkeys == 0 {
         return Reply::syntax();
     }
-    let numkeys = numkeys as usize;
     idx += 1;
-    if args.len() < idx + numkeys {
+    let Some(numkeys) = crate::cmd::numkeys_fit(numkeys, idx, args.len()) else {
         return Reply::syntax();
-    }
+    };
     let keys = args[idx..idx + numkeys].to_vec();
     idx += numkeys;
     let mut weights = vec![1.0; numkeys];
@@ -1396,7 +1400,7 @@ pub async fn zsetop(engine: &Arc<Engine>, args: &[Vec<u8>], op: ZSetOp, store_ds
     let mut withscores = false;
     while idx < args.len() {
         if eq_ignore_case(&args[idx], "WEIGHTS") {
-            if args.len() < idx + 1 + numkeys {
+            if args.len() - idx < 1 + numkeys {
                 return Reply::syntax();
             }
             for j in 0..numkeys {
@@ -1521,10 +1525,9 @@ pub async fn zintercard(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if numkeys == 0 {
         return Reply::syntax();
     }
-    let numkeys = numkeys as usize;
-    if args.len() < 2 + numkeys {
+    let Some(numkeys) = crate::cmd::numkeys_fit(numkeys, 2, args.len()) else {
         return Reply::syntax();
-    }
+    };
     let mut limit = usize::MAX;
     let mut idx = 2 + numkeys;
     while idx < args.len() {
@@ -1651,18 +1654,10 @@ pub async fn zscan(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("zscan");
     }
     let key = args[1].clone();
-    let mut pattern: Option<Vec<u8>> = None;
-    let mut i = 3;
-    while i < args.len() {
-        if eq_ignore_case(&args[i], "MATCH") {
-            pattern = args.get(i + 1).cloned();
-            i += 2;
-        } else if eq_ignore_case(&args[i], "COUNT") {
-            i += 2;
-        } else {
-            return Reply::syntax();
-        }
-    }
+    let crate::cmd::ScanOpts { pattern, .. } = match crate::cmd::parse_scan_opts(args, false) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
     engine.ensure_local(&key).await;
     engine
         .store

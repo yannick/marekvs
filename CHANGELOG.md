@@ -8,7 +8,114 @@ New entries go under **Unreleased** in the same pull request as the change.
 
 ## Unreleased
 
-Nothing yet.
+A sweep of crash and correctness fixes, client and replication resource
+limits, opt-in mesh authentication, safer operator scale-downs, and
+dependency upgrades. ondaDB 0.23.1 → 0.23.4, with no on-disk format change.
+
+### Before you upgrade
+
+- **The rolling upgrade is safe.** Gossip runs on chitchat 0.14, pinned to
+  wire protocol V0, which is byte-compatible with 0.9. Mesh authentication
+  stays off unless `MAREKVS_CLUSTER_SECRET` is set.
+- **Turning on `MAREKVS_CLUSTER_SECRET` is not rolling-safe.** Set it on
+  every node at once; see *Securing the mesh* in the replication docs.
+- **Messages too large for one frame are fragmented** (feature bit
+  `FRAGMENT`). Until every node runs this version, sending such a message to
+  an older peer fails at the sender.
+- **Kubernetes:** the PodDisruptionBudget is now `maxUnavailable: 1`
+  (previously `minAvailable` = replication factor, which let a drain evict
+  all but RF pods at once). Re-apply `k8s/pdb.yaml`.
+- **New client limits apply by default:**
+  - `MAREKVS_MAXCLIENTS`: 10000
+  - `MAREKVS_CLIENT_QUERY_BUFFER_LIMIT`: 1 GiB
+  - `MAREKVS_PROTO_MAX_BULK_LEN`: 512 MiB
+  - `MAREKVS_PUBSUB_OUTPUT_BUFFER_LIMIT`: 32 MiB
+
+  They match Redis' defaults.
+
+### Added
+
+- `EXPIRE`, `PEXPIRE`, `EXPIREAT` and `PEXPIREAT` accept `NX`, `XX`, `GT`
+  and `LT`.
+- **Mesh peer authentication** (`MAREKVS_CLUSTER_SECRET`): a mutual
+  HMAC-SHA256 challenge-response on every mesh connection. Gossip is not
+  covered.
+- `/undrain` on the metrics port. `/drain` now accepts POST as well as GET,
+  and both endpoints can require a bearer token (`MAREKVS_ADMIN_TOKEN`).
+- `MAREKVS_REPL_TIMEOUT_SECS` (Redis `repl-timeout`) for `REPLICAOF`
+  upstream links.
+- Read profile counters for SSTable opens (ondaDB 0.23.2):
+  `marekvs_db_read_profile_table_open_requests_total`, `_table_open_bytes_total`
+  and `_table_open_overread_bytes_total`, also in `DEBUG READPROFILE` and
+  `INFO readprofile`.
+
+### Changed
+
+- **The RESP parser is incremental.** It caps header and inline lines at
+  64 KiB. Before `AUTH`, a request may carry at most 10 arguments of at most
+  16 KiB each.
+- **A slow pub/sub subscriber is disconnected** once its backlog passes the
+  limit; publishers never block on it.
+- **Accept errors no longer stop the server.**
+- **Replication batches are byte-bounded.** Bootstrap batches are cut at 256
+  records or 1 MiB. Each stream is pinned to one connection, and streams and
+  seed-sync run off the anti-entropy lane.
+- **Operator:**
+  - A scale-down step waits until the StatefulSet has converged and every
+    pod's member count equals the replica count, with a 60 s cooldown. PVC
+    reclaim also waits 5 minutes after the last step.
+  - Lease expiry is judged on the local monotonic clock.
+- `SET NX`/`XX` and `MSETNX` see keys of every type, as in Redis. The forms
+  that read the key (`NX`, `XX`, `KEEPTTL`, `MSETNX`) delete the collection
+  they replace. Plain `SET`, `SETEX` and `MSET` still only hide one, and
+  `DEL`/`GETDEL` of that string now delete the hidden collection too.
+- A TTL of 0 or below is an error for `SET`, `SETEX`, `PSETEX`, `GETEX` and
+  `PROTO.SET`; `EXAT 0` used to mean no TTL.
+- **Dependencies:**
+  - Upgraded: mlua 0.12, chitchat 0.14, protox 0.10, pulldown-cmark 0.13,
+    toml 1.
+  - ondaDB 0.23.4 moves its S3 client to rust-s3 0.39, which clears the
+    RustSec advisories against rustls 0.21, rustls-webpki 0.101, quick-xml
+    0.32 and lru 0.12. It also picks up 0.23.2–0.23.3: an object-store table
+    opens in one read.
+  - serde_yaml (unmaintained) is replaced by serde-saphyr.
+  - Unused dependencies are dropped.
+
+### Fixed
+
+- **Crashes from client input:**
+  - overflowing counters (`DECRBY` with `i64::MIN`);
+  - expiry deadlines;
+  - `numkeys` arithmetic;
+  - `XADD` stream ids;
+  - pop counts sizing allocations;
+  - `SETRANGE`/`APPEND` past 512 MiB;
+  - blocking-command timeouts.
+- `RENAME`/`RENAMENX` onto the same key deleted it.
+- `SMOVE`/`LMOVE` are atomic on one shard and restore the element when the
+  destination has the wrong type.
+- `GETEX` turned a PN counter into a plain string.
+- `XREAD` returned nothing for an invalid stream ID instead of an error.
+- `ZRANGE` family: a negative `LIMIT` offset now returns an empty result.
+- `HSCAN`/`SSCAN`/`ZSCAN` options are validated.
+- `SRANDMEMBER`/`ZRANDMEMBER`/`HRANDFIELD` counts are range-checked;
+  `HRANDFIELD` with a negative count may repeat fields.
+- Scripts: keys of movablekeys commands are extracted, and cross-shard calls
+  are refused before the job is sent.
+- `AUTH`/`HELLO AUTH` compare passwords in constant time.
+- **Cluster and replication:**
+  - The membership view keeps only the newest generation of a node.
+  - A value over about 8 MiB never replicated, and a bootstrap chunk over
+    8 MiB was dropped while the partition was marked complete.
+  - A failed command in a pipeline could shift the replies after it.
+  - The `REPLICAOF` snapshot copy is consistent with the live stream.
+  - After a node was paused past the mesh idle timeout (SIGSTOP, a VM
+    pause), one of the connections its peer had abandoned in the meantime
+    could take over and then drop the link. The node's writes then reached
+    that peer only through anti-entropy. A connection that replaces another
+    now closes it, so both sides reconnect cleanly. This predates 0.5.0.
+- **Operator:** status patches can clear optional fields; the metrics
+  parser handles NaN and braces in label values.
 
 ## 0.5.0 — 2026-12-06
 

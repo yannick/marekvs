@@ -346,6 +346,9 @@ mod tests {
     }
 
     impl Flaky {
+        // `fetch_update` is deprecated in favour of `try_update` on newer
+        // toolchains, but `try_update` is unavailable on our MSRV (1.89).
+        #[allow(deprecated)]
         fn trip(&self) -> ondadb::Result<()> {
             if self
                 .fail_next
@@ -483,6 +486,9 @@ mod tests {
         fn release(&self, p: &str) {
             self.inner.release(p)
         }
+        // `fetch_update` is deprecated in favour of `try_update` on newer
+        // toolchains, but `try_update` is unavailable on our MSRV (1.89).
+        #[allow(deprecated)]
         fn put_object(&self, p: &str, data: &[u8]) -> ondadb::Result<ObjectInfo> {
             self.puts.fetch_add(1, Ordering::SeqCst);
             if self

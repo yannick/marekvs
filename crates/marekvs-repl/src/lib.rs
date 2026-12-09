@@ -3,6 +3,7 @@
 //! read-through with leases, Merkle repair, partition bootstrap.
 
 pub mod ae;
+pub mod auth;
 pub mod mesh;
 pub mod ring;
 pub mod seed;
@@ -35,6 +36,46 @@ const BATCH_MAX_OPS: usize = 256;
 /// Payload-byte cap per ReplBatch, comfortably under proto MAX_FRAME (8 MiB):
 /// oversized frames fail encode in the writer task and are dropped silently.
 const BATCH_MAX_BYTES: usize = 1024 * 1024;
+
+/// Records per bootstrap chunk. A chunk is ALSO cut at `BATCH_MAX_BYTES`
+/// (a record that would cross it opens the next chunk): a count-only bound let 256
+/// large records exceed MAX_FRAME, and the frame vanished.
+const BOOTSTRAP_CHUNK_OPS: usize = 256;
+
+/// Partition streams served concurrently. Each is its own task; the rest wait
+/// for a slot instead of occupying the AE lane. `MAREKVS_BOOTSTRAP_MAX_STREAMS`.
+fn bootstrap_max_streams() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("MAREKVS_BOOTSTRAP_MAX_STREAMS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(4)
+    })
+}
+
+/// Split `ops` into messages of at most `max_bytes` payload each. A single
+/// record above the bound travels alone (the mesh fragments it); it is never
+/// merged into a batch that would then exceed what one frame can carry.
+fn split_ops_by_bytes(ops: Vec<ReplOp>, max_bytes: usize) -> Vec<Vec<ReplOp>> {
+    let mut out: Vec<Vec<ReplOp>> = Vec::new();
+    let mut cur: Vec<ReplOp> = Vec::new();
+    let mut cur_bytes = 0usize;
+    for op in ops {
+        let n = op.ikey.len() + op.value.len();
+        if !cur.is_empty() && cur_bytes + n > max_bytes {
+            out.push(std::mem::take(&mut cur));
+            cur_bytes = 0;
+        }
+        cur_bytes += n;
+        cur.push(op);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
 /// Seq-space jump applied on restart: must exceed ops accepted between two
 /// high-water persists (1s apart) with generous margin.
 const RING_SEQ_RESTART_JUMP: u64 = 1_000_000;
@@ -736,6 +777,8 @@ pub struct ReplEngine {
     /// joiners cannot amplify streams at the source (measured 9x
     /// re-streaming feedback loops before this existed).
     streams_served: Mutex<HashMap<(NodeId, Pid), Instant>>,
+    /// Concurrency cap for [`Self::stream_partition`] tasks.
+    stream_slots: Arc<tokio::sync::Semaphore>,
     /// Joiner: seed mode (plan 02); inactive unless the store was seeded.
     seed: Mutex<seed_join::SeedRun>,
     /// Wakes the seed driver early (an attempt finished or failed).
@@ -782,6 +825,16 @@ impl ReplEngine {
             )),
             Some(engine.metrics.mesh_conn_timeouts_total.clone()),
         );
+        if mesh.auth_enabled() {
+            tracing::info!("mesh peer authentication enabled ({})", auth::SECRET_ENV);
+        } else {
+            tracing::warn!(
+                "mesh peer authentication is OFF: any host that can reach the mesh \
+                 port can inject writes as any node. Set {} (identical on every node) \
+                 and restrict the mesh port with a network policy",
+                auth::SECRET_ENV
+            );
+        }
         // A restored data directory is a rollback: repair the replication
         // state it carries before anything below reads it.
         apply_restore_repairs(&store).await;
@@ -972,6 +1025,7 @@ impl ReplEngine {
                 unsynced: HashSet::new(),
             }),
             streams_served: Mutex::new(HashMap::new()),
+            stream_slots: Arc::new(tokio::sync::Semaphore::new(bootstrap_max_streams())),
             seed: Mutex::new(seed_run),
             seed_kick: tokio::sync::Notify::new(),
             seed_served: Mutex::new(seed::Served::default()),
@@ -2490,7 +2544,11 @@ impl ReplEngine {
                         .await;
                 }
             }
-            PeerMsg::Hello { .. } => {}
+            // Consumed by the mesh reader; never reaches the engine.
+            PeerMsg::Hello { .. }
+            | PeerMsg::Fragment { .. }
+            | PeerMsg::AuthChallenge { .. }
+            | PeerMsg::AuthProof { .. } => {}
             PeerMsg::Repl(batch) => {
                 tracing::debug!(peer, n = batch.ops.len(), "recv ReplBatch");
                 self.engine.metrics.repl_batches_received_total.inc();
@@ -2798,8 +2856,7 @@ impl ReplEngine {
                     push.retain(|op| offered.contains(&xxhash_rust::xxh3::xxh3_64(&op.ikey)));
                 }
                 if !push.is_empty() {
-                    self.mesh
-                        .send_ctl(peer, PeerMsg::RepairOps { pid, ops: push });
+                    self.send_repair_ops(peer, pid, push);
                 }
                 if !want.is_empty() {
                     self.mesh.send_ctl(
@@ -2907,7 +2964,7 @@ impl ReplEngine {
                     //   the last copy of validly-unshipped writes. (After
                     //   Active, stranded-AE resumes; documented residual.)
                 } else if !ops.is_empty() {
-                    self.mesh.send_ctl(peer, PeerMsg::RepairOps { pid, ops });
+                    self.send_repair_ops(peer, pid, ops);
                 }
             }
             PeerMsg::RepairOps { pid, ops } => {
@@ -2951,7 +3008,15 @@ impl ReplEngine {
                     if dup {
                         tracing::debug!(pid, peer, "duplicate bootstrap request ignored");
                     } else {
-                        self.stream_partition(peer, pid).await;
+                        // Own task: streaming awaits queue space and the rate
+                        // limiter, which on a multi-GB partition would hold
+                        // this lane — and with it every MerkleRoot/RepairOps
+                        // from every peer — for minutes. Two nodes streaming
+                        // to each other could also wedge each other here.
+                        let this = self.clone();
+                        self.spawn_stream_task(async move {
+                            this.stream_partition(peer, pid).await;
+                        });
                     }
                 }
             }
@@ -2979,13 +3044,24 @@ impl ReplEngine {
                 self.seed_streamed(pid);
                 self.persist_join_pending().await;
             }
-            PeerMsg::SeedSyncReq { pid, id } => self.serve_seed_sync(peer, pid, id).await,
+            // Donor-side seed serving walks a whole partition and paces
+            // itself; like a bootstrap stream it runs in its own task behind
+            // the stream-slot semaphore, never inline on the heavy lane.
+            PeerMsg::SeedSyncReq { pid, id } => {
+                let this = self.clone();
+                self.spawn_stream_task(async move { this.serve_seed_sync(peer, pid, id).await });
+            }
             PeerMsg::SeedRangeReq {
                 pid,
                 id,
                 after,
                 upto,
-            } => self.serve_seed_range(peer, pid, id, after, upto).await,
+            } => {
+                let this = self.clone();
+                self.spawn_stream_task(async move {
+                    this.serve_seed_range(peer, pid, id, after, upto).await
+                });
+            }
             PeerMsg::SeedDigests {
                 pid,
                 id,
@@ -3232,8 +3308,44 @@ impl ReplEngine {
             .await;
     }
 
+    /// Run a long donor-side stream as its own task, after taking one of the
+    /// [`bootstrap_max_streams`] slots.
+    fn spawn_stream_task(&self, work: impl Future<Output = ()> + Send + 'static) {
+        let slots = self.stream_slots.clone();
+        tokio::spawn(async move {
+            let Ok(_slot) = slots.acquire_owned().await else {
+                return;
+            };
+            work.await;
+        });
+    }
+
+    /// Ship repair records to `peer`, in messages bounded by bytes. One
+    /// `RepairOps` holding a whole bucket's worth of large records exceeded
+    /// MAX_FRAME and was dropped. Stops at the first failed send: anti-entropy
+    /// recomputes and re-sends what is still missing next round.
+    fn send_repair_ops(&self, peer: NodeId, pid: Pid, ops: Vec<ReplOp>) {
+        for ops in split_ops_by_bytes(ops, BATCH_MAX_BYTES) {
+            if !self.mesh.send_ctl(peer, PeerMsg::RepairOps { pid, ops }) {
+                return;
+            }
+        }
+    }
+
     /// Stream a partition to a joining/repairing peer (design/06 §Bootstrap).
-    async fn stream_partition(&self, peer: NodeId, pid: Pid) {
+    ///
+    /// Returns true only when `BootstrapDone` was queued behind every chunk
+    /// on the SAME connection the stream started on. Any failure — scan,
+    /// encode, connection loss or replacement — abandons the stream WITHOUT a
+    /// Done: the receiver marks a partition bootstrapped on Done, so a Done
+    /// after a lost chunk would certify a partition with a hole in it. The
+    /// receiver's join gate then re-requests.
+    async fn stream_partition(self: &Arc<Self>, peer: NodeId, pid: Pid) -> bool {
+        // Pin one bulk connection (see Mesh::bulk_stream).
+        let Some(stream) = self.mesh.bulk_stream(peer) else {
+            tracing::debug!(pid, peer, "bootstrap stream: no bulk connection");
+            return false;
+        };
         let mut sent = 0usize;
         // Rate pacing (design/06: 64 MiB/s): unthrottled streaming saturates
         // the donor's disk/network during scale events — exactly when p99
@@ -3261,6 +3373,7 @@ impl ReplEngine {
                 .store
                 .run(pid, move |ctx| {
                     let mut ops: Vec<ReplOp> = Vec::new();
+                    let mut bytes = 0usize;
                     // `scan_from` visits `start` itself, so resume at the
                     // immediate successor of the last key emitted.
                     let start = match &from {
@@ -3275,11 +3388,19 @@ impl ReplEngine {
                         if matches!(ikey::parse(k), Some(p) if p.tag == b'Z') {
                             return true;
                         }
+                        let n = k.len() + v.len();
+                        // Stop BEFORE a record that would overflow the chunk
+                        // (it opens the next one, which resumes after the last
+                        // key emitted); a record above the bound ships alone.
+                        if !ops.is_empty() && bytes + n > BATCH_MAX_BYTES {
+                            return false;
+                        }
+                        bytes += n;
                         ops.push(ReplOp {
                             ikey: k.to_vec(),
                             value: v.to_vec(),
                         });
-                        ops.len() < 256
+                        ops.len() < BOOTSTRAP_CHUNK_OPS
                     })?;
                     Ok::<Vec<ReplOp>, store::ScanIncomplete>(ops)
                 })
@@ -3296,7 +3417,7 @@ impl ReplEngine {
                     records = sent,
                     "bootstrap stream aborted: partition scan incomplete"
                 );
-                return;
+                return false;
             };
             if chunk.is_empty() {
                 break;
@@ -3307,12 +3428,18 @@ impl ReplEngine {
                 .iter()
                 .map(|o| (o.ikey.len() + o.value.len()) as u64)
                 .sum();
-            if !self
-                .mesh
-                .send_bulk(peer, PeerMsg::BootstrapChunk { pid, ops: chunk })
+            if let Err(e) = stream
+                .send(&PeerMsg::BootstrapChunk { pid, ops: chunk })
                 .await
             {
-                return;
+                tracing::warn!(
+                    pid,
+                    peer,
+                    records = sent,
+                    error = %e,
+                    "bootstrap stream aborted: chunk not sent; no BootstrapDone"
+                );
+                return false;
             }
             streamed_bytes += chunk_bytes;
             self.engine
@@ -3326,10 +3453,15 @@ impl ReplEngine {
                 }
             }
         }
-        self.mesh
-            .send_bulk(peer, PeerMsg::BootstrapDone { pid, as_of_seq })
-            .await;
+        if let Err(e) = stream
+            .send(&PeerMsg::BootstrapDone { pid, as_of_seq })
+            .await
+        {
+            tracing::warn!(pid, peer, error = %e, "bootstrap stream: Done not sent");
+            return false;
+        }
         tracing::info!(pid, peer, records = sent, "partition streamed");
+        true
     }
 
     /// Request/response over ctl with timeout.
@@ -4279,5 +4411,302 @@ mod restore_repair_tests {
             .unwrap();
         apply_restore_repairs(&s).await;
         assert_eq!(meta_u64(&s, RING_HW_KEY), 5);
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_stream_tests {
+    use super::*;
+    use marekvs_core::envelope::RecordType;
+    use marekvs_proto::{decode, encode, ConnKind};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const PID: Pid = 77;
+
+    async fn standalone() -> (tempfile::TempDir, Arc<ReplEngine>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&store::StoreConfig {
+            data_dir: dir.path().to_string_lossy().into_owned(),
+            node_id: 1,
+            shard_threads: 2,
+            sync_mode: ondadb::SyncMode::Interval,
+        })
+        .unwrap();
+        let engine = Engine::new(store.clone());
+        let gossip = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mesh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mesh_addr = mesh.local_addr().unwrap();
+        let cluster = marekvs_cluster::Cluster::spawn(marekvs_cluster::ClusterConfig {
+            node_id: 1,
+            cluster_name: "bootstrap-stream".into(),
+            gossip_listen: gossip,
+            gossip_advertise: gossip,
+            mesh_advertise: mesh_addr,
+            resp_advertise: "127.0.0.1:1".parse().unwrap(),
+            seeds: Vec::new(),
+            replicas_n: 1,
+            gossip_interval: Duration::from_millis(200),
+        })
+        .await
+        .unwrap();
+        let repl = ReplEngine::start(store, engine, cluster, mesh, true).await;
+        (dir, repl)
+    }
+
+    /// A record of `bytes` payload in partition `PID`.
+    fn record(name: &[u8], bytes: usize) -> ReplOp {
+        let mut k = ikey::string_key(name);
+        k[..2].copy_from_slice(&PID.to_be_bytes());
+        ReplOp {
+            ikey: k,
+            value: Envelope::new(RecordType::String, 10, 2)
+                .encode_with(&(0..bytes).map(|i| (i % 249) as u8).collect::<Vec<u8>>()),
+        }
+    }
+
+    async fn wait_bulk(repl: &Arc<ReplEngine>, peer: NodeId) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while repl.mesh.peer_features(peer).is_none()
+            || repl.mesh.peer(peer).is_none_or(|h| h.bulk.is_none())
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "peer never connected"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// 256 records of ~100 KiB made a ~25 MiB chunk, which the writer task
+    /// dropped silently; BootstrapDone then certified the partition. Chunks
+    /// are now byte-bounded, and one record above MAX_FRAME is fragmented.
+    #[tokio::test]
+    async fn stream_delivers_every_record_including_oversize_ones() {
+        let (_d, repl) = standalone().await;
+        let mut want = Vec::new();
+        for i in 0..120 {
+            want.push(record(format!("big{i:03}").as_bytes(), 100 * 1024));
+        }
+        want.push(record(b"huge", marekvs_proto::MAX_FRAME + 4096));
+        for op in &want {
+            assert!(repl.apply_op_from(op.clone(), Some(2)).await);
+        }
+
+        let (incoming_tx, _in_rx) = mpsc::channel(64);
+        let (ae_tx, mut ae_rx) = mpsc::channel(256);
+        let (events_tx, _ev) = mpsc::unbounded_channel();
+        let donee = Mesh::new(2, incoming_tx, ae_tx, events_tx, None, None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(donee.clone().run_listener(listener));
+        repl.mesh.clone().maintain_peer(2, addr).await;
+        wait_bulk(&repl, 2).await;
+
+        assert!(repl.stream_partition(2, PID).await, "stream must complete");
+
+        let mut got: Vec<ReplOp> = Vec::new();
+        let mut chunks = 0;
+        loop {
+            let (_, msg) = tokio::time::timeout(Duration::from_secs(30), ae_rx.recv())
+                .await
+                .expect("timeout")
+                .expect("closed");
+            match msg {
+                PeerMsg::BootstrapChunk { pid, ops } => {
+                    assert_eq!(pid, PID);
+                    let bytes: usize = ops.iter().map(|o| o.ikey.len() + o.value.len()).sum();
+                    assert!(
+                        ops.len() == 1 || bytes <= BATCH_MAX_BYTES,
+                        "chunk of {} records / {bytes} bytes is not byte-bounded",
+                        ops.len()
+                    );
+                    chunks += 1;
+                    got.extend(ops);
+                }
+                PeerMsg::BootstrapDone { .. } => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(chunks > 10, "expected byte-bounded chunking, got {chunks}");
+        got.sort_by(|a, b| a.ikey.cmp(&b.ikey));
+        want.sort_by(|a, b| a.ikey.cmp(&b.ikey));
+        assert_eq!(got, want);
+    }
+
+    /// Toward a peer that cannot take fragments, the oversize record cannot
+    /// be sent. The stream must stop there, with NO BootstrapDone.
+    #[tokio::test]
+    async fn stream_aborts_without_done_when_a_chunk_cannot_be_sent() {
+        let (_d, repl) = standalone().await;
+        for op in [
+            record(b"a-small", 100),
+            record(b"huge", marekvs_proto::MAX_FRAME + 4096),
+            record(b"z-small", 100),
+        ] {
+            assert!(repl.apply_op_from(op, Some(2)).await);
+        }
+
+        // Peer 2 as an older build: announces no fragment support.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<PeerMsg>();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let seen = seen_tx.clone();
+                tokio::spawn(async move {
+                    let hello = encode(&PeerMsg::Hello {
+                        node: 2,
+                        kind: ConnKind::Ctl,
+                        proto: marekvs_proto::PROTO_VERSION,
+                        features: marekvs_proto::features::ALL & !marekvs_proto::features::FRAGMENT,
+                    })
+                    .unwrap();
+                    sock.write_all(&hello).await.unwrap();
+                    let mut buf = Vec::new();
+                    let mut chunk = vec![0u8; 64 * 1024];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Ok(Some((m, used))) = decode(&buf) {
+                            buf.drain(..used);
+                            let _ = seen.send(m);
+                        }
+                    }
+                });
+            }
+        });
+        repl.mesh.clone().maintain_peer(2, addr).await;
+        wait_bulk(&repl, 2).await;
+
+        assert!(
+            !repl.stream_partition(2, PID).await,
+            "an unsendable chunk must fail the stream"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while let Ok(m) = seen_rx.try_recv() {
+            assert!(
+                !matches!(m, PeerMsg::BootstrapDone { .. }),
+                "BootstrapDone sent after a lost chunk"
+            );
+        }
+    }
+
+    /// The heavy lane task must never run a partition stream inline: serving
+    /// `BootstrapReq` has to return at once, however many streams are busy,
+    /// or every MerkleRoot/RepairOps queued behind it waits out the stream.
+    #[tokio::test]
+    async fn bootstrap_req_is_served_off_the_lane_task() {
+        let (_d, repl) = standalone().await;
+        assert!(repl.apply_op_from(record(b"k", 10), Some(2)).await);
+        repl.cluster.set_phase(NodePhase::Active).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !repl.cluster.owned_pids().contains(&PID) {
+            assert!(tokio::time::Instant::now() < deadline, "never an owner");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (incoming_tx, _in_rx) = mpsc::channel(64);
+        let (ae_tx, mut ae_rx) = mpsc::channel(256);
+        let (events_tx, _ev) = mpsc::unbounded_channel();
+        let joiner = Mesh::new(2, incoming_tx, ae_tx, events_tx, None, None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(joiner.clone().run_listener(listener));
+        repl.mesh.clone().maintain_peer(2, addr).await;
+        wait_bulk(&repl, 2).await;
+
+        // Every stream slot busy: the request is accepted but its stream
+        // waits for a slot, off the caller's task.
+        let held = repl
+            .stream_slots
+            .clone()
+            .acquire_many_owned(bootstrap_max_streams() as u32)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            repl.handle(2, PeerMsg::BootstrapReq { pid: PID }),
+        )
+        .await
+        .expect("BootstrapReq handling blocked the lane task");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            ae_rx.try_recv().is_err(),
+            "the stream ran inline in the handler (or ignored the slot limit)"
+        );
+        drop(held);
+        let mut saw_done = false;
+        while !saw_done {
+            let (_, msg) = tokio::time::timeout(Duration::from_secs(10), ae_rx.recv())
+                .await
+                .expect("stream never ran after a slot freed")
+                .unwrap();
+            saw_done = matches!(msg, PeerMsg::BootstrapDone { .. });
+        }
+    }
+
+    /// Seed-sync serving walks the partition and paces itself, so it too runs
+    /// off the heavy lane task.
+    #[tokio::test]
+    async fn seed_sync_req_is_served_off_the_lane_task() {
+        let (_d, repl) = standalone().await;
+        assert!(repl.apply_op_from(record(b"k", 10), Some(2)).await);
+        repl.cluster.set_phase(NodePhase::Active).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !repl.cluster.is_home(PID) {
+            assert!(tokio::time::Instant::now() < deadline, "never a home");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (incoming_tx, _in_rx) = mpsc::channel(64);
+        let (ae_tx, mut ae_rx) = mpsc::channel(256);
+        let (events_tx, _ev) = mpsc::unbounded_channel();
+        let joiner = Mesh::new(2, incoming_tx, ae_tx, events_tx, None, None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(joiner.clone().run_listener(listener));
+        repl.mesh.clone().maintain_peer(2, addr).await;
+        wait_bulk(&repl, 2).await;
+
+        let held = repl
+            .stream_slots
+            .clone()
+            .acquire_many_owned(bootstrap_max_streams() as u32)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            repl.handle(2, PeerMsg::SeedSyncReq { pid: PID, id: 5 }),
+        )
+        .await
+        .expect("SeedSyncReq handling blocked the lane task");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            ae_rx.try_recv().is_err(),
+            "seed serving ran inline in the handler"
+        );
+        drop(held);
+        let (_, msg) = tokio::time::timeout(Duration::from_secs(10), ae_rx.recv())
+            .await
+            .expect("seed serving never ran")
+            .unwrap();
+        assert!(matches!(msg, PeerMsg::SeedDigests { .. }), "{msg:?}");
+    }
+
+    #[test]
+    fn split_ops_bounds_batches_and_isolates_oversize_records() {
+        let op = |n: usize| ReplOp {
+            ikey: vec![0; 4],
+            value: vec![0; n],
+        };
+        let parts = split_ops_by_bytes(vec![op(400), op(400), op(400), op(5000), op(10)], 1000);
+        let sizes: Vec<usize> = parts.iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![2, 1, 1, 1]);
+        assert!(split_ops_by_bytes(Vec::new(), 10).is_empty());
     }
 }

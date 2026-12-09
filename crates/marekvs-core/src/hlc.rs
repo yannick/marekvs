@@ -35,6 +35,9 @@ impl Hlc {
     }
 
     /// Timestamp for a local event (send rule): `max(prev + 1, wall << 16)`.
+    // `fetch_update` is deprecated in favour of `try_update` on newer
+    // toolchains, but `try_update` is unavailable on our MSRV (1.89).
+    #[allow(deprecated)]
     pub fn now(&self) -> u64 {
         let wall = hlc_pack(wall_ms(), 0);
         self.0
@@ -48,6 +51,9 @@ impl Hlc {
     /// Receive rule: `max(local, remote) + 1`, with remote clamped to
     /// `wall + MAX_CLOCK_DRIFT_MS` to bound damage from a skewed peer.
     /// Returns the clamped remote value actually observed.
+    // `fetch_update` is deprecated in favour of `try_update` on newer
+    // toolchains, but `try_update` is unavailable on our MSRV (1.89).
+    #[allow(deprecated)]
     pub fn observe(&self, remote: u64) -> u64 {
         let limit = hlc_pack(wall_ms() + MAX_CLOCK_DRIFT_MS, 0);
         let remote = remote.min(limit);

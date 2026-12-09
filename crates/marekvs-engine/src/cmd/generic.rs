@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::cmd::{eq_ignore_case, parse_i64, parse_u64};
+use crate::cmd::{eq_ignore_case, expire_deadline, invalid_expire, parse_i64, parse_u64};
 use crate::pubsub::glob_match;
 use crate::reply::Reply;
 use crate::store::read_view::walk_keyspace;
@@ -34,23 +34,45 @@ pub fn del_key_hlc(ctx: &ShardCtx, key: &[u8]) -> Option<u64> {
             let hlc = ctx.hlc.now();
             let tomb = Envelope::tombstone(RecordType::String, hlc, ctx.node_id).encode_with(&[]);
             write_merged(ctx, &ikey::string_key(key), &tomb);
+            // Plain SET is a blind write, so it may have only shadowed a
+            // collection; deleting the string must not bring that back.
+            clear_collection_under_string(ctx, key);
             Some(hlc)
         }
         // Lists are head-gated collections (ctype 5); they take the head-
         // tombstone path below, same as hash/set/zset.
-        Some(ctype) => {
-            // Head tombstone whose payload carries del_hlc = delete clock;
-            // every element older than it is dead (design/02).
-            let hlc = ctx.hlc.now();
-            let env = Envelope {
-                flags: marekvs_core::envelope::COLLECTION_HEAD | marekvs_core::envelope::TOMBSTONE,
-                hlc,
-                origin: ctx.node_id,
-                ttl_deadline_ms: 0,
-            };
-            let val = env.encode_with(&head::encode(ctype, hlc));
-            write_merged(ctx, &ikey::head_key(key), &val);
-            Some(hlc)
+        Some(ctype) => Some(tombstone_head(ctx, key, ctype)),
+    }
+}
+
+/// Write a head tombstone whose payload carries `del_hlc` = the delete clock;
+/// every element older than it is dead (design/02). Returns that clock.
+fn tombstone_head(ctx: &ShardCtx, key: &[u8], ctype: u8) -> u64 {
+    let hlc = ctx.hlc.now();
+    let env = Envelope {
+        flags: marekvs_core::envelope::COLLECTION_HEAD | marekvs_core::envelope::TOMBSTONE,
+        hlc,
+        origin: ctx.node_id,
+        ttl_deadline_ms: 0,
+    };
+    let val = env.encode_with(&head::encode(ctype, hlc));
+    write_merged(ctx, &ikey::head_key(key), &val);
+    hlc
+}
+
+/// Delete a live collection under `key` that a string record covers.
+/// `key_type` lets a string shadow a collection head, so a `SET` over a hash
+/// merely hides it and a later `DEL` of the string would resurrect the old
+/// members. Called by the SET forms that read the key anyway (NX/XX/KEEPTTL),
+/// MSETNX, and by DEL/GETDEL of the string (the plain SET stays blind). One
+/// head point read.
+pub(crate) fn clear_collection_under_string(ctx: &ShardCtx, key: &[u8]) {
+    if let Some((env, ctype, _)) = get_head(ctx, key) {
+        // Budget ledgers are the one exception (design/13): a string over a
+        // budget deliberately only shadows it, so escrow outstanding with
+        // other nodes survives and DEL of the string un-shadows the ledger.
+        if !env.is_tombstone() && !env.is_expired(now_ms()) && ctype != head::CTYPE_BUDGET {
+            tombstone_head(ctx, key, ctype);
         }
     }
 }
@@ -219,12 +241,8 @@ pub async fn expiremember(
             return Reply::syntax();
         }
     }
-    let deadline = if absolute {
-        (n.max(0) as u64) * mult
-    } else if n <= 0 {
-        1 // instant expiry
-    } else {
-        now_ms() + n as u64 * mult
+    let Some(deadline) = expire_deadline(n, mult, absolute, now_ms()) else {
+        return invalid_expire("expiremember");
     };
     let (key, member) = (args[1].clone(), args[2].clone());
     engine.ensure_local(&key).await;
@@ -314,7 +332,7 @@ pub async fn expiretime(engine: &Arc<Engine>, args: &[Vec<u8>], millis: bool) ->
 }
 
 /// Rewrite the TTL-carrying record with a new deadline (fresh HLC → LWW).
-fn set_deadline(ctx: &ShardCtx, key: &[u8], deadline: u64) -> bool {
+pub(crate) fn set_deadline(ctx: &ShardCtx, key: &[u8], deadline: u64) -> bool {
     match key_type(ctx, key) {
         None => false,
         Some(b's') => {
@@ -357,23 +375,94 @@ fn set_deadline(ctx: &ShardCtx, key: &[u8], deadline: u64) -> bool {
     }
 }
 
+/// The Redis command name behind an `expire` dispatch (for error text).
+fn expire_name(mult: u64, absolute: bool) -> &'static str {
+    match (mult, absolute) {
+        (1000, false) => "expire",
+        (_, false) => "pexpire",
+        (1000, true) => "expireat",
+        (_, true) => "pexpireat",
+    }
+}
+
+/// The NX/XX/GT/LT options of EXPIRE & co. (Redis 7). `NX` excludes the
+/// others; `GT` and `LT` exclude each other; `XX` combines with `GT`/`LT`.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct ExpireCond {
+    nx: bool,
+    xx: bool,
+    gt: bool,
+    lt: bool,
+}
+
+impl ExpireCond {
+    /// Whether moving a key from `current` (0 = no TTL = infinite) to
+    /// `new` (an absolute deadline) is permitted.
+    fn allows(self, current: u64, new: u64) -> bool {
+        let has_ttl = current != 0;
+        if (self.nx && has_ttl) || (self.xx && !has_ttl) {
+            return false;
+        }
+        // No TTL is an infinite one: nothing is greater, everything is less.
+        if self.gt && (!has_ttl || new <= current) {
+            return false;
+        }
+        if self.lt && has_ttl && new >= current {
+            return false;
+        }
+        true
+    }
+}
+
+fn parse_expire_conditions(opts: &[Vec<u8>]) -> Result<ExpireCond, Reply> {
+    let mut c = ExpireCond::default();
+    for o in opts {
+        if eq_ignore_case(o, "NX") {
+            c.nx = true;
+        } else if eq_ignore_case(o, "XX") {
+            c.xx = true;
+        } else if eq_ignore_case(o, "GT") {
+            c.gt = true;
+        } else if eq_ignore_case(o, "LT") {
+            c.lt = true;
+        } else {
+            return Err(Reply::Err(format!(
+                "ERR Unsupported option {}",
+                String::from_utf8_lossy(o)
+            )));
+        }
+    }
+    if c.nx && (c.xx || c.gt || c.lt) {
+        return Err(Reply::err(
+            "ERR NX and XX, GT or LT options at the same time are not compatible",
+        ));
+    }
+    if c.gt && c.lt {
+        return Err(Reply::err(
+            "ERR GT and LT options at the same time are not compatible",
+        ));
+    }
+    Ok(c)
+}
+
 pub async fn expire(engine: &Arc<Engine>, args: &[Vec<u8>], mult: u64, absolute: bool) -> Reply {
     if let Err(reply) = crate::cmd::diff::keys::guard(args.get(1).map(Vec::as_slice)) {
         return reply;
     }
     if args.len() < 3 {
-        return Reply::wrong_args("expire");
+        return Reply::wrong_args(expire_name(mult, absolute));
     }
+    let cond = match parse_expire_conditions(&args[3..]) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     let Some(n) = parse_i64(&args[2]) else {
         return Reply::not_int();
     };
     let key = args[1].clone();
-    let deadline = if absolute {
-        (n.max(0) as u64) * mult
-    } else if n <= 0 {
-        1 // already in the past: delete via instant expiry
-    } else {
-        now_ms() + n as u64 * mult
+    // n <= 0 / a past time resolves to deadline 1: delete via instant expiry.
+    let Some(deadline) = expire_deadline(n, mult, absolute, now_ms()) else {
+        return invalid_expire(expire_name(mult, absolute));
     };
     // Re-stamping the TTL needs the current record; fetch cluster-remote
     // keys or EXPIRE would report 0 and change nothing.
@@ -385,6 +474,16 @@ pub async fn expire(engine: &Arc<Engine>, args: &[Vec<u8>], mult: u64, absolute:
             // are foldable only by their issuers (design/13). DEL works.
             if key_type(ctx, &key) == Some(head::CTYPE_BUDGET) {
                 return Reply::err("ERR EXPIRE is not supported for budget keys (use DEL)");
+            }
+            // Redis 7: NX/XX/GT/LT compare against the current TTL, where a
+            // key without one counts as infinite. A missing key is always 0.
+            if cond != ExpireCond::default() {
+                let Some(env) = ttl_envelope(ctx, &key) else {
+                    return Reply::Int(0);
+                };
+                if !cond.allows(env.ttl_deadline_ms, deadline) {
+                    return Reply::Int(0);
+                }
             }
             if deadline <= now_ms() {
                 return Reply::Int(if del_key(ctx, &key) { 1 } else { 0 });
@@ -630,6 +729,22 @@ pub async fn rename(engine: &Arc<Engine>, args: &[Vec<u8>], nx: bool) -> Reply {
         return Reply::wrong_args("rename");
     }
     let (src, dst) = (args[1].clone(), args[2].clone());
+    if src == dst {
+        // Redis (>= 3.2): the key must exist; then RENAME is a no-op OK and
+        // RENAMENX reports "destination exists" (0). Falling through would
+        // clobber the key (del dst) and then delete the source: data loss.
+        engine.ensure_local(&src).await;
+        let s = src.clone();
+        let exists = engine
+            .store
+            .run_key(&src, move |ctx| key_type(ctx, &s).is_some())
+            .await;
+        return match (exists, nx) {
+            (false, _) => Reply::err("ERR no such key"),
+            (true, true) => Reply::Int(0),
+            (true, false) => Reply::ok(),
+        };
+    }
     // Source records are read locally; the NX guard checks dst existence.
     // Both need cluster-remote keys fetched first.
     engine.ensure_local(&src).await;

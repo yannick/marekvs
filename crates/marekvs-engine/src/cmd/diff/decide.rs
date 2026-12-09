@@ -181,7 +181,7 @@ pub async fn decide(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     }
     let mut writes = Vec::new();
     let mut seen = BTreeSet::new();
-    for pair in args[i..].chunks_exact(2) {
+    for pair in args[i..].as_chunks::<2>().0 {
         if pair[0].len() != 34
             || !pair[0].starts_with(b"c:")
             || !pair[0][2..]

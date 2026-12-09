@@ -129,13 +129,22 @@ fn incr_counter_field(
         .find(|(n, _, _)| *n == ctx.node_id)
         .map(|(_, p, n)| (*p, *n))
         .unwrap_or((0, 0));
-    let mut mine = CounterState {
+    // The slot is a monotonic u64: refuse rather than saturate (the logical
+    // value was already range-checked above).
+    let (pos, neg) = if delta >= 0 {
+        (pos.checked_add(delta.unsigned_abs()), Some(neg))
+    } else {
+        (Some(pos), neg.checked_add(delta.unsigned_abs()))
+    };
+    let (Some(pos), Some(neg)) = (pos, neg) else {
+        return Err("ERR increment or decrement would overflow");
+    };
+    let mine = CounterState {
         base_hlc: folded.base_hlc,
         base_origin: folded.base_origin,
         base: folded.base,
         slots: vec![(ctx.node_id, pos, neg)],
     };
-    mine.bump(ctx.node_id, delta);
 
     let rec = counter_field_set(ctx.hlc.now(), ctx.node_id, prior.as_deref(), &mine.encode());
     write_merged(ctx, &ikey_bytes, &rec);
@@ -462,14 +471,10 @@ fn parse_fields_block(args: &[Vec<u8>], i: usize) -> Result<Vec<Vec<u8>>, Reply>
     Ok(args[i + 2..].to_vec())
 }
 
-fn deadline_from(n: i64, mult: u64, absolute: bool) -> u64 {
-    if absolute {
-        (n.max(0) as u64) * mult
-    } else if n <= 0 {
-        1
-    } else {
-        now_ms() + n as u64 * mult
-    }
+/// Absolute deadline for a hash-field TTL argument. Always >= 1 (0 is the
+/// "persist" sentinel to `set_field_deadline`); `None` on overflow.
+fn deadline_from(n: i64, mult: u64, absolute: bool) -> Option<u64> {
+    crate::cmd::expire_deadline(n, mult, absolute, now_ms())
 }
 
 pub async fn hexpire(engine: &Arc<Engine>, args: &[Vec<u8>], mult: u64, absolute: bool) -> Reply {
@@ -503,7 +508,14 @@ pub async fn hexpire(engine: &Arc<Engine>, args: &[Vec<u8>], mult: u64, absolute
         Err(r) => return r,
     };
     let key = args[1].clone();
-    let deadline = deadline_from(n, mult, absolute);
+    let Some(deadline) = deadline_from(n, mult, absolute) else {
+        return crate::cmd::invalid_expire(match (mult, absolute) {
+            (1000, false) => "hexpire",
+            (_, false) => "hpexpire",
+            (1000, true) => "hexpireat",
+            (_, true) => "hpexpireat",
+        });
+    };
     engine.ensure_local(&key).await;
     engine
         .store
@@ -625,6 +637,7 @@ fn parse_hash_expiration(
     i: &mut usize,
     allow_persist: bool,
     allow_keepttl: bool,
+    cmd: &str,
 ) -> Result<HashExpireMode, Reply> {
     if *i >= args.len() {
         return Ok(HashExpireMode::None);
@@ -652,7 +665,10 @@ fn parse_hash_expiration(
         return Err(Reply::not_int());
     };
     *i += 2;
-    Ok(HashExpireMode::Deadline(deadline_from(n, mult, absolute)))
+    match deadline_from(n, mult, absolute) {
+        Some(d) => Ok(HashExpireMode::Deadline(d)),
+        None => Err(crate::cmd::invalid_expire(cmd)),
+    }
 }
 
 pub async fn hgetex(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
@@ -660,7 +676,7 @@ pub async fn hgetex(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("hgetex");
     }
     let mut i = 2;
-    let mode = match parse_hash_expiration(args, &mut i, true, false) {
+    let mode = match parse_hash_expiration(args, &mut i, true, false, "hgetex") {
         Ok(m) => m,
         Err(r) => return r,
     };
@@ -718,7 +734,7 @@ pub async fn hsetex(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         fxx = eq_ignore_case(&args[i], "FXX");
         i += 1;
     }
-    let mode = match parse_hash_expiration(args, &mut i, false, true) {
+    let mode = match parse_hash_expiration(args, &mut i, false, true, "hsetex") {
         Ok(m) => m,
         Err(r) => return r,
     };
@@ -930,11 +946,19 @@ pub async fn hrandfield(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("hrandfield");
     }
     let key = args[1].clone();
-    let count = args.get(2).and_then(|b| parse_i64(b));
-    let withvalues = args
-        .get(3)
-        .map(|a| eq_ignore_case(a, "WITHVALUES"))
-        .unwrap_or(false);
+    let count = match args
+        .get(2)
+        .map(|b| crate::cmd::parse_rand_count(b, i64::MAX / 2))
+    {
+        None => None,
+        Some(Ok(n)) => Some(n),
+        Some(Err(r)) => return r,
+    };
+    let withvalues = match args.get(3) {
+        None => false,
+        Some(a) if eq_ignore_case(a, "WITHVALUES") => true,
+        Some(_) => return Reply::syntax(),
+    };
     engine.ensure_local(&key).await;
     engine
         .store
@@ -954,9 +978,17 @@ pub async fn hrandfield(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             match count {
                 None => Reply::Bulk(entries[seed % entries.len()].0.clone()),
                 Some(n) => {
-                    let n = n.unsigned_abs() as usize;
-                    let mut out = Vec::new();
-                    for i in 0..n.min(entries.len()) {
+                    // Positive: distinct fields, at most the hash size.
+                    // Negative: exactly |n| fields, repeats allowed.
+                    let take = if n < 0 {
+                        n.unsigned_abs() as usize
+                    } else {
+                        (n as usize).min(entries.len())
+                    };
+                    let mut out = Vec::with_capacity(crate::cmd::bounded_capacity(
+                        take * if withvalues { 2 } else { 1 },
+                    ));
+                    for i in 0..take {
                         let (f, v) = &entries[(seed + i) % entries.len()];
                         out.push(Reply::Bulk(f.clone()));
                         if withvalues {
@@ -975,23 +1007,10 @@ pub async fn hscan(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         return Reply::wrong_args("hscan");
     }
     let key = args[1].clone();
-    let mut pattern: Option<Vec<u8>> = None;
-    let mut novalues = false;
-    let mut i = 3;
-    while i < args.len() {
-        if eq_ignore_case(&args[i], "MATCH") {
-            pattern = args.get(i + 1).cloned();
-            i += 2;
-        } else if eq_ignore_case(&args[i], "COUNT") {
-            let _ = args.get(i + 1).and_then(|b| parse_u64(b));
-            i += 2;
-        } else if eq_ignore_case(&args[i], "NOVALUES") {
-            novalues = true;
-            i += 1;
-        } else {
-            return Reply::syntax();
-        }
-    }
+    let crate::cmd::ScanOpts { pattern, novalues } = match crate::cmd::parse_scan_opts(args, true) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
     engine.ensure_local(&key).await;
     engine
         .store

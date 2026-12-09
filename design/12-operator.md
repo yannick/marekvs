@@ -60,7 +60,8 @@ Runs on every CR/StatefulSet change and every 30 s:
 
 1. **Apply children** (server-side apply, field manager
    `marekvs-operator`): headless + client Services, PDB
-   (`minAvailable = replicationFactor`), StatefulSet. All children carry
+   (`maxUnavailable: 1`; `minAvailable = replicationFactor` let a drain evict
+   several pods at once on larger clusters), StatefulSet. All children carry
    owner references — deleting the CR garbage-collects everything except
    PVCs (Kubernetes semantics; data outlives the API object on purpose).
 2. **Observe**: StatefulSet replicas/readyReplicas, plus a metrics scrape

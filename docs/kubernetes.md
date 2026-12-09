@@ -196,25 +196,25 @@ metadata:
   name: marekvs
   labels: { app: marekvs }
 spec:
-  minAvailable: 3                    # ≥ replication floor; blocks eviction below it
+  maxUnavailable: 1                  # one voluntary eviction at a time
   selector:
     matchLabels: { app: marekvs }
 ```
 
-The PDB blocks *voluntary* evictions (node drains, cluster upgrades) from taking
-the cluster below its safe floor. With `MAREKVS_REPLICAS_N=2`, `minAvailable: 3`
-keeps a spare node available to re-replicate onto during any single voluntary
-disruption. Paired with the `topologySpreadConstraints` on
+The PDB allows only one *voluntary* eviction (node drain, cluster upgrade) at a
+time. Every partition has `MAREKVS_REPLICAS_N` copies on distinct nodes, so a
+single voluntary disruption never removes all of them, whatever the cluster
+size. Paired with the `topologySpreadConstraints` on
 `kubernetes.io/hostname` and `topology.kubernetes.io/zone` (both `maxSkew: 1`,
 `whenUnsatisfiable: ScheduleAnyway`), the two replicas of a partition generally
 sit on different hosts and zones to begin with.
 
 ```note
-The example manifest ships `minAvailable: 2` (= `REPLICAS_N`, the minimum that
-keeps every partition replicated). Design note 07 recommends `minAvailable: 3`
-(= `REPLICAS_N + 1`) to guarantee a re-replication target during a voluntary
-disruption. Both are safe; 3 is the more conservative floor for a 3-node cluster
-that you never want dropping to exactly `REPLICAS_N` under a drain.
+Do not use `minAvailable` here. `minAvailable: REPLICAS_N` (or `REPLICAS_N + 1`)
+only bounds how many pods stay up, not how many go down together: on a 5-node
+cluster with `REPLICAS_N=2`, `minAvailable: 2` lets a drain evict three pods at
+once, and two of them can be the only holders of some partition. The operator
+generates `maxUnavailable: 1` for the same reason.
 ```
 
 ## Probe semantics

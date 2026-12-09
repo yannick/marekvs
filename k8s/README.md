@@ -208,9 +208,9 @@ kubectl delete pvc data-marekvs-4   # after scaling 5 → 4, once healthy
 
 The same machinery covers crashes and node failures — gossip marks the node
 dead, anti-entropy restores the replication factor, and Kubernetes
-reschedules the pod with its PVC where possible. The PDB (`minAvailable: 2`)
-prevents *voluntary* evictions (node drains, upgrades) from ever taking out
-both copies of a partition at once; combined with the
+reschedules the pod with its PVC where possible. The PDB (`maxUnavailable: 1`)
+allows only one *voluntary* eviction (node drain, upgrade) at a time, so it
+never takes out both copies of a partition at once; combined with the
 `topologySpreadConstraints`, the two replicas of a partition generally sit
 on different hosts and zones to begin with.
 

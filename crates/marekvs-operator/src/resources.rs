@@ -313,7 +313,7 @@ pub fn pdb(cr: &MarekvsCluster) -> PodDisruptionBudget {
             "ownerReferences": [owner_ref(cr)],
         },
         "spec": {
-            "minAvailable": cr.spec.replication_factor,
+            "maxUnavailable": 1,
             "selector": {"matchLabels": {"app": name}},
         },
     }))
@@ -638,12 +638,30 @@ mod tests {
         assert_eq!(spread[1].when_unsatisfiable, "ScheduleAnyway");
     }
 
+    /// `minAvailable = RF` lets a drain evict `N - RF` pods at once (5 nodes,
+    /// RF=2: three), which can take every replica of some partition. One
+    /// pod at a time keeps at least RF-1 copies of every partition alive
+    /// and lets the cluster re-replicate between evictions.
     #[test]
-    fn pdb_floor_is_rf() {
+    fn pdb_allows_one_voluntary_disruption() {
+        use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
         let p = pdb(&cr()).spec.unwrap();
-        assert_eq!(
-            p.min_available,
-            Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(2))
+        assert_eq!(p.max_unavailable, Some(IntOrString::Int(1)));
+        assert_eq!(p.min_available, None);
+    }
+
+    /// Under OwnerReferencesPermissionEnforcement (OpenShift, hardened
+    /// clusters) an ownerReference with `blockOwnerDeletion: true` needs
+    /// `update` on `marekvsclusters/finalizers`, which rbac.yaml does not
+    /// grant. kube's `controller_owner_ref` leaves it unset, so creation is
+    /// admitted; this pins that coupling. If it ever flips, add the RBAC rule.
+    #[test]
+    fn owner_refs_do_not_need_finalizers_rbac() {
+        let o = owner_ref(&cr());
+        assert!(
+            o.get("blockOwnerDeletion")
+                .is_none_or(|v| v.is_null() || v == false),
+            "blockOwnerDeletion set: grant update on marekvsclusters/finalizers in k8s/operator/rbac.yaml"
         );
     }
 }

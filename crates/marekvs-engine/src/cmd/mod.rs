@@ -454,6 +454,178 @@ pub fn parse_i64(b: &[u8]) -> Option<i64> {
     std::str::from_utf8(b).ok()?.parse().ok()
 }
 
+/// Resolve a client TTL argument (`n` seconds/milliseconds, relative to `now`
+/// or an absolute unix time) to an absolute deadline in ms, with every step
+/// checked. `None` = the value does not fit (Redis: "invalid expire time").
+///
+/// The result is clamped to >= 1: deadline 0 is the internal "no TTL"
+/// sentinel and must never come out of an arithmetic path (an absolute time
+/// <= 0 is "long past", which the callers turn into an immediate expiry).
+/// Bounded by `i64::MAX` like Redis, so PEXPIRETIME's `as i64` stays exact.
+pub fn expire_deadline(n: i64, mult: u64, absolute: bool, now: u64) -> Option<u64> {
+    let ms = n.checked_mul(i64::try_from(mult).ok()?)?;
+    let at = if absolute {
+        ms
+    } else {
+        ms.checked_add(i64::try_from(now).ok()?)?
+    };
+    Some(at.max(1) as u64)
+}
+
+/// [`expire_deadline`] for commands that *set* a TTL together with a value
+/// (SET/SETEX/GETEX/PROTO.SET...): Redis rejects `n <= 0` outright there
+/// instead of treating it as an instant expiry.
+pub fn set_ttl_deadline(n: i64, mult: u64, absolute: bool, now: u64) -> Option<u64> {
+    if n <= 0 {
+        return None;
+    }
+    expire_deadline(n, mult, absolute, now)
+}
+
+/// Validated options of HSCAN / SSCAN / ZSCAN: `key cursor [MATCH p]
+/// [COUNT n] [NOVALUES]`.
+pub struct ScanOpts {
+    pub pattern: Option<Vec<u8>>,
+    pub novalues: bool,
+}
+
+/// Parse the tail of a collection scan. The cursor must be an unsigned
+/// integer (`ERR invalid cursor`), COUNT a positive integer (`ERR value is not
+/// an integer or out of range` / `ERR syntax error`), MATCH and COUNT need
+/// their argument, and NOVALUES is only accepted when `allow_novalues`.
+///
+/// These scans are single-pass by design (design/03, v1): every call returns
+/// the whole collection with cursor 0, so COUNT is validated as the hint it is
+/// in Redis but does not page.
+pub fn parse_scan_opts(args: &[Vec<u8>], allow_novalues: bool) -> Result<ScanOpts, Reply> {
+    if parse_u64(&args[2]).is_none() {
+        return Err(Reply::err("ERR invalid cursor"));
+    }
+    let mut o = ScanOpts {
+        pattern: None,
+        novalues: false,
+    };
+    let mut i = 3;
+    while i < args.len() {
+        if eq_ignore_case(&args[i], "MATCH") {
+            o.pattern = Some(args.get(i + 1).ok_or_else(Reply::syntax)?.clone());
+            i += 2;
+        } else if eq_ignore_case(&args[i], "COUNT") {
+            let n =
+                parse_i64(args.get(i + 1).ok_or_else(Reply::syntax)?).ok_or_else(Reply::not_int)?;
+            if n < 1 {
+                return Err(Reply::syntax());
+            }
+            i += 2;
+        } else if allow_novalues && eq_ignore_case(&args[i], "NOVALUES") {
+            o.novalues = true;
+            i += 1;
+        } else {
+            return Err(Reply::syntax());
+        }
+    }
+    Ok(o)
+}
+
+/// Constant-time byte-string equality for secrets (AUTH passwords).
+///
+/// `==` on slices returns at the first differing byte, which lets a remote
+/// client recover a password one byte at a time from response timing. This
+/// always walks `max(a.len(), b.len())` bytes and folds every difference (the
+/// lengths included) into one accumulator, so the time depends on the lengths
+/// only, never on where the inputs differ. `black_box` keeps the optimizer
+/// from turning the loop back into an early exit.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Upper bound for `Vec::with_capacity` fed by a client-chosen count (COUNT
+/// of LPOP/ZPOPMIN/SRANDMEMBER...). The collection may hold far fewer
+/// elements than asked for, and `with_capacity(usize::MAX)` is a
+/// capacity-overflow panic, so reserve at most a page and let the vector grow
+/// to the real size.
+pub fn bounded_capacity(requested: usize) -> usize {
+    requested.min(1024)
+}
+
+/// Longest timeout accepted, in seconds (100 years). Redis allows up to
+/// `LLONG_MAX` ms, but `Instant::now() + timeout` panics when it overflows,
+/// and nobody waits longer than a century.
+const MAX_TIMEOUT_SECS: f64 = 100.0 * 365.0 * 86_400.0;
+
+/// Parse a timeout in (fractional) seconds, as BLPOP & co. and DEBUG SLEEP
+/// take it, with Redis' three distinct failures:
+/// `ERR timeout is not a float or out of range` (also NaN),
+/// `ERR timeout is negative`, `ERR timeout is out of range` (inf, huge).
+/// `Duration::from_secs_f64` panics on exactly those inputs, so the checked
+/// constructor is used.
+pub fn parse_timeout(b: &[u8]) -> Result<std::time::Duration, Reply> {
+    let secs =
+        parse_f64(b).ok_or_else(|| Reply::err("ERR timeout is not a float or out of range"))?;
+    if secs < 0.0 {
+        return Err(Reply::err("ERR timeout is negative"));
+    }
+    if secs > MAX_TIMEOUT_SECS {
+        return Err(Reply::err("ERR timeout is out of range"));
+    }
+    std::time::Duration::try_from_secs_f64(secs)
+        .map_err(|_| Reply::err("ERR timeout is out of range"))
+}
+
+/// [`parse_timeout`] for blocking commands, where `0` means block forever
+/// (`None`).
+pub fn parse_block_timeout(b: &[u8]) -> Result<Option<std::time::Duration>, Reply> {
+    parse_timeout(b).map(|d| (!d.is_zero()).then_some(d))
+}
+
+/// Largest reply a negative (repeats allowed) random-member count may ask
+/// for. Redis has no cap and simply runs out of memory; here the reply is
+/// built in one allocation on a shard thread, so refuse absurd sizes with the
+/// same "out of range" error instead.
+const MAX_REPEATING_REPLY: u64 = 1 << 24;
+
+/// Parse the COUNT of SRANDMEMBER / ZRANDMEMBER / HRANDFIELD.
+///
+/// A non-integer is `ERR value is not an integer or out of range`. `limit` is
+/// the largest accepted magnitude (Redis: `LONG_MAX` for SRANDMEMBER,
+/// `LONG_MAX/2` for ZRANDMEMBER and HRANDFIELD), anything beyond it replies
+/// `ERR value is out of range`; `i64::MIN` is always out (it has no absolute
+/// value). A negative count asks for that many items *with repeats*, so its
+/// reply size is not bounded by the collection and gets [`MAX_REPEATING_REPLY`].
+pub fn parse_rand_count(b: &[u8], limit: i64) -> Result<i64, Reply> {
+    let n = parse_i64(b).ok_or_else(Reply::not_int)?;
+    let mag = n.unsigned_abs();
+    let out_of_range = mag > limit as u64 || (n < 0 && mag > MAX_REPEATING_REPLY);
+    if out_of_range {
+        return Err(Reply::err("ERR value is out of range"));
+    }
+    Ok(n)
+}
+
+/// Validate a client `numkeys` against the arguments actually present.
+/// `Some(n)` when `n` keys starting at `args[first]` fit in `len` arguments;
+/// `None` when they do not, including when the sum would overflow `usize`
+/// (`numkeys` is client-chosen up to `u64::MAX`, and `first + numkeys` on the
+/// raw value panics a release server).
+pub fn numkeys_fit(numkeys: u64, first: usize, len: usize) -> Option<usize> {
+    let n = usize::try_from(numkeys).ok()?;
+    (first.checked_add(n)? <= len).then_some(n)
+}
+
+/// `ERR invalid expire time in '<cmd>' command`.
+pub fn invalid_expire(cmd: &str) -> Reply {
+    Reply::Err(format!(
+        "ERR invalid expire time in '{}' command",
+        cmd.to_lowercase()
+    ))
+}
+
 pub fn parse_u64(b: &[u8]) -> Option<u64> {
     std::str::from_utf8(b).ok()?.parse().ok()
 }
@@ -497,5 +669,23 @@ pub fn norm_index(idx: i64, len: usize) -> i64 {
         idx + len as i64
     } else {
         idx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ct_eq_matches_slice_equality() {
+        assert!(ct_eq(b"", b""));
+        assert!(ct_eq(b"hunter2", b"hunter2"));
+        assert!(!ct_eq(b"hunter2", b"hunter3"));
+        assert!(!ct_eq(b"hunter2", b"Hunter2"));
+        // A prefix, a superstring and a NUL-padded value are all different.
+        assert!(!ct_eq(b"hunter", b"hunter2"));
+        assert!(!ct_eq(b"hunter2", b"hunter"));
+        assert!(!ct_eq(b"hunter2", b"hunter2\0"));
+        assert!(!ct_eq(b"", b"\0"));
     }
 }

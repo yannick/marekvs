@@ -28,6 +28,15 @@ marekvs uses **chitchat** (Quickwit's SWIM-flavored gossip crate) over UDP
   (incarnation, bumped every boot), `pubsub_summary`, `has_patterns`, and a
   `last_alive` heartbeat stamp.
 
+Gossip runs on chitchat 0.14 pinned to wire protocol `V0` (byte-compatible with
+0.9, so a rolling upgrade does not split the cluster); `V1` (compressed digests)
+must not be enabled until every node runs a build that decodes it.
+
+Gossip is **not authenticated** (chitchat 0.14 offers only a cleartext
+`cluster_id` match); `MAREKVS_CLUSTER_SECRET` protects the replication mesh, not
+the gossip port. Restrict `:7946` with a network policy. See
+[Securing the mesh](../replication/#securing-the-mesh).
+
 **Node identity** is `NodeId: u16` = the StatefulSet pod ordinal, stable across
 restarts. The PVC keeps the data, so most "crashes" resolve by cursor resume,
 not re-replication. The epoch disambiguates a restarted incarnation from a stale
@@ -105,11 +114,16 @@ Tailing ── lag < 1000 ops ──► Synced
   churn. Previous owners that drop out of `owners(pid)` demote those partitions
   to cold.
 
+Chunks are cut at 256 records **or** 1 MiB, whichever comes first (a single
+larger record ships alone, fragmented). Each `BootstrapReq` is served by its own
+task, at most `MAREKVS_BOOTSTRAP_MAX_STREAMS` (4) at a time, so a long stream
+never occupies the anti-entropy lane. A stream is pinned to one bulk connection
+and ends in `BootstrapDone` only if every chunk was queued on it; any failure or
+reconnect abandons it without `Done` and the joiner re-requests.
+
 ```note
-The `64 MiB/s` rate cap and `8`-concurrent-stream limit above are the design
-targets; the current bootstrap streams **256 ops/chunk, sequentially** — the
-rate cap and stream parallelism are not yet implemented (see the
-[defaults table](../consistency/#defaults-table)).
+The `64 MiB/s` rate cap is applied per stream (`MAREKVS_BOOTSTRAP_RATE_MB`); the
+`8`-stream figure above is the design target, the default limit is 4.
 ```
 
 ### Joining from a backup (seed mode)
@@ -170,8 +184,8 @@ These are signals, not stoppage:
 - gauges `marekvs_underreplicated_partitions`, `marekvs_effective_rf_min`;
 - `INFO replication` → `cluster_degraded:1`;
 - readiness stays green (degraded ≠ down);
-- a PodDisruptionBudget with `minAvailable: 3` blocks *voluntary* evictions
-  below the floor.
+- a PodDisruptionBudget with `maxUnavailable: 1` allows only one *voluntary*
+  eviction at a time.
 
 ## Membership-view divergence
 
