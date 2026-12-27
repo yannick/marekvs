@@ -230,6 +230,19 @@ const OBJECT_ARGS: &[Arg] = &[
     },
 ];
 
+const MEMORY_ARGS: &[Arg] = &[
+    arg("subcommand", "string"),
+    Arg {
+        optional: true,
+        ..A_KEY
+    },
+    Arg {
+        token: Some("SAMPLES"),
+        optional: true,
+        ..arg("count", "integer")
+    },
+];
+
 const HASH_FIELDS: &[Arg] = &[
     Arg {
         token: Some("FIELDS"),
@@ -699,6 +712,8 @@ static TABLE: &[CommandDoc] = &[
         &[A_KEY, Arg { key_spec_index: Some(1), ..arg("destination", "key") }, Arg { optional: true, multiple: true, args: COPY_OPTS, ..arg("options", "oneof") }]),
     with_args(cmd("object", -2, CRO, 2, 2, 1, "Returns static object introspection compatibility information.", "2.2.3", "generic"),
         OBJECT_ARGS),
+    with_args(cmd("memory", -2, CRO, 2, 2, 1, "Returns the bytes stored for a key (MEMORY USAGE).", "4.0.0", "server"),
+        MEMORY_ARGS),
     with_args(cmd("touch", -2, CF, 1, -1, 1, "Returns the number of existing keys out of those specified.", "3.2.1", "generic"), ARGS_KEYS),
 
     // --- strings ---
@@ -1318,6 +1333,7 @@ mod tests {
         for name in [
             "copy",
             "object",
+            "memory",
             "hgetdel",
             "hexpire",
             "hpexpire",

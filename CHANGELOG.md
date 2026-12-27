@@ -8,6 +8,13 @@ New entries go under **Unreleased** in the same pull request as the change.
 
 ## Unreleased
 
+### Added
+
+- **`MEMORY USAGE key`** returns the exact bytes stored for a key (its records'
+  internal keys and values, before compression). It reads a snapshot, so a large
+  collection does not block other commands on its shard. `SAMPLES` is accepted
+  for compatibility and ignored.
+
 ## 0.7.0 — 2026-12-27
 
 marekvs can now follow a PostgreSQL database. `KEYS` and `SCAN` no longer list

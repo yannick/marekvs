@@ -49,6 +49,7 @@ until restart; the boot default is `MAREKVS_READ_PROFILING`).
 | `RENAME` `RENAMENX` | Rename keys. |
 | `COPY` | Copy a key within DB 0; supports `REPLACE` and accepts `DB 0`. |
 | `OBJECT` | Compatibility introspection: `ENCODING`, `REFCOUNT`, `IDLETIME`, `FREQ`, `HELP`. |
+| `MEMORY USAGE` | Bytes stored for a key: the internal keys and values of all its records, before compression, including deleted elements that compaction has not removed yet. Always exact; `SAMPLES` is accepted and ignored. Read from a snapshot, so a large collection does not block other commands. Nil when the key does not exist. |
 | `EXPIREMEMBER` `EXPIREMEMBERAT` `PEXPIREMEMBERAT` | KeyDB-style per-member TTL. |
 | `TTL key member` | Per-member TTL read (KeyDB extension). |
 

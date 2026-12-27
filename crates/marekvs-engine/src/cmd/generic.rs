@@ -878,6 +878,54 @@ pub async fn copy(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     Reply::Int(1)
 }
 
+/// MEMORY USAGE key [SAMPLES count] | MEMORY HELP. The size is the bytes of
+/// every record stored for the key, read from a snapshot without blocking its
+/// shard and always exact: SAMPLES is accepted for compatibility and ignored.
+pub async fn memory(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
+    if args.len() < 2 {
+        return Reply::wrong_args("memory");
+    }
+    let sub = String::from_utf8_lossy(&args[1]).to_ascii_uppercase();
+    match sub.as_str() {
+        "HELP" => Reply::Array(vec![
+            Reply::bulk_str("MEMORY <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"),
+            Reply::bulk_str("USAGE <key> [SAMPLES <count>]"),
+            Reply::bulk_str(
+                "    Return the bytes stored for a key: its records' internal keys and",
+            ),
+            Reply::bulk_str("    values before compression. Always exact; SAMPLES is ignored."),
+            Reply::bulk_str("HELP"),
+        ]),
+        "USAGE" => {
+            match args.len() {
+                3 => {}
+                5 if args[3].eq_ignore_ascii_case(b"SAMPLES") => {
+                    if std::str::from_utf8(&args[4])
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .is_none()
+                    {
+                        return Reply::err("ERR value is not an integer or out of range");
+                    }
+                }
+                4 | 5 => return Reply::err("ERR syntax error"),
+                _ => return Reply::wrong_args("memory|usage"),
+            }
+            let key = args[2].clone();
+            engine.ensure_local(&key).await;
+            match crate::store::read_view::key_usage(&engine.store, key).await {
+                Ok(Some(bytes)) => Reply::Int(bytes as i64),
+                Ok(None) => Reply::Null,
+                Err(e) => scan_incomplete_reply(&e),
+            }
+        }
+        _ => Reply::err(format!(
+            "ERR unknown subcommand '{}'. Try MEMORY HELP.",
+            String::from_utf8_lossy(&args[1])
+        )),
+    }
+}
+
 pub async fn object(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     if args.len() < 2 {
         return Reply::wrong_args("object");
