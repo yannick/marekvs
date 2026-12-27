@@ -76,6 +76,20 @@ async fn resolve(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
     anyhow::bail!("cannot resolve advertise host {host}: {last_err:?}")
 }
 
+struct ReplPeers(Arc<ReplEngine>);
+
+impl marekvs_pg::Peers for ReplPeers {
+    fn ring_seq(&self) -> u64 {
+        self.0.ring_seq()
+    }
+    fn replicated_through(&self, seq: u64) -> bool {
+        self.0.replicated_through(seq)
+    }
+    fn connected_peers(&self) -> Vec<marekvs_core::NodeId> {
+        self.0.connected_peers()
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     // Backup staging: TMPDIR is set here, before the runtime's worker threads
     // exist, because `set_var` is only sound while no other thread can read
@@ -115,6 +129,11 @@ async fn run(scratch: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     let resp_addr: SocketAddr = env_or("MAREKVS_RESP_ADDR", "0.0.0.0:6379").parse()?;
     let mesh_addr: SocketAddr = env_or("MAREKVS_MESH_ADDR", "0.0.0.0:7373").parse()?;
     let gossip_addr: SocketAddr = env_or("MAREKVS_GOSSIP_ADDR", "0.0.0.0:7946").parse()?;
+    // A bad file stops the start: keys it names would otherwise be writable.
+    let pg_sources = match std::env::var_os("MAREKVS_PG_CONFIG") {
+        Some(path) if !path.is_empty() => marekvs_pg::config::load(path.as_ref())?,
+        _ => Vec::new(),
+    };
     let metrics_addr: SocketAddr = env_or("MAREKVS_METRICS_ADDR", "0.0.0.0:9121").parse()?;
     let advertise_ip = env_or("MAREKVS_ADVERTISE_IP", "127.0.0.1");
     let env_seeds: Vec<String> = env_or("MAREKVS_SEEDS", "")
@@ -431,6 +450,15 @@ async fn run(scratch: Option<std::path::PathBuf>) -> anyhow::Result<()> {
             }
         }
     }
+
+    // PostgreSQL sources (crates/marekvs-pg). Also started without a config:
+    // the keys other nodes replicate are read-only here too.
+    marekvs_pg::PgMirror::start(
+        engine.clone(),
+        cluster.clone(),
+        Arc::new(ReplPeers(repl.clone())),
+        pg_sources,
+    );
 
     // Graceful drain on SIGTERM: enter Leaving (gossiped; peers stop
     // targeting us), then hold until the replication ring is fully shipped —

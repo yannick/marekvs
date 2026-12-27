@@ -96,6 +96,17 @@ pub(crate) fn write_map_node(
     val: &JVal,
     observed: &[Dot],
 ) {
+    let (ik, rec) = map_record(ctx, key, path, val, observed);
+    write_merged(ctx, &ik, &rec);
+}
+
+fn map_record(
+    ctx: &ShardCtx,
+    key: &[u8],
+    path: &[u8],
+    val: &JVal,
+    observed: &[Dot],
+) -> (Vec<u8>, Vec<u8>) {
     let rec = element_set(
         RecordType::HashField,
         ctx.hlc.now(),
@@ -103,7 +114,25 @@ pub(crate) fn write_map_node(
         &val.encode(),
         observed,
     );
-    write_merged(ctx, &ikey::json_node_key(key, path), &rec);
+    (ikey::json_node_key(key, path), rec)
+}
+
+/// The records of a whole document written over nothing, for
+/// [`store::write_merged_batch`].
+pub(crate) fn doc_records(
+    ctx: &ShardCtx,
+    key: &[u8],
+    value: &serde_json::Value,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = vec![map_record(ctx, key, &[], &jval_of(value), &[])];
+    let mut fresh = || fresh_eid(ctx);
+    for rec in decompose_children_at(&[], value, &mut fresh) {
+        out.push(match rec {
+            JsonRecord::Map { path, val } => map_record(ctx, key, &path, &val, &[]),
+            JsonRecord::Arr { path, elem } => arr_record(ctx, key, &path, &elem),
+        });
+    }
+    out
 }
 
 /// Observed-remove a map-entry node.
@@ -114,9 +143,14 @@ pub(crate) fn remove_map_node(ctx: &ShardCtx, key: &[u8], path: &[u8], observed:
 
 /// Write/overwrite an array-element (kind B) node.
 pub(crate) fn write_arr_node(ctx: &ShardCtx, key: &[u8], path: &[u8], elem: &ArrElem) {
+    let (ik, rec) = arr_record(ctx, key, path, elem);
+    write_merged(ctx, &ik, &rec);
+}
+
+fn arr_record(ctx: &ShardCtx, key: &[u8], path: &[u8], elem: &ArrElem) -> (Vec<u8>, Vec<u8>) {
     let rec =
         Envelope::new(RecordType::List, ctx.hlc.now(), ctx.node_id).encode_with(&elem.encode());
-    write_merged(ctx, &ikey::json_node_key(key, path), &rec);
+    (ikey::json_node_key(key, path), rec)
 }
 
 /// Tombstone an array-element node. The payload (left anchor) is preserved —

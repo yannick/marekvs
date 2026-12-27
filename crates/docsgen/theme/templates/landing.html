@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{title}}</title>
-<meta name="description" content="MareKVS combines SSD-backed storage with JSON and Protobuf CRDTs, Redis-compatible clients, partition-safe distributed budgets, and online backups to object storage.">
+<meta name="description" content="MareKVS combines SSD-backed storage with JSON and Protobuf CRDTs, Redis-compatible clients, partition-safe distributed budgets, PostgreSQL replication, and online backups to object storage.">
 <link rel="icon" type="image/svg+xml" href="{{base}}/assets/brand/favicon.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -72,6 +72,7 @@
           <span class="chip">JSON CRDTs</span>
           <span class="chip">Protobuf CRDTs</span>
           <span class="chip">Escrow budgets</span>
+          <span class="chip">PostgreSQL replication</span>
           <span class="chip">Object-store backups</span>
           <span class="chip">Redis protocol</span>
         </div>
@@ -150,10 +151,52 @@
     </div>
   </section>
 
-  <!-- OPERATIONS -->
-  <section class="band alt" id="operations">
+  <!-- POSTGRESQL -->
+  <section class="band alt" id="postgresql">
     <div class="section-head">
-      <span class="sec-num">02</span><h2>Built to run in production</h2><div class="rule"></div>
+      <span class="sec-num">02</span><h2>Serve your PostgreSQL data from every node</h2><div class="rule"></div>
+    </div>
+    <p class="band-lede">New in 0.7.0: MareKVS follows your PostgreSQL database.
+    Name the tables, columns and rows you want. It copies them, then streams
+    every change, so your applications read them with any Redis client. No
+    cache invalidation code, no triggers, no extension.</p>
+    <div class="quick-grid">
+      <div class="card quick-card">
+        <span class="label">postgres.toml</span>
+<pre class="ascii"><code>[[source]]
+name = "shop"
+host = "db.example.com"
+user = "marekvs"
+database = "shop"
+password_env = "SHOP_PG_PASSWORD"
+
+[[source.table]]
+table = "customers"
+columns = ["id", "name", "country"]
+where = "id > 1000"
+key = "customer:{id}"</code></pre>
+      </div>
+      <div class="card quick-card">
+        <span class="label">Then, from any node</span>
+<pre class="ascii"><code>redis-cli HGET customer:1001 country
+"CH"</code></pre>
+        <ul class="quick-list">
+          <li>Columns and rows you leave out never leave PostgreSQL</li>
+          <li>Rows become hashes or typed JSON documents</li>
+          <li>Replicated keys are read-only, so they cannot drift</li>
+          <li>Another node takes over when the streaming one fails</li>
+          <li>PostgreSQL 17 or newer, tested on 17, 18 and 19</li>
+        </ul>
+        <a class="btn btn-primary" href="{{base}}/docs/postgresql-setup/">Set it up →</a>
+        <a class="btn btn-ghost" href="{{base}}/docs/postgresql/">Reference</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- OPERATIONS -->
+  <section class="band" id="operations">
+    <div class="section-head">
+      <span class="sec-num">03</span><h2>Built to run in production</h2><div class="rule"></div>
     </div>
     <p class="band-lede">Back up while serving, start a replacement node from
     a backup instead of a full copy, and get disk back after a scale-out.
@@ -212,9 +255,9 @@
   </section>
 
   <!-- DOCUMENT REVIEW -->
-  <section class="band" id="document-review">
+  <section class="band alt" id="document-review">
     <div class="section-head">
-      <span class="sec-num">03</span><h2>Review document changes before applying them</h2><div class="rule"></div>
+      <span class="sec-num">04</span><h2>Review document changes before applying them</h2><div class="rule"></div>
     </div>
     <p class="band-lede">The experimental <code>DIFF.*</code> extension turns
     structured document versions into suggestions you can review individually,
@@ -244,9 +287,9 @@
   </section>
 
   <!-- GUARANTEES -->
-  <section class="band alt">
+  <section class="band">
     <div class="section-head">
-      <span class="sec-num">04</span><h2>Consistency guarantees</h2><div class="rule"></div>
+      <span class="sec-num">05</span><h2>Consistency guarantees</h2><div class="rule"></div>
     </div>
     <p class="band-lede">MareKVS accepts reads and writes during network partitions.
     Replicas are eventually consistent; clients on different nodes may read different
@@ -273,9 +316,9 @@
   </section>
 
   <!-- ARCHITECTURE -->
-  <section class="band">
+  <section class="band alt">
     <div class="section-head">
-      <span class="sec-num">05</span><h2>Cluster architecture</h2><div class="rule"></div>
+      <span class="sec-num">06</span><h2>Cluster architecture</h2><div class="rule"></div>
     </div>
     <div class="card diagram-card">
 <pre class="ascii"><code>          Redis clients (redis-cli, any RESP driver)
@@ -297,9 +340,9 @@
   </section>
 
   <!-- PERFORMANCE -->
-  <section class="band alt">
+  <section class="band">
     <div class="section-head">
-      <span class="sec-num">06</span><h2>Performance targets and measurements</h2><div class="rule"></div>
+      <span class="sec-num">07</span><h2>Performance targets and measurements</h2><div class="rule"></div>
     </div>
     <div class="stat-row">
       <div class="stat card"><div class="stat-num">~100µs</div><div class="stat-lbl">GET p50 target</div></div>
@@ -317,9 +360,9 @@
   </section>
 
   <!-- QUICKSTART -->
-  <section class="band">
+  <section class="band alt">
     <div class="section-head">
-      <span class="sec-num">07</span><h2>Run a local node</h2><div class="rule"></div>
+      <span class="sec-num">08</span><h2>Run a local node</h2><div class="rule"></div>
     </div>
     <div class="quick-grid">
       <div class="card quick-card">

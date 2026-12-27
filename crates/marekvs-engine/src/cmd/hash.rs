@@ -195,7 +195,7 @@ fn restamp_field_ttl(ctx: &ShardCtx, key: &[u8], field: &[u8], deadline: u64) ->
     true
 }
 
-fn remove_field(ctx: &ShardCtx, key: &[u8], field: &[u8], del: u64) -> bool {
+pub(crate) fn remove_field(ctx: &ShardCtx, key: &[u8], field: &[u8], del: u64) -> bool {
     let ik = ikey::hash_field_key(key, field);
     let Some(v) = get_raw(ctx, &ik) else {
         return false;

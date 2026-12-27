@@ -111,7 +111,12 @@ async fn tombstone_sys_string(engine: &Arc<Engine>, syskey: Vec<u8>) -> bool {
         .await
 }
 
-async fn hset_sys(engine: &Arc<Engine>, syskey: Vec<u8>, field: Vec<u8>, value: Vec<u8>) {
+pub(crate) async fn hset_sys(
+    engine: &Arc<Engine>,
+    syskey: Vec<u8>,
+    field: Vec<u8>,
+    value: Vec<u8>,
+) {
     engine.ensure_local(&syskey).await; // adds must observe existing dots
     let k = syskey.clone();
     engine
@@ -148,7 +153,7 @@ async fn hdel_sys(engine: &Arc<Engine>, syskey: Vec<u8>, field: Vec<u8>) -> bool
         .await
 }
 
-async fn hgetall_sys(engine: &Arc<Engine>, syskey: Vec<u8>) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub(crate) async fn hgetall_sys(engine: &Arc<Engine>, syskey: Vec<u8>) -> Vec<(Vec<u8>, Vec<u8>)> {
     hgetall_sys_traced(engine, syskey).await.0
 }
 

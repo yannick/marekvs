@@ -26,10 +26,11 @@ nodes can briefly observe different values. See [Consistency](../consistency/).
 | `QUIT` `RESET` | Close / reset the connection state. |
 | `SELECT` | Accepted (single logical keyspace). |
 | `CLIENT` `COMMAND` `CONFIG` `INFO` `DBSIZE` | Introspection / runtime config. |
-| `FLUSHALL` `FLUSHDB` | Clear data. |
+| `FLUSHALL` `FLUSHDB` | Clear data. Keys replicated from PostgreSQL follow their source's [`on_flush`](../postgresql/#flushall-and-flushdb) and stay by default. |
 | `TIME` | Server time. |
 | `REPLICAOF` / `SLAVEOF` | Follow a real Redis master (live migration). |
 | `SHUTDOWN` `DEBUG` | Lifecycle / debug helpers. `DEBUG RECLAIM STATUS\|RUN\|RANGE lo hi\|ALL [FORCE]` drives this node's disk-reclaim worker — see [Disk reclaim](../disk-reclaim/). `DEBUG PERFCTX key [key ...]` reads the named string keys once on their shard and replies with ondaDB's read-path counters for that one read. `DEBUG READPROFILE [GET\|RESET\|ON\|OFF\|SAMPLE seconds]` reads or controls node-wide read profiling — see [Performance](../performance/#read-profiling). |
+| `PG.STATUS` `PG.PLAN` `PG.RESYNC` `PG.DROP` | marekvs extension: follow a PostgreSQL database — see [PostgreSQL replication](../postgresql/). |
 | `BACKUP` | marekvs extension: start (`BACKUP [FULL]`), inspect (`STATUS`, `LIST`) or `ABORT` this node's online backup — see [Backup & restore](../backup/). |
 | `CLUSTER INFO/MYID/KEYSLOT/SLOTS/SHARDS/NODES` | Read-only topology for cluster-aware client routing. See [Cluster protocol](../cluster-protocol/). |
 

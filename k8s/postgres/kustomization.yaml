@@ -1,0 +1,13 @@
+# marekvs following a PostgreSQL database (docs/postgresql.md). To use it,
+# uncomment `components` in ../kustomization.yaml, or list this directory under
+# `components` in your own overlay.
+# Create the password first, it does not belong in git:
+#   kubectl create secret generic marekvs-postgres --from-literal=password=...
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+configMapGenerator:
+  - name: marekvs-postgres
+    files:
+      - postgres.toml
+patches:
+  - path: statefulset-patch.yaml

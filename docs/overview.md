@@ -29,6 +29,9 @@ during network partitions and provides eventual consistency.
   writes according to each data type’s semantics.
 - **Demand-driven replication:** a node that reads a remote key caches it and
   subscribes to updates.
+- **PostgreSQL replication:** follow chosen tables, columns and rows of a
+  PostgreSQL database, and read them as hashes or JSON documents. See the
+  [setup guide](../postgresql-setup/).
 - **Backup and restore:** each node backs up to S3 or a filesystem while it
   serves, and a whole cluster can be restored from those backups. See
   [Backup & restore](../backup/).

@@ -462,6 +462,11 @@ pub async fn info(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             .unwrap_or_else(|| "cluster_enabled:0\r\n".to_string());
         out.push_str(&format!("# Cluster\r\n{cluster}\r\n"));
     }
+    if want("postgres") {
+        if let Some(ctl) = engine.mirror.ctl() {
+            out.push_str(&format!("# Postgres\r\n{}\r\n", ctl.info()));
+        }
+    }
     if want("backup") {
         out.push_str(&backup_info(engine));
     }
@@ -643,6 +648,9 @@ pub async fn dbsize(engine: &Arc<Engine>) -> Reply {
 }
 
 pub async fn flushall(engine: &Arc<Engine>) -> Reply {
+    // Mirrored keys belong to their source: the walk below leaves them alone
+    // and the source's `on_flush` decides (crate::mirror).
+    let rules = engine.mirror.rules();
     // Tombstone every visible key (replicates like any delete).
     // Deletions must run on each key's own shard.
     let walked = crate::store::read_view::walk_keyspace(
@@ -670,6 +678,9 @@ pub async fn flushall(engine: &Arc<Engine>) -> Reply {
         Err(e) => return crate::cmd::generic::scan_incomplete_reply(&e),
     };
     for key in keys {
+        if crate::mirror::rule_for(&rules, &key).is_some() {
+            continue;
+        }
         let k = key.clone();
         engine
             .store
@@ -677,6 +688,19 @@ pub async fn flushall(engine: &Arc<Engine>) -> Reply {
                 crate::cmd::generic::del_key(ctx, &k);
             })
             .await;
+    }
+    let mut hit: Vec<(String, crate::mirror::OnFlush)> = Vec::new();
+    for r in rules.iter() {
+        if r.on_flush != crate::mirror::OnFlush::Skip && !hit.iter().any(|(s, _)| *s == r.source) {
+            hit.push((r.source.clone(), r.on_flush));
+        }
+    }
+    if let Some(ctl) = engine.mirror.ctl().filter(|_| !hit.is_empty()) {
+        if let Err(e) = ctl.flushed(hit).await {
+            return Reply::err(format!(
+                "ERR other keys were flushed, but the PostgreSQL-replicated ones were not: {e}"
+            ));
+        }
     }
     Reply::ok()
 }

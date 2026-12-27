@@ -79,6 +79,9 @@ async fn dispatch_inner(
         if let Err(reply) = diff::keys::guard_command(name, &args) {
             return reply;
         }
+        if let Err(reply) = engine.mirror.check_write(name, &args) {
+            return reply;
+        }
     }
     // Write-stop guards: refuse client writes cleanly rather than let the
     // storage engine fail or block in a way the client cannot read.
@@ -143,6 +146,12 @@ async fn dispatch_inner(
         "FLUSHALL" | "FLUSHDB" => server::flushall(engine).await,
         "TIME" => server::time(),
         "REPLICAOF" | "SLAVEOF" => server::replicaof(engine, &args),
+        "PG.STATUS" | "PG.PLAN" | "PG.RESYNC" | "PG.DROP" => match engine.mirror.ctl() {
+            Some(ctl) => ctl.command(args).await,
+            None => Reply::err(
+                "ERR PostgreSQL replication is not configured on this node (MAREKVS_PG_CONFIG)",
+            ),
+        },
         "SHUTDOWN" => {
             sess.should_close = true;
             // `process::exit` runs no destructors, so `Store::drop` — and with

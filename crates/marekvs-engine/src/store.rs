@@ -1532,6 +1532,52 @@ pub fn put_many_lww(ctx: &ShardCtx, items: &[(Vec<u8>, Vec<u8>)]) {
     }
 }
 
+/// [`write_merged`] for several records with DISTINCT internal keys, in one
+/// ondadb transaction: all of them land or none does. Not for set members,
+/// whose pop cursor needs [`write_merged`]. Returns how many records changed.
+pub fn write_merged_batch(ctx: &ShardCtx, items: &[(Vec<u8>, Vec<u8>)]) -> usize {
+    if fault::writes_fenced() {
+        return 0;
+    }
+    let mut txn = ctx.db.begin();
+    let mut changed = 0;
+    for (ikey, incoming) in items {
+        let put = with_raw(ctx, ikey, |local| {
+            let outcome;
+            let winner = match local {
+                None => &incoming[..],
+                Some(local) => {
+                    outcome = merge_values(local, incoming);
+                    if matches!(outcome, MergeOutcome::KeepLocal) {
+                        return Ok(false);
+                    }
+                    resolve(local, incoming, &outcome)
+                }
+            };
+            txn.put(&ctx.data, ikey, winner, onda_ttl_for_keyed(ikey, winner))
+                .map(|()| true)
+        });
+        match put {
+            Ok(Ok(c)) => changed += usize::from(c),
+            Ok(Err(e)) => {
+                fault::record_write_error("batched put", &e);
+                return 0;
+            }
+            Err(e) => {
+                fault::record_kind("read", "merged batch", &anyhow::Error::from(e));
+                return 0;
+            }
+        }
+    }
+    if changed > 0 {
+        if let Err(e) = txn.commit() {
+            fault::record_write_error("batched commit", &e);
+            return 0;
+        }
+    }
+    changed
+}
+
 /// Merge `incoming` into whatever is stored under `ikey`.
 /// Returns true when the stored bytes changed. A storage error, on the read
 /// or the write, is recorded in the current fault scope ([`fault`]) and
@@ -1841,8 +1887,18 @@ pub fn key_type(ctx: &ShardCtx, userkey: &[u8]) -> Option<u8> {
     None
 }
 
-fn collection_nonempty(ctx: &ShardCtx, ctype: u8, userkey: &[u8], del_hlc: u64) -> bool {
-    let tag = match ctype {
+/// What makes a collection with a live head exist.
+enum Existence {
+    /// The head alone.
+    Head,
+    /// At least one visible record with this tag.
+    Element(Tag),
+    /// Unknown type: treated as absent.
+    Never,
+}
+
+fn existence(ctype: u8) -> Existence {
+    Existence::Element(match ctype {
         head::CTYPE_HASH => Tag::HashField,
         head::CTYPE_SET => Tag::SetMember,
         head::CTYPE_ZSET => Tag::ZsetMember,
@@ -1853,11 +1909,19 @@ fn collection_nonempty(ctx: &ShardCtx, ctype: u8, userkey: &[u8], del_hlc: u64) 
         head::CTYPE_JSON => Tag::Json,
         // A budget exists as long as its head is live — escrow slots and
         // tokens are ledger records, not membership (design/13).
-        head::CTYPE_BUDGET => return true,
+        head::CTYPE_BUDGET => return Existence::Head,
         // A proto value is HEAD-ONLY (design/17): the message lives in the
         // head tail, so a live head IS the value.
-        head::CTYPE_PROTO => return true,
-        _ => return false,
+        head::CTYPE_PROTO => return Existence::Head,
+        _ => return Existence::Never,
+    })
+}
+
+fn collection_nonempty(ctx: &ShardCtx, ctype: u8, userkey: &[u8], del_hlc: u64) -> bool {
+    let tag = match existence(ctype) {
+        Existence::Head => return true,
+        Existence::Never => return false,
+        Existence::Element(tag) => tag,
     };
     let now = now_ms();
     let mut found = false;

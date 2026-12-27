@@ -699,6 +699,9 @@ struct PeerFlow {
     inflight_bytes: usize,
     stalled_since: Option<Instant>,
     stall_warned: bool,
+    /// The connection died with sends unacknowledged: they may be lost, until
+    /// the peer's ResumeFrom replaces this flow.
+    unsure: bool,
 }
 
 impl PeerFlow {
@@ -710,11 +713,17 @@ impl PeerFlow {
             inflight_bytes: 0,
             stalled_since: None,
             stall_warned: false,
+            unsure: false,
         }
     }
 
     fn window_full(&self, window: usize) -> bool {
         self.inflight_bytes >= window
+    }
+
+    /// Everything this peer should get up to `seq` has been applied by it.
+    fn delivered(&self, seq: u64) -> bool {
+        self.acked >= seq || (self.sent >= seq && self.inflight.is_empty() && !self.unsure)
     }
 
     fn on_send(&mut self, last_seq: u64, bytes: usize) {
@@ -745,6 +754,7 @@ impl PeerFlow {
     /// Connection died: nothing previously queued can be acked anymore. The
     /// cursor stays — the peer's ResumeFrom on reconnect is authoritative.
     fn clear_inflight(&mut self) {
+        self.unsure |= !self.inflight.is_empty();
         self.inflight.clear();
         self.inflight_bytes = 0;
         self.stalled_since = None;
@@ -768,6 +778,9 @@ pub struct ReplEngine {
     /// Per-peer flow state into OUR ring (cursor + unacked send window;
     /// reset by ResumeFrom).
     flows: Mutex<HashMap<NodeId, PeerFlow>>,
+    /// When a peer last skipped ring entries, so that only anti-entropy brings
+    /// them (see `replicated_through`).
+    last_ring_gap: Mutex<Option<Instant>>,
     /// Join gate: bootstrap/rejoin completion tracking (design/06 §Join).
     gate: Mutex<JoinGate>,
     /// gc_grace pull-only rejoin state (Tier-1 #3).
@@ -1010,6 +1023,7 @@ impl ReplEngine {
             pending: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(1),
             flows: Mutex::new(HashMap::new()),
+            last_ring_gap: Mutex::new(None),
             gate: Mutex::new(JoinGate {
                 resume_pids,
                 ..JoinGate::default()
@@ -1485,7 +1499,7 @@ impl ReplEngine {
             }
         }
         for pid in future.iter().copied() {
-            let (skip, resume, attempts) = {
+            let (skip, resume, requested, attempts) = {
                 let now = Instant::now();
                 let g = self.gate.lock();
                 // Done pids are never re-requested: nothing empties a
@@ -1514,7 +1528,12 @@ impl ReplEngine {
                     // (emptied) and then streamed.
                     || self.seed_holds(pid);
                 let next_attempts = if entry.is_some() { attempts + 1 } else { 0 };
-                (skip, g.resume_pids.contains(&pid), next_attempts)
+                (
+                    skip,
+                    g.resume_pids.contains(&pid),
+                    entry.is_some(),
+                    next_attempts,
+                )
             };
             if skip {
                 continue;
@@ -1551,7 +1570,10 @@ impl ReplEngine {
             // A returning member does NOT bootstrap its empty partitions
             // (they were empty when it left; AE heals any drift). Only fresh
             // nodes pull empty partitions, and only interrupted joins resume.
-            if (empty && !self.returning_member) || resume {
+            // A request the donor refused or lost stays open even when writes
+            // have since landed in the partition: they are not its history,
+            // and nothing else would clear the pending entry.
+            if (empty && !self.returning_member) || resume || requested {
                 self.gate
                     .lock()
                     .bootstrap_pending
@@ -2185,7 +2207,11 @@ impl ReplEngine {
             // flight to a slow peer: stall THIS lane only, others unaffected.
             let cursor = {
                 let mut flows = self.flows.lock();
-                let flow = flows.entry(peer).or_insert_with(|| PeerFlow::at(last));
+                let flow = flows.entry(peer).or_insert_with(|| {
+                    // Older entries are not re-sent on this path.
+                    *self.last_ring_gap.lock() = Some(Instant::now());
+                    PeerFlow::at(last)
+                });
                 if flow.window_full(window) {
                     // Count every skipped pass: trickling acks reset the
                     // stall clock below, so a duration-gated counter would
@@ -2216,6 +2242,7 @@ impl ReplEngine {
             let (entries, gap) = self.ring.read_after(cursor, BATCH_MAX_OPS);
             if gap {
                 tracing::warn!(peer, cursor, "ring gap for peer; relying on anti-entropy");
+                *self.last_ring_gap.lock() = Some(Instant::now());
                 if entries.is_empty() {
                     // The whole stretch after the cursor is gone (e.g. the
                     // ring restarted far above it after a restore raised
@@ -2353,6 +2380,53 @@ impl ReplEngine {
             })
             .max()
             .unwrap_or(0)
+    }
+
+    /// Newest replication-ring sequence number. Every write committed on this
+    /// node before the call has a number at or below it.
+    pub fn ring_seq(&self) -> u64 {
+        self.ring.last_seq()
+    }
+
+    /// Peers with a live mesh connection.
+    pub fn connected_peers(&self) -> Vec<NodeId> {
+        self.mesh.connected_peers()
+    }
+
+    /// Whether everything up to ring sequence `seq` is also held by another
+    /// home replica, so an external source may forget it. Conservative: every
+    /// connected peer must have acknowledged that stretch, and every partition
+    /// with another home must have one connected. Writes a peer missed because
+    /// the ring overran reach it by anti-entropy, whose published bound is
+    /// 15 s; nothing is confirmed for twice that after a gap.
+    pub fn replicated_through(&self, seq: u64) -> bool {
+        const GAP_HOLD: Duration = Duration::from_secs(30);
+        if self
+            .last_ring_gap
+            .lock()
+            .is_some_and(|at| at.elapsed() < GAP_HOLD)
+        {
+            return false;
+        }
+        let peers = self.mesh.connected_peers();
+        {
+            let flows = self.flows.lock();
+            if !peers
+                .iter()
+                .all(|p| flows.get(p).is_some_and(|f| f.delivered(seq)))
+            {
+                return false;
+            }
+        }
+        let view = self.cluster.view();
+        (0..marekvs_core::PARTITIONS).all(|pid| {
+            let owners = view.owners(pid, self.cluster.replicas_n);
+            let mut others = owners
+                .iter()
+                .filter(|o| **o != self.store.node_id)
+                .peekable();
+            others.peek().is_none() || others.any(|o| peers.contains(o))
+        })
     }
 
     fn spawn_ae(self: Arc<Self>) {
@@ -3681,6 +3755,24 @@ mod flow_tests {
     use super::PeerFlow;
 
     #[test]
+    fn delivered_needs_an_ack_or_an_empty_window() {
+        let mut f = PeerFlow::at(10);
+        assert!(f.delivered(10) && !f.delivered(11));
+        f.on_send(12, 100);
+        assert!(!f.delivered(12), "sent is not applied");
+        f.on_ack(12);
+        assert!(f.delivered(12));
+        // Entries the peer does not own advance the cursor without a send.
+        f.sent = 20;
+        assert!(f.delivered(20));
+        f.on_send(25, 100);
+        assert!(!f.delivered(20), "something is still under way");
+        f.clear_inflight();
+        assert!(!f.delivered(20), "lost with the connection, perhaps");
+        assert!(PeerFlow::at(25).delivered(20), "the peer resumed after it");
+    }
+
+    #[test]
     fn send_then_ack_drains_window() {
         let mut f = PeerFlow::at(10);
         f.on_send(20, 1000);
@@ -4596,6 +4688,42 @@ mod bootstrap_stream_tests {
                 "BootstrapDone sent after a lost chunk"
             );
         }
+    }
+
+    /// A donor refuses while it is joining itself. Writes that reach the
+    /// partition before the retry must not cancel it, or the join gate would
+    /// wait for this partition forever.
+    #[tokio::test]
+    async fn an_open_request_is_repeated_after_writes_landed() {
+        let (_d, repl) = standalone().await;
+        assert!(repl.apply_op_from(record(b"k", 10), Some(2)).await);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !repl.cluster.future_owned_pids().contains(&PID) {
+            assert!(tokio::time::Instant::now() < deadline, "never an owner");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let member = |node| marekvs_cluster::Member {
+            node,
+            mesh_addr: addr,
+            gossip_addr: addr,
+            resp_addr: None,
+            generation: 0,
+            phase: NodePhase::Active,
+            zone: None,
+        };
+        let view = marekvs_cluster::View::with_tables(vec![member(2)], 1, 1);
+        let long_ago = Instant::now() - 5 * BOOTSTRAP_RETRY;
+        repl.gate
+            .lock()
+            .bootstrap_pending
+            .insert(PID, (long_ago, 0));
+        repl.request_bootstraps(&view).await;
+        assert_eq!(
+            repl.gate.lock().bootstrap_pending.get(&PID).map(|p| p.1),
+            Some(1),
+            "the request was not repeated"
+        );
     }
 
     /// The heavy lane task must never run a partition stream inline: serving

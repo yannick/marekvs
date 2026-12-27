@@ -27,7 +27,7 @@ pages = ["replication", "consistency", "membership"]
 
 [[section]]
 title = "Operations"
-pages = ["kubernetes", "operator", "backup", "disk-reclaim", "metrics", "build-deploy"]
+pages = ["kubernetes", "operator", "postgresql-setup", "postgresql", "backup", "disk-reclaim", "metrics", "build-deploy"]
 
 [[section]]
 title = "Reference"
@@ -35,4 +35,4 @@ pages = ["performance", "testing", "lua-scripting"]
 
 [[section]]
 title = "Releases"
-pages = ["changelog", "releases/0.6.0", "releases/0.5.0"]
+pages = ["changelog", "releases/0.7.0", "releases/0.6.0", "releases/0.5.0"]

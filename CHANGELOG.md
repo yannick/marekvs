@@ -8,7 +8,45 @@ New entries go under **Unreleased** in the same pull request as the change.
 
 ## Unreleased
 
-Nothing yet.
+## 0.7.0 — 2026-12-27
+
+marekvs can now follow a PostgreSQL database. `KEYS` and `SCAN` no longer list
+deleted keys, and a joining node can no longer get stuck. ondaDB 0.23.4 → 0.23.6,
+with no on-disk format change.
+[Full release notes](https://marekvs.com/docs/releases/0.7.0/).
+
+### Added
+
+- **PostgreSQL replication:** marekvs can follow PostgreSQL 17 or newer (19
+  recommended) through logical replication. A TOML file (`MAREKVS_PG_CONFIG`)
+  names the tables, columns, row filters and key templates; rows become hashes
+  or JSON documents. marekvs creates the publication and slot, copies the rows,
+  and streams changes; one node does so per source, and another takes over when
+  it fails. Replicated keys are read-only for clients, and `on_flush` decides
+  whether `FLUSHALL` skips, clears or drops them. New commands `PG.STATUS`,
+  `PG.PLAN`, `PG.RESYNC` and `PG.DROP`, an `INFO postgres` section and
+  `marekvs_pg_*` metrics.
+  [Setup guide](https://marekvs.com/docs/postgresql-setup/) and
+  [reference](https://marekvs.com/docs/postgresql/).
+
+### Changed
+
+- **Dependencies:** ondaDB 0.23.4 → 0.23.6, with no on-disk format change.
+  0.23.5 sizes the read that opens an object-store table by the table's own
+  size class, so small tables no longer read as much as the largest one. 0.23.6
+  only changes directory fsyncs on Windows.
+
+### Fixed
+
+- **`KEYS`, `SCAN` and `RANDOMKEY` listed keys that no longer exist.** Hashes,
+  sets, lists, sorted sets, streams and JSON documents stayed in the list after
+  `DEL`, `FLUSHALL` or expiry, although `EXISTS` and `DBSIZE` were right. Each
+  key found is now checked, so `KEYS` over a large keyspace takes longer, and a
+  `SCAN` call may return fewer than `COUNT` keys before the end, as in Redis.
+- **A joining node could stay unready for good.** When a donor refused a
+  partition because it was still joining itself, and a write reached that
+  partition before the retry, the partition was never requested again and the
+  join never completed.
 
 ## 0.6.0 — 2026-12-09
 
