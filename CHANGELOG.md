@@ -8,7 +8,12 @@ New entries go under **Unreleased** in the same pull request as the change.
 
 ## Unreleased
 
-Nothing yet.
+### Changed
+
+- **Dependencies:** ondaDB 0.23.4 → 0.23.6, with no on-disk format change.
+  0.23.5 sizes the read that opens an object-store table by the table's own
+  size class, so small tables no longer read as much as the largest one. 0.23.6
+  only changes directory fsyncs on Windows.
 
 ## 0.6.0 — 2026-12-09
 
