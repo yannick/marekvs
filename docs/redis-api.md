@@ -33,6 +33,8 @@ nodes can briefly observe different values. See [Consistency](../consistency/).
 | `PG.STATUS` `PG.PLAN` `PG.RESYNC` `PG.DROP` | marekvs extension: follow a PostgreSQL database — see [PostgreSQL replication](../postgresql/). |
 | `BACKUP` | marekvs extension: start (`BACKUP [FULL]`), inspect (`STATUS`, `LIST`) or `ABORT` this node's online backup — see [Backup & restore](../backup/). |
 | `CLUSTER INFO/MYID/KEYSLOT/SLOTS/SHARDS/NODES` | Read-only topology for cluster-aware client routing. See [Cluster protocol](../cluster-protocol/). |
+| `CLUSTER MEMBERS` | marekvs extension: every member with `node`, `id`, `resp-addr` (nil if none), `gossip-port`, `generation`, `phase` (`joining`, `active` or `leaving`) and `myself`. |
+| `CLUSTER PARTITIONS` | marekvs extension: the owners of each of the 4096 partitions, indexed by partition id, primary first. A key's partition is `CLUSTER KEYSLOT` divided by 4. |
 
 A few settings are live-reconfigurable via `CONFIG SET`: `requirepass`,
 `lua-time-limit`, `loglevel`, and `read-profiling` (`yes`/`no`; per node,

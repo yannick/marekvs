@@ -14,6 +14,9 @@ New entries go under **Unreleased** in the same pull request as the change.
   internal keys and values, before compression). It reads a snapshot, so a large
   collection does not block other commands on its shard. `SAMPLES` is accepted
   for compatibility and ignored.
+- **`CLUSTER MEMBERS`** lists every member with its phase (joining, active,
+  leaving), and **`CLUSTER PARTITIONS`** the owners of every partition. Both
+  are marekvs extensions for monitoring tools.
 
 ## 0.7.0 — 2026-12-27
 

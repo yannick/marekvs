@@ -161,6 +161,49 @@ fn shards_reply(t: &Topology) -> Reply {
     Reply::Array(shards)
 }
 
+/// `CLUSTER MEMBERS` (marekvs extension): every member, including ones
+/// without a client address, with its phase. Redis' replies have no place
+/// for joining or leaving nodes.
+fn members_reply(t: &Topology) -> Reply {
+    Reply::Array(
+        t.nodes
+            .iter()
+            .map(|n| {
+                Reply::Map(vec![
+                    (Reply::bulk_str("node"), Reply::Int(n.id as i64)),
+                    (Reply::bulk_str("id"), Reply::bulk_str(node_hex_id(n.id))),
+                    (
+                        Reply::bulk_str("resp-addr"),
+                        n.resp_addr
+                            .map_or(Reply::Null, |a| Reply::bulk_str(a.to_string())),
+                    ),
+                    (
+                        Reply::bulk_str("gossip-port"),
+                        Reply::Int(n.gossip_port as i64),
+                    ),
+                    (
+                        Reply::bulk_str("generation"),
+                        Reply::Int(n.generation as i64),
+                    ),
+                    (Reply::bulk_str("phase"), Reply::bulk_str(n.state.clone())),
+                    (Reply::bulk_str("myself"), Reply::Bool(n.id == t.self_id)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// `CLUSTER PARTITIONS` (marekvs extension): the owners of every partition,
+/// indexed by partition id, primary first. Empty while unowned.
+fn partitions_reply(t: &Topology) -> Reply {
+    Reply::Array(
+        t.pid_owners
+            .iter()
+            .map(|owners| Reply::Array(owners.iter().map(|&o| Reply::Int(o as i64)).collect()))
+            .collect(),
+    )
+}
+
 pub fn cluster(engine: &Arc<Engine>, _sess: &mut Session, args: &[Vec<u8>]) -> Reply {
     let Some(sub) = args.get(1) else {
         return Reply::wrong_args("cluster");
@@ -183,6 +226,8 @@ pub fn cluster(engine: &Arc<Engine>, _sess: &mut Session, args: &[Vec<u8>]) -> R
         "SLOTS" => slots_reply(&t),
         "SHARDS" => shards_reply(&t),
         "NODES" => Reply::Bulk(nodes_text(&t).into_bytes()),
+        "MEMBERS" => members_reply(&t),
+        "PARTITIONS" => partitions_reply(&t),
         _ => Reply::err(format!(
             "ERR Unknown CLUSTER subcommand or wrong number of arguments for '{}'",
             String::from_utf8_lossy(&args[1])
@@ -233,6 +278,29 @@ mod tests {
     fn ranges_skip_ownerless_pids() {
         let r = slot_ranges(&[vec![0], vec![], vec![0]]);
         assert_eq!(r, vec![(0, 3, vec![0]), (8, 11, vec![0])]);
+    }
+
+    #[test]
+    fn members_and_partitions_cover_every_node_and_pid() {
+        let mut t = topo();
+        t.nodes[1].state = "joining".into();
+        t.nodes[1].resp_addr = None;
+        let Reply::Array(members) = members_reply(&t) else {
+            panic!()
+        };
+        assert_eq!(
+            members.len(),
+            2,
+            "a member without a client address is listed"
+        );
+        let Reply::Map(m) = &members[1] else { panic!() };
+        assert!(m.contains(&(Reply::bulk_str("phase"), Reply::bulk_str("joining"))));
+        assert!(m.contains(&(Reply::bulk_str("resp-addr"), Reply::Null)));
+        let Reply::Array(pids) = partitions_reply(&t) else {
+            panic!()
+        };
+        assert_eq!(pids.len(), 4);
+        assert_eq!(pids[2], Reply::Array(vec![Reply::Int(1), Reply::Int(0)]));
     }
 
     #[test]
