@@ -1485,7 +1485,7 @@ impl ReplEngine {
             }
         }
         for pid in future.iter().copied() {
-            let (skip, resume, attempts) = {
+            let (skip, resume, requested, attempts) = {
                 let now = Instant::now();
                 let g = self.gate.lock();
                 // Done pids are never re-requested: nothing empties a
@@ -1514,7 +1514,12 @@ impl ReplEngine {
                     // (emptied) and then streamed.
                     || self.seed_holds(pid);
                 let next_attempts = if entry.is_some() { attempts + 1 } else { 0 };
-                (skip, g.resume_pids.contains(&pid), next_attempts)
+                (
+                    skip,
+                    g.resume_pids.contains(&pid),
+                    entry.is_some(),
+                    next_attempts,
+                )
             };
             if skip {
                 continue;
@@ -1551,7 +1556,10 @@ impl ReplEngine {
             // A returning member does NOT bootstrap its empty partitions
             // (they were empty when it left; AE heals any drift). Only fresh
             // nodes pull empty partitions, and only interrupted joins resume.
-            if (empty && !self.returning_member) || resume {
+            // A request the donor refused or lost stays open even when writes
+            // have since landed in the partition: they are not its history,
+            // and nothing else would clear the pending entry.
+            if (empty && !self.returning_member) || resume || requested {
                 self.gate
                     .lock()
                     .bootstrap_pending
@@ -4596,6 +4604,42 @@ mod bootstrap_stream_tests {
                 "BootstrapDone sent after a lost chunk"
             );
         }
+    }
+
+    /// A donor refuses while it is joining itself. Writes that reach the
+    /// partition before the retry must not cancel it, or the join gate would
+    /// wait for this partition forever.
+    #[tokio::test]
+    async fn an_open_request_is_repeated_after_writes_landed() {
+        let (_d, repl) = standalone().await;
+        assert!(repl.apply_op_from(record(b"k", 10), Some(2)).await);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !repl.cluster.future_owned_pids().contains(&PID) {
+            assert!(tokio::time::Instant::now() < deadline, "never an owner");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let member = |node| marekvs_cluster::Member {
+            node,
+            mesh_addr: addr,
+            gossip_addr: addr,
+            resp_addr: None,
+            generation: 0,
+            phase: NodePhase::Active,
+            zone: None,
+        };
+        let view = marekvs_cluster::View::with_tables(vec![member(2)], 1, 1);
+        let long_ago = Instant::now() - 5 * BOOTSTRAP_RETRY;
+        repl.gate
+            .lock()
+            .bootstrap_pending
+            .insert(PID, (long_ago, 0));
+        repl.request_bootstraps(&view).await;
+        assert_eq!(
+            repl.gate.lock().bootstrap_pending.get(&PID).map(|p| p.1),
+            Some(1),
+            "the request was not repeated"
+        );
     }
 
     /// The heavy lane task must never run a partition stream inline: serving
