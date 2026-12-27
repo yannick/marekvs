@@ -107,6 +107,19 @@ test-smoke: build
 test-replicaof: build
     ./tests/replicaof.sh target/debug/marekvs-server
 
+# Suites run side by side on ports 21000-21392; PG_BIN is the directory of
+# initdb and pg_ctl, version 17 or newer.
+# PostgreSQL replication against a real PostgreSQL (set PG_BIN)
+[group('test')]
+test-postgres *SUITES="core flush chaos failover": build
+    #!/usr/bin/env bash
+    pids=(); rc=0
+    for s in {{SUITES}}; do
+      ./tests/postgres.sh "$s" "${CARGO_TARGET_DIR:-target}/debug/marekvs-server" & pids+=($!)
+    done
+    for p in "${pids[@]}"; do wait "$p" || rc=1; done
+    exit $rc
+
 # ══ run ══════════════════════════════════════════════════════════════════
 
 # run a single local node — RESP :6379, metrics :9121 (data ./.data/n0)

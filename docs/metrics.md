@@ -348,6 +348,20 @@ them: [backup](../backup/), [disk reclaim](../disk-reclaim/) and read views in
 | `marekvs_read_view_revoked_total{purpose}` | counter | Read views revoked by the watchdog past their deadline, by purpose |
 | `marekvs_read_views_live{purpose}` | gauge | Read views (pinned ondaDB snapshots) alive, by purpose |
 
+### PostgreSQL replication
+
+One series per source; see [PostgreSQL replication](../postgresql/).
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `marekvs_pg_connected{source}` | gauge | 1 while this node streams changes from the source. The sum over all nodes should be 1. |
+| `marekvs_pg_lag_bytes{source}` | gauge | WAL written by PostgreSQL but not yet confirmed by marekvs (streaming node only) |
+| `marekvs_pg_retained_wal_bytes{source}` | gauge | WAL PostgreSQL keeps on its disk for the slot (streaming node only); alert well below its free space |
+| `marekvs_pg_changes_total{source,op}` | counter | Changes received, by `insert`, `update`, `delete`, `truncate` |
+| `marekvs_pg_rows_copied_total{source}` | counter | Rows read by full copies |
+| `marekvs_pg_errors_total{source}` | counter | Failed sessions and failed row writes; both are retried |
+| `marekvs_pg_resyncs_total{source}` | counter | Full copies started |
+
 ### Backup, restore and seed
 
 | Metric | Type | Meaning |

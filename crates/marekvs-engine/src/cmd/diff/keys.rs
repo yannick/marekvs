@@ -104,35 +104,28 @@ pub fn guard<'a>(keys: impl IntoIterator<Item = &'a [u8]>) -> Result<(), Reply> 
         Ok(())
     }
 }
-/// Validate the entire mutation set before the first write. Sources that are
-/// only read (COPY, set algebra stores, PFMERGE) remain usable snapshots.
-pub fn guard_command(name: &str, args: &[Vec<u8>]) -> Result<(), Reply> {
+/// The keys a client write command would modify. Sources that are only read
+/// (COPY, set algebra stores, PFMERGE) are not among them. Empty for reads,
+/// for `DIFF.*` (own key grammar), for scripts (each `redis.call` is
+/// dispatched, and checked, on its own) and for the flush commands.
+pub fn written_keys<'a>(name: &str, args: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
     if !Engine::is_write_command(name)
         || name.starts_with("DIFF.")
         || matches!(name, "EVAL" | "EVALSHA" | "FLUSHDB" | "FLUSHALL")
     {
-        return Ok(());
+        return Vec::new();
     }
-    let single = |i: usize| guard(args.get(i).map(Vec::as_slice));
+    let single = |i: usize| args.get(i).map(Vec::as_slice).into_iter().collect();
     match name {
         "COPY" => single(2),
         "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE" | "ZUNIONSTORE" | "ZINTERSTORE"
         | "ZDIFFSTORE" | "ZRANGESTORE" | "PFMERGE" => single(1),
-        "LMPOP" | "ZMPOP" | "BLMPOP" | "BZMPOP" => {
-            let n = if name.starts_with('B') { 2 } else { 1 };
-            let count = args
-                .get(n)
-                .and_then(|v| std::str::from_utf8(v).ok())
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0);
-            guard(args.iter().skip(n + 1).take(count).map(Vec::as_slice))
-        }
-        _ => {
-            if let Some(doc) = super::super::command_docs::find(name) {
-                guard(super::super::command_docs::extract_keys(doc, args))
-            } else {
-                Ok(())
-            }
-        }
+        _ => super::super::command_docs::find(name)
+            .map(|doc| super::super::command_docs::extract_keys(doc, args))
+            .unwrap_or_default(),
     }
+}
+/// Validate the entire mutation set before the first write.
+pub fn guard_command(name: &str, args: &[Vec<u8>]) -> Result<(), Reply> {
+    guard(written_keys(name, args))
 }

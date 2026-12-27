@@ -1532,6 +1532,52 @@ pub fn put_many_lww(ctx: &ShardCtx, items: &[(Vec<u8>, Vec<u8>)]) {
     }
 }
 
+/// [`write_merged`] for several records with DISTINCT internal keys, in one
+/// ondadb transaction: all of them land or none does. Not for set members,
+/// whose pop cursor needs [`write_merged`]. Returns how many records changed.
+pub fn write_merged_batch(ctx: &ShardCtx, items: &[(Vec<u8>, Vec<u8>)]) -> usize {
+    if fault::writes_fenced() {
+        return 0;
+    }
+    let mut txn = ctx.db.begin();
+    let mut changed = 0;
+    for (ikey, incoming) in items {
+        let put = with_raw(ctx, ikey, |local| {
+            let outcome;
+            let winner = match local {
+                None => &incoming[..],
+                Some(local) => {
+                    outcome = merge_values(local, incoming);
+                    if matches!(outcome, MergeOutcome::KeepLocal) {
+                        return Ok(false);
+                    }
+                    resolve(local, incoming, &outcome)
+                }
+            };
+            txn.put(&ctx.data, ikey, winner, onda_ttl_for_keyed(ikey, winner))
+                .map(|()| true)
+        });
+        match put {
+            Ok(Ok(c)) => changed += usize::from(c),
+            Ok(Err(e)) => {
+                fault::record_write_error("batched put", &e);
+                return 0;
+            }
+            Err(e) => {
+                fault::record_kind("read", "merged batch", &anyhow::Error::from(e));
+                return 0;
+            }
+        }
+    }
+    if changed > 0 {
+        if let Err(e) = txn.commit() {
+            fault::record_write_error("batched commit", &e);
+            return 0;
+        }
+    }
+    changed
+}
+
 /// Merge `incoming` into whatever is stored under `ikey`.
 /// Returns true when the stored bytes changed. A storage error, on the read
 /// or the write, is recorded in the current fault scope ([`fault`]) and

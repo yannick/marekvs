@@ -4,6 +4,7 @@
 pub mod backup;
 pub mod cmd;
 pub mod metrics;
+pub mod mirror;
 pub mod proto;
 pub mod pubsub;
 pub mod reply;
@@ -282,6 +283,9 @@ pub struct Engine {
     /// Online backups to an object store (plan 01). Unconfigured until the
     /// server calls `configure` with `MAREKVS_BACKUP_URL` set.
     pub backup: backup::BackupManager,
+    /// Keys mirrored from an external database: read-only rules and the
+    /// `PG.*` control hook.
+    pub mirror: mirror::Mirror,
 }
 
 fn env_u64(key: &str, default: u64) -> u64 {
@@ -366,6 +370,7 @@ impl Engine {
             budget_grant_ready: parking_lot::Mutex::new(std::collections::HashSet::new()),
             proto: proto::ProtoState::from_env(),
             backup,
+            mirror: mirror::Mirror::default(),
         })
     }
 

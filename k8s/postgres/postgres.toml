@@ -1,0 +1,13 @@
+[[source]]
+name = "shop"
+host = "postgres.default.svc"
+user = "marekvs"
+database = "shop"
+password_file = "/etc/marekvs/secret/password"
+# The CA that signed the server's certificate; add it to the Secret as ca.crt:
+# ca_file = "/etc/marekvs/secret/ca.crt"
+
+[[source.table]]
+table = "public.customers"
+columns = ["id", "name", "country"]
+key = "customer:{id}"

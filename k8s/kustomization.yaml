@@ -4,3 +4,6 @@ resources:
   - statefulset.yaml
   - services.yaml
   - pdb.yaml
+# Follow a PostgreSQL database (docs/postgresql.md):
+# components:
+#   - postgres

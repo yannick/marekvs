@@ -699,6 +699,9 @@ struct PeerFlow {
     inflight_bytes: usize,
     stalled_since: Option<Instant>,
     stall_warned: bool,
+    /// The connection died with sends unacknowledged: they may be lost, until
+    /// the peer's ResumeFrom replaces this flow.
+    unsure: bool,
 }
 
 impl PeerFlow {
@@ -710,11 +713,17 @@ impl PeerFlow {
             inflight_bytes: 0,
             stalled_since: None,
             stall_warned: false,
+            unsure: false,
         }
     }
 
     fn window_full(&self, window: usize) -> bool {
         self.inflight_bytes >= window
+    }
+
+    /// Everything this peer should get up to `seq` has been applied by it.
+    fn delivered(&self, seq: u64) -> bool {
+        self.acked >= seq || (self.sent >= seq && self.inflight.is_empty() && !self.unsure)
     }
 
     fn on_send(&mut self, last_seq: u64, bytes: usize) {
@@ -745,6 +754,7 @@ impl PeerFlow {
     /// Connection died: nothing previously queued can be acked anymore. The
     /// cursor stays — the peer's ResumeFrom on reconnect is authoritative.
     fn clear_inflight(&mut self) {
+        self.unsure |= !self.inflight.is_empty();
         self.inflight.clear();
         self.inflight_bytes = 0;
         self.stalled_since = None;
@@ -768,6 +778,9 @@ pub struct ReplEngine {
     /// Per-peer flow state into OUR ring (cursor + unacked send window;
     /// reset by ResumeFrom).
     flows: Mutex<HashMap<NodeId, PeerFlow>>,
+    /// When a peer last skipped ring entries, so that only anti-entropy brings
+    /// them (see `replicated_through`).
+    last_ring_gap: Mutex<Option<Instant>>,
     /// Join gate: bootstrap/rejoin completion tracking (design/06 §Join).
     gate: Mutex<JoinGate>,
     /// gc_grace pull-only rejoin state (Tier-1 #3).
@@ -1010,6 +1023,7 @@ impl ReplEngine {
             pending: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(1),
             flows: Mutex::new(HashMap::new()),
+            last_ring_gap: Mutex::new(None),
             gate: Mutex::new(JoinGate {
                 resume_pids,
                 ..JoinGate::default()
@@ -2193,7 +2207,11 @@ impl ReplEngine {
             // flight to a slow peer: stall THIS lane only, others unaffected.
             let cursor = {
                 let mut flows = self.flows.lock();
-                let flow = flows.entry(peer).or_insert_with(|| PeerFlow::at(last));
+                let flow = flows.entry(peer).or_insert_with(|| {
+                    // Older entries are not re-sent on this path.
+                    *self.last_ring_gap.lock() = Some(Instant::now());
+                    PeerFlow::at(last)
+                });
                 if flow.window_full(window) {
                     // Count every skipped pass: trickling acks reset the
                     // stall clock below, so a duration-gated counter would
@@ -2224,6 +2242,7 @@ impl ReplEngine {
             let (entries, gap) = self.ring.read_after(cursor, BATCH_MAX_OPS);
             if gap {
                 tracing::warn!(peer, cursor, "ring gap for peer; relying on anti-entropy");
+                *self.last_ring_gap.lock() = Some(Instant::now());
                 if entries.is_empty() {
                     // The whole stretch after the cursor is gone (e.g. the
                     // ring restarted far above it after a restore raised
@@ -2361,6 +2380,53 @@ impl ReplEngine {
             })
             .max()
             .unwrap_or(0)
+    }
+
+    /// Newest replication-ring sequence number. Every write committed on this
+    /// node before the call has a number at or below it.
+    pub fn ring_seq(&self) -> u64 {
+        self.ring.last_seq()
+    }
+
+    /// Peers with a live mesh connection.
+    pub fn connected_peers(&self) -> Vec<NodeId> {
+        self.mesh.connected_peers()
+    }
+
+    /// Whether everything up to ring sequence `seq` is also held by another
+    /// home replica, so an external source may forget it. Conservative: every
+    /// connected peer must have acknowledged that stretch, and every partition
+    /// with another home must have one connected. Writes a peer missed because
+    /// the ring overran reach it by anti-entropy, whose published bound is
+    /// 15 s; nothing is confirmed for twice that after a gap.
+    pub fn replicated_through(&self, seq: u64) -> bool {
+        const GAP_HOLD: Duration = Duration::from_secs(30);
+        if self
+            .last_ring_gap
+            .lock()
+            .is_some_and(|at| at.elapsed() < GAP_HOLD)
+        {
+            return false;
+        }
+        let peers = self.mesh.connected_peers();
+        {
+            let flows = self.flows.lock();
+            if !peers
+                .iter()
+                .all(|p| flows.get(p).is_some_and(|f| f.delivered(seq)))
+            {
+                return false;
+            }
+        }
+        let view = self.cluster.view();
+        (0..marekvs_core::PARTITIONS).all(|pid| {
+            let owners = view.owners(pid, self.cluster.replicas_n);
+            let mut others = owners
+                .iter()
+                .filter(|o| **o != self.store.node_id)
+                .peekable();
+            others.peek().is_none() || others.any(|o| peers.contains(o))
+        })
     }
 
     fn spawn_ae(self: Arc<Self>) {
@@ -3687,6 +3753,24 @@ impl ReadThrough for ReplEngine {
 #[cfg(test)]
 mod flow_tests {
     use super::PeerFlow;
+
+    #[test]
+    fn delivered_needs_an_ack_or_an_empty_window() {
+        let mut f = PeerFlow::at(10);
+        assert!(f.delivered(10) && !f.delivered(11));
+        f.on_send(12, 100);
+        assert!(!f.delivered(12), "sent is not applied");
+        f.on_ack(12);
+        assert!(f.delivered(12));
+        // Entries the peer does not own advance the cursor without a send.
+        f.sent = 20;
+        assert!(f.delivered(20));
+        f.on_send(25, 100);
+        assert!(!f.delivered(20), "something is still under way");
+        f.clear_inflight();
+        assert!(!f.delivered(20), "lost with the connection, perhaps");
+        assert!(PeerFlow::at(25).delivered(20), "the peer resumed after it");
+    }
 
     #[test]
     fn send_then_ack_drains_window() {

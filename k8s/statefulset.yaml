@@ -92,6 +92,8 @@ spec:
             #   value: "eu-central-1a"
             # - name: MAREKVS_ZONE_AWARE
             #   value: "1"
+            # PostgreSQL replication (docs/postgresql.md): see k8s/postgres/.
+            #
             # Online backups (docs/backup.md), opt-in. Credentials come from
             # the standard AWS_* variables (e.g. envFrom a Secret) or web
             # identity; restore only ever runs on an empty volume.

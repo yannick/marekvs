@@ -46,6 +46,22 @@ These run against a real ondaDB instance, not a mock.
   golden-file suite for RESP2/RESP3 framing (HELLO switching, map/set/push
   frames, downgrades).
 
+## PostgreSQL replication
+
+`tests/postgres.sh` runs marekvs against a real PostgreSQL 17, 18 or 19 in four
+independent suites (`just test-postgres`, with `PG_BIN` set):
+
+- **core** — the initial copy, column lists, row filters, key changes, unchanged
+  TOAST values, partitioned tables, `TRUNCATE`, rejected setups, and read-only
+  keys on every node and write path.
+- **flush** — the three `on_flush` modes, also during a copy and across a
+  restart, `PG.DROP` and `PG.RESYNC`.
+- **chaos** — the streaming node killed in mid-stream, with nodes whose clocks
+  run up to four seconds apart; a lost slot; a PostgreSQL restart.
+- **failover** — PostgreSQL's primary replaced by its standby, without a new copy.
+
+The `pgoutput` decoder is property-tested in `crates/marekvs-pg`.
+
 ## Idle maintenance regressions
 
 The PR CI workflow runs the workspace tests and the range-deletion tests in the
