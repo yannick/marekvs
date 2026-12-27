@@ -216,3 +216,89 @@ async fn long_walks_repin_and_disabled_views_fall_back() {
         holds
     );
 }
+
+/// KEYS, SCAN and RANDOMKEY agree with EXISTS. They used to look at element
+/// records alone, and listed collections that were deleted or had expired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleted_and_expired_collections_are_not_listed() {
+    use marekvs_engine::store::read_view::ViewConfig;
+    async fn run(e: &Arc<Engine>, line: &str) -> Reply {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut sess = marekvs_engine::Session::new(1, tx);
+        let args: Vec<Vec<u8>> = line.split(' ').map(|p| p.as_bytes().to_vec()).collect();
+        let name = line.split(' ').next().unwrap();
+        let mut out = marekvs_resp::ReplyBuf::new(false);
+        let r = marekvs_engine::cmd::dispatch(e, &mut sess, name, args, &mut out).await;
+        assert!(!matches!(r, Reply::Err(_)), "{line}: {r:?}");
+        r
+    }
+    let make = [
+        "SET str@ v",
+        "HSET hash@ f v g w",
+        "SADD set@ a b",
+        "ZADD zset@ 1 a",
+        "RPUSH list@ a b",
+        "XADD stream@ * f v",
+        "PFADD hll@ a",
+        "JSON.SET json@ $ {\"a\":[1]}",
+    ];
+    let (_d, e) = engine();
+    let mut want = HashSet::new();
+    for (how, end) in [
+        ("live", ""),
+        ("del", "DEL "),
+        ("expired", "PEXPIRE "),
+        ("again", "DEL "),
+        ("overwritten", "SET "),
+    ] {
+        for cmd in make {
+            // Known issue: after DEL, PFADD of the same element has no effect
+            // (merge_hll_registers keeps the older, deleted register), so
+            // EXISTS does not see the key either.
+            if how == "again" && cmd.starts_with("PFADD") {
+                continue;
+            }
+            let cmd = cmd.replace('@', &format!(":{how}"));
+            let key = cmd.split(' ').nth(1).unwrap().to_owned();
+            run(&e, &cmd).await;
+            match how {
+                "expired" => drop(run(&e, &format!("{end}{key} 1")).await),
+                "overwritten" => {
+                    run(&e, &format!("{end}{key} v")).await;
+                    run(&e, &format!("DEL {key}")).await;
+                }
+                "live" => {}
+                _ => drop(run(&e, &format!("{end}{key}")).await),
+            }
+            if how == "again" {
+                run(&e, &cmd).await;
+            }
+            if matches!(how, "live" | "again") {
+                want.insert(key.into_bytes());
+            }
+        }
+    }
+    // Emptied rather than deleted.
+    run(&e, "SADD emptied a").await;
+    run(&e, "SREM emptied a").await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    for enabled in [true, false] {
+        e.store.views.set_config(ViewConfig {
+            enabled,
+            ..ViewConfig::default()
+        });
+        assert_eq!(keys_set(&e).await, want, "KEYS, views {enabled}");
+        for count in [1, 7, 1000] {
+            assert_eq!(scan_all(&e, count).await.0, want, "SCAN COUNT {count}");
+        }
+        let Reply::Bulk(k) = run(&e, "RANDOMKEY").await else {
+            panic!("no RANDOMKEY")
+        };
+        assert!(want.contains(&k));
+    }
+    assert!(matches!(run(&e, "DBSIZE").await, Reply::Int(n) if n == want.len() as i64));
+    run(&e, "FLUSHALL").await;
+    assert_eq!(keys_set(&e).await, HashSet::new());
+    assert!(matches!(run(&e, "RANDOMKEY").await, Reply::Null));
+}

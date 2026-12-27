@@ -40,7 +40,12 @@ use ondadb::{ColumnFamily, OndaError, SnapshotHandle, DB};
 use parking_lot::{Mutex, RwLock};
 use prometheus::{HistogramOpts, HistogramVec, IntCounterVec, Opts, Registry};
 
-use super::{env_bool, env_u64, prefix_upper_bound, scan_outcome, ScanIncomplete, ShardCtx, Store};
+use super::{
+    env_bool, env_u64, existence, prefix_upper_bound, scan_outcome, visible, Existence,
+    ScanIncomplete, ShardCtx, Store,
+};
+use marekvs_core::envelope::{head, Envelope};
+use marekvs_core::ikey;
 
 // A view is pinned on a shard thread and read on a blocking-pool thread.
 const _: fn() = || {
@@ -749,6 +754,131 @@ where
             Some(k) => start = k,
         }
     }
+}
+
+/// Reads behind [`key_exists`], from a view or from a shard.
+trait KeyReads {
+    fn get(&self, ikey: &[u8]) -> Result<Option<Vec<u8>>, ScanIncomplete>;
+    fn scan(
+        &self,
+        prefix: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), ScanIncomplete>;
+}
+
+impl KeyReads for ReadView {
+    fn get(&self, ikey: &[u8]) -> Result<Option<Vec<u8>>, ScanIncomplete> {
+        self.get_raw(ikey)
+    }
+    fn scan(
+        &self,
+        prefix: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), ScanIncomplete> {
+        self.scan_prefix(prefix, f)
+    }
+}
+
+impl KeyReads for ShardCtx {
+    fn get(&self, ikey: &[u8]) -> Result<Option<Vec<u8>>, ScanIncomplete> {
+        super::with_raw(self, ikey, |v| v.map(<[u8]>::to_vec))
+            .map_err(|e| ScanIncomplete(format!("{e:?}")))
+    }
+    fn scan(
+        &self,
+        prefix: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), ScanIncomplete> {
+        super::scan_prefix(self, prefix, f)
+    }
+}
+
+/// Whether `userkey` exists, by the rules of [`super::key_type`].
+fn key_exists(r: &dyn KeyReads, userkey: &[u8]) -> Result<bool, ScanIncomplete> {
+    let now = super::now_ms();
+    let live = |v: &[u8], del_hlc| {
+        Envelope::decode(v).is_some_and(|(env, pay)| visible(&env, pay, del_hlc, now).is_some())
+    };
+    if r.get(&ikey::string_key(userkey))?
+        .is_some_and(|v| live(&v, 0))
+    {
+        return Ok(true);
+    }
+    if let Some(raw) = r.get(&ikey::head_key(userkey))? {
+        let head = Envelope::decode(&raw)
+            .filter(|(env, _)| !env.is_tombstone() && !env.is_expired(now))
+            .and_then(|(_, pay)| head::decode(pay));
+        if let Some((ctype, del_hlc)) = head {
+            match existence(ctype) {
+                Existence::Head => return Ok(true),
+                Existence::Never => {}
+                Existence::Element(tag) => {
+                    let mut found = false;
+                    r.scan(&ikey::collection_prefix(tag, userkey), &mut |_, v| {
+                        found = live(v, del_hlc);
+                        !found
+                    })?;
+                    if found {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(r.get(&ikey::list_key(userkey))?
+        .is_some_and(|v| live(&v, 0)))
+}
+
+/// Drop the keys that do not exist from the candidates of a keyspace walk. The
+/// walk sees one record at a time, so it cannot tell that a record is dead
+/// because its collection's head was deleted, has expired, or is newer. Runs
+/// where [`walk_keyspace`] runs, under views of the same purpose and bound.
+pub async fn retain_existing(
+    store: &Arc<Store>,
+    mut keys: Vec<Vec<u8>>,
+) -> Result<Vec<Vec<u8>>, ScanIncomplete> {
+    fn chunk(
+        r: &dyn KeyReads,
+        keys: &[Vec<u8>],
+        keep: &mut Vec<bool>,
+        began: Instant,
+        limit: Duration,
+    ) -> Result<(), ScanIncomplete> {
+        for (n, key) in keys[keep.len()..].iter().enumerate() {
+            // At least one per chunk, or a tiny limit would never finish.
+            if n > 0 && began.elapsed() >= limit {
+                break;
+            }
+            keep.push(key_exists(r, key)?);
+        }
+        Ok(())
+    }
+    let limit = store.views.config().deadline(ViewPurpose::Keyspace) / 2;
+    let mut keep = Vec::with_capacity(keys.len());
+    while keep.len() < keys.len() {
+        let result;
+        (keys, keep, result) = match ReadView::pin_unaligned(store, ViewPurpose::Keyspace) {
+            Ok(view) => tokio::task::spawn_blocking(move || {
+                let r = chunk(&view, &keys, &mut keep, view.slot.pinned_at, limit);
+                drop(view);
+                (keys, keep, r)
+            })
+            .await
+            .map_err(|e| ScanIncomplete(format!("keyspace walk: {e}")))?,
+            Err(_) => {
+                store
+                    .run(0, move |ctx| {
+                        let r = chunk(ctx, &keys, &mut keep, Instant::now(), limit);
+                        (keys, keep, r)
+                    })
+                    .await
+            }
+        };
+        result?;
+    }
+    let mut keep = keep.into_iter();
+    keys.retain(|_| keep.next().unwrap_or(false));
+    Ok(keys)
 }
 
 #[cfg(test)]

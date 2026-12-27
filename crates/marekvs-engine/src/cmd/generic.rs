@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::cmd::{eq_ignore_case, expire_deadline, invalid_expire, parse_i64, parse_u64};
 use crate::pubsub::glob_match;
 use crate::reply::Reply;
-use crate::store::read_view::walk_keyspace;
+use crate::store::read_view::{retain_existing, walk_keyspace};
 use crate::store::{
     self, get_head, get_raw, key_type, now_ms, read_lww, scan_prefix_cmd, write_merged,
     ScanIncomplete, ShardCtx,
@@ -567,7 +567,9 @@ impl UserkeyWalk {
 }
 
 /// [`UserkeyWalk`] over the data family off shard 0 (see
-/// `store::read_view::walk_keyspace`). Returns (keys, next_cursor).
+/// `store::read_view::walk_keyspace`), less the keys that no longer exist, so
+/// a call can return fewer than `limit` keys before the end, as in Redis.
+/// Returns (keys, next_cursor).
 async fn scan_userkeys(
     engine: &Arc<Engine>,
     start_after: &[u8],
@@ -581,7 +583,7 @@ async fn scan_userkeys(
         UserkeyWalk::visit,
     )
     .await?;
-    Ok((walk.out, walk.next))
+    Ok((retain_existing(&engine.store, walk.out).await?, walk.next))
 }
 
 /// The client error for a keyspace walk that did not complete.
@@ -686,9 +688,17 @@ pub async fn scan(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
 }
 
 pub async fn randomkey(engine: &Arc<Engine>) -> Reply {
-    match scan_userkeys(engine, &[], 1, None).await {
-        Ok((keys, _)) => keys.into_iter().next().map_or(Reply::Null, Reply::Bulk),
-        Err(e) => scan_incomplete_reply(&e),
+    let (mut cursor, mut limit) = (Vec::new(), 1);
+    loop {
+        match scan_userkeys(engine, &cursor, limit, None).await {
+            Ok((keys, next)) => match keys.into_iter().next() {
+                Some(key) => return Reply::Bulk(key),
+                None if next.is_empty() => return Reply::Null,
+                // Only deleted keys so far: look further, in growing steps.
+                None => (cursor, limit) = (next, (limit * 4).min(4096)),
+            },
+            Err(e) => return scan_incomplete_reply(&e),
+        }
     }
 }
 

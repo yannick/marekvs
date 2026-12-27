@@ -1841,8 +1841,18 @@ pub fn key_type(ctx: &ShardCtx, userkey: &[u8]) -> Option<u8> {
     None
 }
 
-fn collection_nonempty(ctx: &ShardCtx, ctype: u8, userkey: &[u8], del_hlc: u64) -> bool {
-    let tag = match ctype {
+/// What makes a collection with a live head exist.
+enum Existence {
+    /// The head alone.
+    Head,
+    /// At least one visible record with this tag.
+    Element(Tag),
+    /// Unknown type: treated as absent.
+    Never,
+}
+
+fn existence(ctype: u8) -> Existence {
+    Existence::Element(match ctype {
         head::CTYPE_HASH => Tag::HashField,
         head::CTYPE_SET => Tag::SetMember,
         head::CTYPE_ZSET => Tag::ZsetMember,
@@ -1853,11 +1863,19 @@ fn collection_nonempty(ctx: &ShardCtx, ctype: u8, userkey: &[u8], del_hlc: u64) 
         head::CTYPE_JSON => Tag::Json,
         // A budget exists as long as its head is live — escrow slots and
         // tokens are ledger records, not membership (design/13).
-        head::CTYPE_BUDGET => return true,
+        head::CTYPE_BUDGET => return Existence::Head,
         // A proto value is HEAD-ONLY (design/17): the message lives in the
         // head tail, so a live head IS the value.
-        head::CTYPE_PROTO => return true,
-        _ => return false,
+        head::CTYPE_PROTO => return Existence::Head,
+        _ => return Existence::Never,
+    })
+}
+
+fn collection_nonempty(ctx: &ShardCtx, ctype: u8, userkey: &[u8], del_hlc: u64) -> bool {
+    let tag = match existence(ctype) {
+        Existence::Head => return true,
+        Existence::Never => return false,
+        Existence::Element(tag) => tag,
     };
     let now = now_ms();
     let mut found = false;
