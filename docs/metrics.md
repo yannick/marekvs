@@ -314,9 +314,25 @@ them: [backup](../backup/), [disk reclaim](../disk-reclaim/) and read views in
 | Metric | Type | Meaning |
 |---|---|---|
 | `marekvs_db_total_bytes` | gauge | On-disk SSTable bytes reported by the storage engine |
-| `marekvs_disk_avail_bytes` | gauge | Available bytes on the filesystem holding the data directory |
-| `marekvs_disk_total_bytes` | gauge | Size of the filesystem holding the data directory |
+| `marekvs_disk_avail_bytes` | gauge | Available bytes on the filesystem holding the data directory (statvfs `f_bavail`: blocks reserved for root are not available) |
+| `marekvs_disk_total_bytes` | gauge | Size of the filesystem holding the data directory (statvfs `f_blocks`) |
 | `marekvs_disk_write_stopped` | gauge | 1 while client write commands are refused (disk above high-water) |
+
+Both disk gauges are sampled every 2 s and are absent when statvfs fails.
+Used space is `marekvs_disk_total_bytes - marekvs_disk_avail_bytes`: the whole
+filesystem, including root-reserved blocks and anything other than marekvs on
+the volume. It is the figure the write-stop water marks
+(`MAREKVS_DISK_HIGH_WATER_PCT` / `_LOW_WATER_PCT`) compare against, and the one
+the [operator](../operator/#disk-fill) sizes on with
+`autoscale.targetDiskUsedPercent` and checks before every scale-down step.
+Unlike `marekvs_db_total_bytes`, which counts only flushed SSTables, it covers
+everything on the volume, including partitions the node gave up but has not
+reclaimed yet.
+
+```promql
+# used fraction of each node's data volume
+1 - marekvs_disk_avail_bytes / marekvs_disk_total_bytes
+```
 
 ### Reclaim worker
 
