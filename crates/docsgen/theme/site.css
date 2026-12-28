@@ -207,23 +207,9 @@ pre.ascii {
 .callout.success .callout-title { color: #146648; }
 .callout.error { border-color: var(--mk-error); background: var(--mk-error-bg); }
 .callout.error .callout-title { color: var(--mk-error); }
-.callout.planned { border-color: var(--mk-steel); background: var(--mk-surface-alt); }
-.callout.planned .callout-title { color: var(--mk-steel); }
 [data-theme="dark"] .callout.info .callout-title { color: var(--mk-marine-200); }
 [data-theme="dark"] .callout.warning .callout-title { color: var(--mk-gold); }
 [data-theme="dark"] .callout.success .callout-title { color: #4fd1a0; }
-
-/* ---------- status badge ---------- */
-.status {
-  display: inline-block; margin-top: var(--mk-space-4);
-  font-family: var(--mk-font-mono); font-size: var(--mk-text-xs); font-weight: 700;
-  letter-spacing: var(--mk-tracking-wide); text-transform: uppercase;
-  padding: 4px 12px; border-radius: var(--mk-radius-pill); border: 1px solid;
-}
-.status-ok { color: var(--mk-success); border-color: var(--mk-success); background: var(--mk-success-bg); }
-.status-planned { color: var(--mk-steel); border-color: var(--mk-border-strong); background: var(--mk-surface-alt); }
-.status-mixed { color: var(--mk-marine-700); border-color: var(--mk-marine-300); background: var(--mk-info-bg); }
-[data-theme="dark"] .status-mixed { color: var(--mk-marine-200); }
 
 /* ---------- table of contents ---------- */
 .toc-title {

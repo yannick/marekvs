@@ -6,13 +6,17 @@ use marekvs_engine::store::{self, expiry::ExpiryScheduler, ShardCtx, Store, Stor
 use std::{sync::Arc, time::Duration};
 
 fn open(dir: &tempfile::TempDir, shards: usize) -> Arc<Store> {
-    Store::open(&StoreConfig {
+    let store = Store::open(&StoreConfig {
         data_dir: dir.path().to_string_lossy().into_owned(),
         node_id: 1,
         shard_threads: shards,
         sync_mode: ondadb::SyncMode::Interval,
     })
-    .unwrap()
+    .unwrap();
+    // These tests pin the scheduler at the deadline itself; the skew grace
+    // has its own test below.
+    store.maintenance.set_ttl_skew_grace(Duration::ZERO);
+    store
 }
 fn key(pid: u16, suffix: &[u8]) -> Vec<u8> {
     let mut k = ikey::string_key(suffix);
@@ -482,6 +486,52 @@ async fn slow_expiry_commit_stops_at_elapsed_budget_and_retries_remaining_record
             ctx.maintenance.set_observer_barrier_for_tests(None);
             discover(&mut s, ctx, now + 60_001);
             assert_eq!(ctx.maintenance.metrics.tombstones_written.get(), 16);
+        })
+        .await;
+}
+
+/// The sweep writes the expiry tombstone only once `deadline + grace` has
+/// passed, and schedules the partition for exactly then. Reads treat the key
+/// as expired from the deadline on regardless.
+#[tokio::test]
+async fn expiry_tombstone_waits_out_the_skew_grace() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir, 1);
+    store.maintenance.set_ttl_skew_grace(Duration::from_secs(5));
+    store
+        .run(0, |ctx| {
+            let now = store::now_ms();
+            let deadline = now - 1_000;
+            // Written well before its deadline (stamped with the current HLC,
+            // a record would outrank its own expiry tombstone).
+            store::put_raw(
+                ctx,
+                &key(0, b"expired"),
+                &Envelope::new(RecordType::String, (deadline - 60_000) << 16, 1)
+                    .with_ttl(deadline)
+                    .encode_with(b"value"),
+            );
+            let mut s = ExpiryScheduler::new(ctx.maintenance.clone(), 0, 1);
+            discover(&mut s, ctx, now);
+            let stored = Envelope::decode(&store::get_raw(ctx, &key(0, b"expired")).unwrap())
+                .unwrap()
+                .0;
+            assert!(!stored.is_tombstone(), "tombstoned inside the grace");
+            assert!(stored.is_expired(now), "reads must still see it expired");
+            assert_eq!(ctx.maintenance.metrics.tombstones_written.get(), 0);
+            // Parked until deadline + grace, not woken at the (past) deadline
+            // (next_wait itself is capped at 1 s).
+            assert_eq!(s.next_wait(now), Duration::from_secs(1));
+            assert_eq!(s.next_wait(deadline + 4_500), Duration::from_millis(500));
+            discover(&mut s, ctx, deadline + 4_999);
+            assert_eq!(ctx.maintenance.metrics.tombstones_written.get(), 0);
+            discover(&mut s, ctx, deadline + 5_000);
+            assert_eq!(ctx.maintenance.metrics.tombstones_written.get(), 1);
+            let (env, _) =
+                Envelope::decode(&store::get_raw(ctx, &key(0, b"expired")).unwrap()).unwrap();
+            assert!(env.is_tombstone());
+            // The tombstone is stamped at the deadline, not at the sweep.
+            assert_eq!(env.hlc, deadline << 16);
         })
         .await;
 }

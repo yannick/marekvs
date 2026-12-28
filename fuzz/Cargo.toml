@@ -1,0 +1,52 @@
+[package]
+name = "marekvs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not a member of the root workspace (it needs nightly and libFuzzer).
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+marekvs-resp = { path = "../crates/marekvs-resp" }
+marekvs-proto = { path = "../crates/marekvs-proto", features = ["arbitrary"] }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "resp_parse"
+path = "fuzz_targets/resp_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resp_parse_incremental"
+path = "fuzz_targets/resp_parse_incremental.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_frame_decode"
+path = "fuzz_targets/peer_frame_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_frame_roundtrip"
+path = "fuzz_targets/peer_frame_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

@@ -1,7 +1,6 @@
 ---
 title: Cluster protocol
-description: CRC16 slot mapping and the read-only CLUSTER command family — client-side routing without adopting Redis Cluster's failure model.
-status: implemented
+description: CRC16 slot mapping, the read-only CLUSTER command family and MOVED redirects for cluster clients — client-side routing without adopting Redis Cluster's failure model.
 ---
 
 marekvs speaks enough of the Redis Cluster wire protocol for cluster-aware
@@ -10,10 +9,12 @@ straight to the node that owns a key, cutting out the extra intra-cluster hop
 you'd otherwise pay on every command sent to a node that doesn't hold the key.
 
 ```note
-This is client-side routing only. marekvs does **not** adopt Redis Cluster's
-failure model: there are no `MOVED`/`ASK` redirects and no `CROSSSLOT`
-errors. Every node can still serve every key — cluster-aware clients just get
-to skip the hop when their slot map is fresh.
+This is client-side routing. marekvs does **not** adopt Redis Cluster's
+failure model: every node can still serve every key. Connections that
+identify themselves as cluster clients get `MOVED` for keys the node they
+asked does not own, so a stale slot map refreshes itself; every other
+connection is served wherever it lands, as before. There are no `ASK`
+redirects and no `CROSSSLOT` errors outside Lua scripts.
 ```
 
 ## Why bother
@@ -58,7 +59,9 @@ mode:
 ## The `CLUSTER` command family
 
 All read-only — topology mutation (`SETSLOT`, `FORGET`, `MEET`) isn't
-supported; placement is managed by gossip and HRW, not by clients.
+supported; placement is managed by gossip and HRW, not by clients. `SLOTS`,
+`SHARDS` and `NODES` also mark the connection a cluster client (see
+[MOVED redirects](#moved-redirects)).
 
 | Command | Reply |
 |---|---|
@@ -68,12 +71,16 @@ supported; placement is managed by gossip and HRW, not by clients.
 | `CLUSTER SLOTS` | Array of `[start, end, [master ip, port, id], [replica…]…]`; adjacent slot ranges with the same owner set are merged. |
 | `CLUSTER SHARDS` | The same ranges in the Redis 7 map-shaped view. |
 | `CLUSTER NODES` | Bulk string, one Redis-format line per member with its slot ranges. |
+| `CLUSTER MEMBERS` | marekvs extension: every member with its phase, including members without a client address. Does not mark the connection. |
+| `CLUSTER PARTITIONS` | marekvs extension: the owners of each of the 4096 partitions, primary first. Does not mark the connection. |
+| `READONLY` / `READWRITE` | `OK`, and the connection is a cluster client. Otherwise no-ops: every owner of a partition serves its reads and writes, so reading from "replicas" changes nothing. |
+| `ASKING` | `OK`, and the connection is a cluster client. A no-op otherwise: marekvs never sends `ASK`. |
 
 A few mapping notes if you're comparing against real Redis Cluster:
 
-- **"Master" of a slot range** is the top-ranked HRW owner for that range's
-  `pid`; the remaining HRW owners show up as "replicas". Every node is a
-  master for the ranges it owns — marekvs has no whole-node replicas, and
+- **"Master" of a slot range** is the top-ranked Active HRW owner (H1) for
+  that range's `pid`; the remaining HRW owners show up as "replicas".
+  Every node is a master for the ranges it owns — marekvs has no whole-node replicas, and
   clients don't need to know that; they just route writes to the reported
   master, which is exactly where you want the first hop to land.
 - **Client address** comes from a `resp_addr` gossip value nodes advertise
@@ -83,6 +90,69 @@ A few mapping notes if you're comparing against real Redis Cluster:
   connected to, which still serves the key via read-through. Fail-safe, not
   fail-closed.
 
+## MOVED redirects
+
+A connection becomes a **cluster client** when it sends `CLUSTER SLOTS`,
+`CLUSTER SHARDS`, `CLUSTER NODES`, `READONLY`, `READWRITE` or `ASKING` — the
+commands Redis Cluster clients use to bootstrap their slot map or that only
+they send. `RESET` makes it an ordinary connection again. For a cluster
+client, a command gets
+
+```text
+-MOVED <slot> <ip>:<port>
+```
+
+instead of a reply when all of these hold:
+
+- it is a keyed command and **all its keys hash to one slot** (`MGET` over
+  hash-tagged keys counts; keys spread over several slots are served here,
+  as for any client);
+- this node is **not one of the N owners** of the slot's partition — any
+  owner accepts reads and writes, so an owner never redirects, whichever of
+  them a client's map calls the master;
+- the slot's master (H1) is Active and gossips a client address. The target
+  is exactly the master and address `CLUSTER SLOTS` reports for that slot;
+  `ip` is bare even for IPv6, as in Redis;
+- this node is not `Joining`, and its membership view has not changed for
+  `MAREKVS_CLUSTER_REDIRECT_SETTLE_MS` (default 5000 ms). Right after a
+  membership change two nodes can briefly disagree about a partition's
+  owners and would send a client back and forth; serving locally is always
+  correct, so while the view is settling the node serves instead.
+
+Never redirected: keyless commands (`PING`, `INFO`, `SCAN`, `KEYS`, `DBSIZE`,
+`CLUSTER`…), pub/sub (channels are not keys), commands queued in
+`MULTI` and run by `EXEC`, and the commands a Lua script calls. `EVAL` and
+`EVALSHA` themselves are routed by their declared keys like any keyed
+command. Connections that never identify themselves — plain clients,
+`redis-cli` without `-c`, the [monitoring UI](../ui/) (it reads topology with
+`CLUSTER MEMBERS` and `CLUSTER PARTITIONS`), and the `REPLICAOF` ingest — are
+never redirected.
+
+The marker is per connection. A client that asks for the slot map on one
+connection of its pool (go-redis loads it through a pooled node connection)
+gets `MOVED` on that connection only; commands on its other connections are
+served where they land. Since every node serves every key, that is a
+latency difference, not an error: the next redirect the client does get
+refreshes its map. A client that sends `READONLY` on every new connection
+(go-redis with `ReadOnly: true`) is redirected on all of them.
+
+Redirects are counted in `marekvs_cluster_redirects_total`.
+`MAREKVS_CLUSTER_REDIRECTS=off` turns them off for every connection (default
+`on`); `CONFIG SET cluster-redirects no|yes` does the same at runtime until
+the next restart. Off, every node serves every key to every client, as
+marekvs did before redirects.
+
+Default on, because only connections that asked for Redis Cluster behaviour
+see it, every Redis Cluster client must follow `MOVED`, and a redirect fixes
+a stale slot map at the first command it misroutes instead of at the
+client's next periodic refresh. A redirect loop needs two nodes that each
+think the other is a slot's master while neither is an owner; the settle
+window keeps transient view differences from producing one, and with plain
+HRW placement a node that sees fewer members still owns everything it owned
+before. Clients cap redirects per command (go-redis 3, redis-rs 16), so a loop
+during a lasting split view ends in an error for that command, not a hang;
+turning redirects off returns those clients to plain read-through.
+
 ## What's deliberately different from real Redis Cluster
 
 ```warning
@@ -90,14 +160,17 @@ marekvs can serve any key from any node; real Redis Cluster cannot. We keep
 that superset behavior rather than emulate Redis Cluster's stricter one.
 ```
 
-- **No `CROSSSLOT` errors, ever.** Multi-key commands spanning slots keep
-  working via read-through. Cluster-aware clients don't send cross-slot
-  commands anyway; non-cluster clients keep full functionality.
-- **No `MOVED` redirects yet.** A client with a stale slot map just pays the
-  extra forwarding hop — never an error — until its own refresh logic kicks
-  in (most cluster clients refresh on connection errors and periodically).
-  Redirect-driven refresh for self-identified cluster clients is planned but
-  not implemented.
+- **No `CROSSSLOT` errors outside scripts.** Multi-key commands spanning
+  slots keep working via read-through, for cluster clients too (they are
+  served, not redirected). Lua scripts are the exception: their declared
+  keys must share a partition (see [Lua scripting](../lua-scripting/)).
+- **`MOVED` only for cluster clients.** Other connections are served wherever
+  they land. A cluster client is redirected only away from nodes that do not
+  own the key at all — never from one owner to another, and never while
+  membership is changing.
+- **No `ASK`.** Partitions move with HRW placement and bootstrap streaming,
+  not slot migration, so there is no "migrating" state to ask about;
+  `ASKING` is accepted and does nothing.
 
 ## Where to go next
 

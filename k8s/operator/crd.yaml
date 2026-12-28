@@ -5,7 +5,6 @@ metadata:
 spec:
   group: marekvs.io
   names:
-    categories: []
     kind: MarekvsCluster
     plural: marekvsclusters
     shortNames:
@@ -26,6 +25,9 @@ spec:
     - jsonPath: .status.opsPerSecond
       name: Ops/s
       type: string
+    - jsonPath: .status.diskUsedPercent
+      name: Disk%
+      type: string
     - jsonPath: .status.phase
       name: Phase
       type: string
@@ -37,9 +39,18 @@ spec:
           spec:
             properties:
               autoscale:
-                description: Enable ops/s-driven autoscaling.
+                description: Enable autoscaling on command rate and, optionally, disk fill.
                 nullable: true
                 properties:
+                  diskScaleUpCooldownSeconds:
+                    default: 1800
+                    description: |-
+                      Minimum gap between the last scale step and a disk-driven scale-up.
+                      Disk use lags a scale-out: the old nodes keep the partitions they gave
+                      up until the cold purge drops them (15 minutes by default) and reclaim
+                      frees the space, so a shorter gap would size again from stale bytes.
+                    format: int64
+                    type: integer
                   maxNodes:
                     description: Ceiling.
                     format: int32
@@ -60,6 +71,17 @@ spec:
                     description: Minimum gap between two scale-ups.
                     format: int64
                     type: integer
+                  targetDiskUsedPercent:
+                    description: |-
+                      Second sizing signal: the used percentage of each node's data volume
+                      to stay under. The cluster gets enough nodes that its data, spread
+                      evenly, stays below it, and a node is only removed when the remaining
+                      nodes would stay below it too. Unset: command rate only.
+                    format: double
+                    maximum: 99.0
+                    minimum: 1.0
+                    nullable: true
+                    type: number
                   targetOpsPerNode:
                     description: |-
                       Sustained commands/sec one node should carry. The controller sizes
@@ -135,7 +157,7 @@ spec:
                         description: Off unless true.
                         type: boolean
                       maxAgeSeconds:
-                        description: 'MAREKVS_SEED_MAX_AGE_SECS: older backups are not used (default 86400).'
+                        description: "MAREKVS_SEED_MAX_AGE_SECS: older backups are not used (default 86400)."
                         format: int64
                         nullable: true
                         type: integer
@@ -187,8 +209,10 @@ spec:
               nodes:
                 default: 3
                 description: |-
-                  Desired node count. With `autoscale` set this is only the initial
-                  size; the controller then owns the count within [minNodes, maxNodes].
+                  Desired node count, and the field the scale subresource sets
+                  (`kubectl scale --replicas`). With `autoscale` set this is only the
+                  initial size (clamped to [minNodes, maxNodes]); the controller then
+                  owns the count and the apiserver rejects changes to this field.
                 format: int32
                 type: integer
               reclaimPvcs:
@@ -237,7 +261,7 @@ spec:
                     nullable: true
                     type: boolean
                   from:
-                    description: '`latest` or a generation name (`gen-20261206T120000Z`).'
+                    description: "`latest` or a generation name (`gen-20261206T120000Z`)."
                     type: string
                   id:
                     description: |-
@@ -305,6 +329,11 @@ spec:
             required:
             - image
             type: object
+            x-kubernetes-validations:
+            - message: "spec.nodes cannot be changed while spec.autoscale is set: the autoscaler owns the node count. Change spec.autoscale.minNodes/maxNodes, or remove spec.autoscale to size the cluster by hand."
+              rule: "!has(self.autoscale) || self.nodes == oldSelf.nodes"
+            - message: spec.nodes must be at least spec.replicationFactor + 1
+              rule: self.nodes == oldSelf.nodes || self.nodes >= self.replicationFactor + 1
           status:
             nullable: true
             properties:
@@ -313,7 +342,7 @@ spec:
                 items:
                   description: |-
                     A standard Kubernetes status condition.
-
+                    
                     The operator used to fail invisibly: metric scrapes returned empty on
                     error, PVC-reclaim deletes were `let _ =` discarded, and reconcile errors
                     only reached the operator's own log. An operator whose failures are
@@ -334,7 +363,7 @@ spec:
                       nullable: true
                       type: string
                     status:
-                      description: '`"True"` | `"False"` | `"Unknown"` (k8s uses strings, not bools).'
+                      description: "`\"True\"` | `\"False\"` | `\"Unknown\"` (k8s uses strings, not bools)."
                       type: string
                     type:
                       description: |-
@@ -346,6 +375,13 @@ spec:
                   - type
                   type: object
                 type: array
+              currentNodes:
+                description: |-
+                  StatefulSet replicas as set by the last reconcile: the scale
+                  subresource's `status.replicas`.
+                format: int32
+                nullable: true
+                type: integer
               desiredNodes:
                 description: |-
                   The controller's current node-count target (spec.nodes or the
@@ -353,6 +389,14 @@ spec:
                 format: int32
                 nullable: true
                 type: integer
+              diskUsedPercent:
+                description: |-
+                  Highest used percentage of any node's data volume (filesystem used
+                  over size, from `marekvs_disk_total_bytes` and
+                  `marekvs_disk_avail_bytes`), stringified like `opsPerSecond`. Absent
+                  unless every pod reported both gauges.
+                nullable: true
+                type: string
               lastBackupTime:
                 description: |-
                   Oldest "last successful backup" across the scraped pods (RFC3339);
@@ -400,6 +444,12 @@ spec:
                 format: int32
                 nullable: true
                 type: integer
+              selector:
+                description: |-
+                  Label selector of the cluster's pods (`app=<name>`): the scale
+                  subresource's `status.selector`, which an HPA needs to find the pods.
+                nullable: true
+                type: string
               underreplicatedPartitions:
                 description: Worst value observed across nodes; 0 = safe to scale down.
                 format: int64
@@ -418,4 +468,8 @@ spec:
     served: true
     storage: true
     subresources:
+      scale:
+        labelSelectorPath: .status.selector
+        specReplicasPath: .spec.nodes
+        statusReplicasPath: .status.currentNodes
       status: {}

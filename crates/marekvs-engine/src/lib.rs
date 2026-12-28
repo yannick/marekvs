@@ -21,7 +21,7 @@ use pubsub::{PubMessage, PubSub};
 use store::Store;
 use tokio::sync::mpsc::UnboundedSender;
 
-pub use topology::{Topology, TopologyFn, TopologyNode};
+pub use topology::{RouteFn, Topology, TopologyFn, TopologyNode};
 
 /// Read-through hook installed by the replication layer: fetch `userkey`
 /// (string + collection records) from a home replica into the local store.
@@ -108,6 +108,37 @@ pub trait BudgetPeer: Send + Sync {
     fn owners_for(&self, key: &[u8]) -> Vec<u16>;
 }
 
+/// Why a forwarded consumer-group command did not run on its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardErr {
+    /// The request could not be sent (no connection to the target). Nothing
+    /// ran there; the caller runs the command locally.
+    Unreachable,
+    /// The request was sent but no answer came in time. It may have run.
+    Timeout,
+}
+
+/// Routing for stream consumer-group commands, installed by the replication
+/// layer (docs/data-model.md §Consumer groups). Every command that reads or
+/// writes group state runs on the stream partition's **primary home**, so
+/// consumers attached to different nodes are still served from one cursor
+/// and one pending list. Absent in embedded / single-node use.
+pub trait GroupRouter: Send + Sync {
+    /// The node that should run consumer-group commands for `key`, when that
+    /// is not this node and the node can take them. `None` = run locally.
+    fn route(&self, key: &[u8]) -> Option<u16>;
+    /// Whether this node may write consumer-group records: every member of
+    /// the cluster has shown it understands them (`features::STREAM_GROUPS`).
+    /// An older node would merge them as plain LWW and diverge.
+    fn writable(&self) -> bool;
+    /// Run `args` on `node` and return its reply.
+    fn forward<'a>(
+        &'a self,
+        node: u16,
+        args: Vec<Vec<u8>>,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::reply::Reply, ForwardErr>> + Send + 'a>>;
+}
+
 /// Ring-publish hook for the durable-before-publish budget write pipeline
 /// (design/13): the repl layer pushes these (ikey, value) pairs into the
 /// replication ring AFTER the WAL sync. Installed next to the commit hook.
@@ -157,6 +188,11 @@ pub struct Session {
     /// guards like the disk write-stop — refusing applies would silently
     /// diverge a follower, and convergent merges are how the node heals.
     pub internal: bool,
+    /// The connection identified itself as a Redis Cluster client (it asked
+    /// for the slot map with `CLUSTER SLOTS`/`SHARDS`/`NODES`, or sent
+    /// `READONLY`/`READWRITE`/`ASKING`): keyed commands for partitions this
+    /// node does not own get `-MOVED` (design/15). Cleared by `RESET`.
+    pub cluster_client: bool,
 }
 
 impl Session {
@@ -172,6 +208,7 @@ impl Session {
             should_close: false,
             multi: None,
             internal: false,
+            cluster_client: false,
         }
     }
 
@@ -209,6 +246,14 @@ pub struct Engine {
     /// installed by the server; None in embedded/single-node use — the
     /// CLUSTER family then answers KEYSLOT only and errors otherwise.
     pub cluster_topology: parking_lot::RwLock<Option<TopologyFn>>,
+    /// Per-pid MOVED lookup (design/15), installed with the topology
+    /// provider; None = never redirect.
+    pub cluster_route: parking_lot::RwLock<Option<RouteFn>>,
+    /// `MAREKVS_CLUSTER_REDIRECTS` (default on), live-settable via
+    /// `CONFIG SET cluster-redirects`: whether cluster clients get `-MOVED`
+    /// for keys this node does not own. Off = every node serves every key
+    /// to everyone through read-through, as before redirects existed.
+    pub cluster_redirects: std::sync::atomic::AtomicBool,
     /// Upstream-Redis replication control (REPLICAOF), installed by the server.
     pub replicaof: parking_lot::RwLock<Option<Arc<dyn ReplicaOfCtl>>>,
     /// Actual RESP listen port (INFO tcp_port), set by the server at boot.
@@ -254,6 +299,8 @@ pub struct Engine {
     /// client as opaque bytes, so a single un-upgraded peer keeps the whole
     /// cluster on the old LWW behaviour. Set by the repl stats task.
     pub counter_fields: std::sync::atomic::AtomicBool,
+    /// Where consumer-group commands run (see [`GroupRouter`]).
+    pub group_router: parking_lot::RwLock<Option<Arc<dyn GroupRouter>>>,
     /// Stable per-boot run id (40 hex chars, Redis convention).
     pub run_id: String,
     /// Prometheus registry + handles (design/07 §Observability).
@@ -293,6 +340,24 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+/// `MAREKVS_CLUSTER_REDIRECTS`: `on`/`off` (also `yes`/`no`, `1`/`0`),
+/// default on. An unparseable value keeps the default, loudly.
+fn cluster_redirects_from_env() -> bool {
+    let Ok(v) = std::env::var("MAREKVS_CLUSTER_REDIRECTS") else {
+        return true;
+    };
+    match cmd::server::parse_switch(&v) {
+        Some(b) => b,
+        None => {
+            tracing::warn!(
+                value = %v,
+                "MAREKVS_CLUSTER_REDIRECTS must be on or off; keeping the default (on)"
+            );
+            true
+        }
+    }
 }
 
 impl Engine {
@@ -338,11 +403,14 @@ impl Engine {
             cluster_info: parking_lot::RwLock::new(None),
             replication_info: parking_lot::RwLock::new(None),
             cluster_topology: parking_lot::RwLock::new(None),
+            cluster_route: parking_lot::RwLock::new(None),
+            cluster_redirects: std::sync::atomic::AtomicBool::new(cluster_redirects_from_env()),
             replicaof: parking_lot::RwLock::new(None),
             write_stopped,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             compaction_stopped,
             counter_fields: std::sync::atomic::AtomicBool::new(false),
+            group_router: parking_lot::RwLock::new(None),
             tcp_port: std::sync::atomic::AtomicU16::new(6379),
             clients: std::sync::atomic::AtomicI64::new(0),
             metrics,
@@ -382,6 +450,10 @@ impl Engine {
         *self.budget_peer.write() = Some(p);
     }
 
+    pub fn set_group_router(&self, r: Arc<dyn GroupRouter>) {
+        *self.group_router.write() = Some(r);
+    }
+
     pub fn set_read_through(&self, rt: Arc<dyn ReadThrough>) {
         *self.read_through.write() = Some(rt);
     }
@@ -396,6 +468,11 @@ impl Engine {
 
     pub fn set_cluster_topology(&self, f: TopologyFn) {
         *self.cluster_topology.write() = Some(f);
+    }
+
+    /// Install the per-pid MOVED lookup (see [`RouteFn`]).
+    pub fn set_cluster_route(&self, f: RouteFn) {
+        *self.cluster_route.write() = Some(f);
     }
 
     pub fn set_replicaof(&self, ctl: Arc<dyn ReplicaOfCtl>) {
@@ -535,6 +612,11 @@ impl Engine {
                 | "XDEL"
                 | "XTRIM"
                 | "XSETID"
+                | "XGROUP"
+                | "XREADGROUP"
+                | "XACK"
+                | "XCLAIM"
+                | "XAUTOCLAIM"
                 | "PFADD"
                 | "PFMERGE"
                 | "EVAL"
@@ -719,11 +801,15 @@ impl Engine {
                 | "XLEN"
                 | "XRANGE"
                 | "XREVRANGE"
-                | "XREAD"
                 | "XDEL"
                 | "XTRIM"
                 | "XSETID"
                 | "XINFO"
+                | "XGROUP"
+                | "XACK"
+                | "XCLAIM"
+                | "XAUTOCLAIM"
+                | "XPENDING"
                 | "BG.RESERVE"
                 | "BG.COMMIT"
                 | "BG.RELEASE"
@@ -769,9 +855,22 @@ impl Engine {
     /// server's concurrent pipeline batcher for `parallel_safe` commands
     /// only). Returns the serialized reply bytes.
     pub async fn dispatch_data(self: &Arc<Self>, resp3: bool, args: Vec<Vec<u8>>) -> Vec<u8> {
+        self.dispatch_data_as(resp3, false, args).await
+    }
+
+    /// [`dispatch_data`](Self::dispatch_data) for a connection that may be a
+    /// cluster client: a batched command gets the same MOVED check as one
+    /// the connection runs on its own session.
+    pub async fn dispatch_data_as(
+        self: &Arc<Self>,
+        resp3: bool,
+        cluster_client: bool,
+        args: Vec<Vec<u8>>,
+    ) -> Vec<u8> {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut sess = Session::new(u64::MAX, tx);
         sess.resp3 = resp3;
+        sess.cluster_client = cluster_client;
         sess.authenticated = true; // batcher only runs on authed connections
         let mut out = ReplyBuf::new(resp3);
         self.dispatch(&mut sess, args, &mut out).await;
@@ -856,6 +955,17 @@ impl Engine {
             _ => {}
         }
 
+        // Redis Cluster redirect (design/15), for top-level commands only:
+        // MULTI queues returned above, EXEC and Lua run their commands
+        // through cmd::dispatch, so neither is ever redirected. Internal
+        // sessions (REPLICAOF apply) never identify as cluster clients.
+        if sess.cluster_client && !sess.internal {
+            if let Some(moved) = cmd::cluster::moved(self, &name, &args) {
+                moved.write(out);
+                return;
+            }
+        }
+
         let start = std::time::Instant::now();
         let reply = cmd::dispatch(self, sess, &name, args, out).await;
         let errored = matches!(reply, crate::reply::Reply::Err(_));
@@ -911,6 +1021,11 @@ mod write_command_tests {
             "LMPOP",
             "BLMPOP",
             "XSETID",
+            "XGROUP",
+            "XREADGROUP",
+            "XACK",
+            "XCLAIM",
+            "XAUTOCLAIM",
             "BG.CREATE",
             "BG.TOPUP",
             "BG.RESERVE",
@@ -962,6 +1077,7 @@ mod write_command_tests {
             "XRANGE",
             "XINFO",
             "OBJECT",
+            "XPENDING",
             "MEMORY",
             "PFCOUNT",
             "INFO",

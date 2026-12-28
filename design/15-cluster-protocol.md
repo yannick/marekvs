@@ -1,8 +1,9 @@
 # 15 — Redis Cluster Protocol (client-side routing)
 
 Status: **accepted** · Implements: CRC16 slot mapping + read-only `CLUSTER`
-command family · Deliberately excluded: `MOVED`/`ASK` redirects (phase 2),
-`CROSSSLOT` errors (never — see §Forgiving mode).
+command family + `MOVED` for self-identified cluster clients (phase 2) ·
+Deliberately excluded: `ASK` redirects, `CROSSSLOT` errors (never — see
+§Forgiving mode).
 
 ## Why
 
@@ -112,15 +113,19 @@ superset behavior:
   behavior (extra hop), never to an error. The cost: after a topology change,
   a cluster client keeps paying the forwarding hop until its own refresh
   (redis-rs refreshes on `MOVED`, on connection errors, and periodically).
-- **Phase 2 — `MOVED` for self-identified cluster clients.** Mark a session
-  cluster-aware when it issues `CLUSTER SLOTS`/`SHARDS`/`NODES`; for such
-  sessions reply `MOVED <slot> <ip:port>` when the first key's pid is not
-  locally owned, which triggers the client's map refresh. Non-cluster
-  sessions never see redirects. Not in this change because (a) it needs
-  per-command first-key extraction, and (b) the parallel batching path
-  (`dispatch_data`) is session-less — redirect gating there needs its own
-  design pass. `cluster_state`, slot coverage and correctness do not depend
-  on it.
+- **Phase 2 — `MOVED` for self-identified cluster clients (implemented).**
+  A session is cluster-aware once it issues `CLUSTER SLOTS`/`SHARDS`/`NODES`
+  or `READONLY`/`READWRITE`/`ASKING` (`MEMBERS`/`PARTITIONS` do not count:
+  the monitoring UI uses them). Such sessions get `MOVED <slot> <ip:port>`
+  for a top-level keyed command whose keys share one slot whose pid this
+  node does not own, pointing at the H1 `CLUSTER SLOTS` reports (Active,
+  with a `resp_addr`). Keys come from the `COMMAND` key specs (first/last/
+  step plus the movable-key layouts); the batcher passes the flag into
+  `dispatch_data_as`. Never inside MULTI/EXEC or Lua; paused while Joining
+  and for `MAREKVS_CLUSTER_REDIRECT_SETTLE_MS` after a view change, against
+  redirect loops between divergent views. Switch:
+  `MAREKVS_CLUSTER_REDIRECTS` (default on). User-facing description:
+  [docs/cluster-protocol.md](../docs/cluster-protocol.md#moved-redirects).
 
 ## Testing
 
@@ -133,6 +138,9 @@ superset behavior:
 - `tests/cluster_protocol.sh`: 3-node local cluster; asserts `CLUSTER
   KEYSLOT foo` == 12182, full 16384-slot coverage of the reported topology,
   MYID shape, and — the load-bearing check — that a key written anywhere is
-  readable by querying the reported slot master DIRECTLY (no `-c`; since
-  marekvs never sends `MOVED`, `redis-cli -c` would silently degenerate to
-  read-through and prove nothing about the map).
+  readable by querying the reported slot master DIRECTLY over a plain
+  connection (never redirected); then that exactly the non-owner sends
+  `MOVED` to that master, that `redis-cli -c` follows it, and a go-redis
+  `ClusterClient` (`tests/cluster_redirect/`) with a fresh map (0 redirects),
+  a stale map on identified connections (one redirect per command, all
+  followed) and a stale map on plain connections (0 redirects).

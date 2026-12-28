@@ -48,6 +48,7 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
           python3 tests/chaos/grudge.py --test
+          python3 tests/chaos/clockdist.py --test
       - name: ondaDB regression suites (including range mask reuse)
         working-directory: ondadb
         run: |
@@ -55,3 +56,61 @@ jobs:
           cargo test --locked
           cargo clippy --locked --all-targets --features unsafe-fastpath -- -D warnings
           cargo test --locked --features unsafe-fastpath
+
+  # cargo-fuzz smoke: every target for 60 s on each PR and on pushes to main
+  # (docker.yml calls this workflow). The fuzz crate depends only on
+  # marekvs-resp and marekvs-proto, so no ondaDB checkout is needed. The
+  # corpus is carried between runs in the Actions cache, so coverage builds
+  # up instead of restarting from the seeds every time.
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_FUZZ_VERSION: 0.13.2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          cache-bin: false
+      - name: cache cargo-fuzz
+        id: cargo-fuzz-bin
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-${{ env.CARGO_FUZZ_VERSION }}
+      - name: install cargo-fuzz
+        if: steps.cargo-fuzz-bin.outputs.cache-hit != 'true'
+        run: cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+      - name: restore fuzz corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: build fuzz targets
+        working-directory: fuzz
+        run: cargo fuzz build
+      - name: fuzz each target for 60 s
+        working-directory: fuzz
+        run: |
+          for t in $(cargo fuzz list); do
+            echo "::group::$t"
+            mkdir -p "corpus/$t"
+            cargo fuzz run "$t" "corpus/$t" "seeds/$t" -- \
+              -max_total_time=60 -timeout=5 -max_len=16384 -print_final_stats=1
+            echo "::endgroup::"
+          done
+      - name: save fuzz corpus
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+      - name: upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts

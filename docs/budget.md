@@ -1,7 +1,6 @@
 ---
 title: Distributed budgets
 description: BG.* — escrow-based budgets that many workers draw from without ever overspending, even under partitions and crashes.
-status: stable
 ---
 
 The `BG.*` command family gives you a **shared spending budget** that any

@@ -1,7 +1,6 @@
 ---
 title: Redis API reference
 description: The Redis command surface marekvs actually implements — taken from the dispatch table, not a wish list.
-status: mixed
 ---
 
 marekvs speaks RESP2 and RESP3. The tables below list the commands that are
@@ -32,9 +31,10 @@ nodes can briefly observe different values. See [Consistency](../consistency/).
 | `SHUTDOWN` `DEBUG` | Lifecycle / debug helpers. `DEBUG RECLAIM STATUS\|RUN\|RANGE lo hi\|ALL [FORCE]` drives this node's disk-reclaim worker — see [Disk reclaim](../disk-reclaim/). `DEBUG PERFCTX key [key ...]` reads the named string keys once on their shard and replies with ondaDB's read-path counters for that one read. `DEBUG READPROFILE [GET\|RESET\|ON\|OFF\|SAMPLE seconds]` reads or controls node-wide read profiling — see [Performance](../performance/#read-profiling). |
 | `PG.STATUS` `PG.PLAN` `PG.RESYNC` `PG.DROP` | marekvs extension: follow a PostgreSQL database — see [PostgreSQL replication](../postgresql/). |
 | `BACKUP` | marekvs extension: start (`BACKUP [FULL]`), inspect (`STATUS`, `LIST`) or `ABORT` this node's online backup — see [Backup & restore](../backup/). |
-| `CLUSTER INFO/MYID/KEYSLOT/SLOTS/SHARDS/NODES` | Read-only topology for cluster-aware client routing. See [Cluster protocol](../cluster-protocol/). |
+| `CLUSTER INFO/MYID/KEYSLOT/SLOTS/SHARDS/NODES` | Read-only topology for cluster-aware client routing. `SLOTS`, `SHARDS` and `NODES` mark the connection a cluster client, which then gets `MOVED` for keys this node does not own. See [Cluster protocol](../cluster-protocol/#moved-redirects). |
 | `CLUSTER MEMBERS` | marekvs extension: every member with `node`, `id`, `resp-addr` (nil if none), `gossip-port`, `generation`, `phase` (`joining`, `active` or `leaving`) and `myself`. |
 | `CLUSTER PARTITIONS` | marekvs extension: the owners of each of the 4096 partitions, indexed by partition id, primary first. A key's partition is `CLUSTER KEYSLOT` divided by 4. |
+| `READONLY` `READWRITE` `ASKING` | `OK`; mark the connection a cluster client. No other effect: any owner serves reads and writes, and marekvs never sends `ASK`. Error without cluster support. |
 
 A few settings are live-reconfigurable via `CONFIG SET`: `requirepass`,
 `lua-time-limit`, `loglevel`, and `read-profiling` (`yes`/`no`; per node,
@@ -140,16 +140,67 @@ collide on a position — see the [list caveat](../data-model/#lists).
 | Command | Notes |
 |---|---|
 | `XADD` `XLEN` `XDEL` `XTRIM` | Append / size / trim. |
-| `XRANGE` `XREVRANGE` `XREAD` | Read entries. |
+| `XRANGE` `XREVRANGE` | Read a range of entries. |
+| `XREAD` | Read from several streams; `BLOCK` waits (0 = forever), `$` means entries after the call, `+` the last entry. |
 | `XSETID` | Set last-generated-id metadata, with optional `ENTRIESADDED` and `MAXDELETEDID`. |
-| `XINFO STREAM` | Return stream metadata, length, first/last entry, and placeholder radix/group fields. |
+| `XGROUP CREATE` `SETID` `DESTROY` `CREATECONSUMER` `DELCONSUMER` `HELP` | Consumer groups; `CREATE` takes `MKSTREAM` and `ENTRIESREAD`, `SETID` takes `ENTRIESREAD`. |
+| `XREADGROUP` | `GROUP g c [COUNT n] [BLOCK ms] [NOACK] STREAMS key… id…`, with `>` for new entries or an id to re-read the consumer's pending history (deleted entries come back as `[id, nil]`). |
+| `XACK` | Acknowledge pending entries. |
+| `XPENDING` | Summary form, and the extended form with `IDLE`, a range (`-`, `+`, exclusive `(id`), `COUNT` and a consumer. |
+| `XCLAIM` | With `IDLE`, `TIME`, `RETRYCOUNT`, `FORCE`, `JUSTID`, `LASTID`; entries deleted from the stream are dropped from the pending list. |
+| `XAUTOCLAIM` | With `COUNT` and `JUSTID`; replies `[cursor, claimed, deleted ids]`. |
+| `XINFO STREAM` `GROUPS` `CONSUMERS` `HELP` | `STREAM` reports the group count and `recorded-first-entry-id`, and takes `FULL [COUNT n]` (groups, pending lists and consumers included). |
+
+Replies follow Redis 7.4 in RESP2 and RESP3 — `XREAD`/`XREADGROUP` are a map
+in RESP3 and an array of `[key, entries]` pairs in RESP2, `XINFO` replies are
+maps, and `entries-read` and `lag` follow Redis's bookkeeping (nil when
+deletions make them unknowable). `BLOCK` is the same ~50 ms poll as the list
+commands, so a blocked reader also wakes for entries that arrive by
+replication. A stream exists while its head is live, so an emptied stream and
+one made by `XGROUP CREATE … MKSTREAM` exist with length 0. `COPY` and
+`RENAME` carry the stream's consumer groups.
+
+**Where consumer-group commands run.** Every command that reads or writes
+group state runs on the stream partition's primary home: the node a client is
+connected to forwards it there (`marekvs_stream_group_forwards_total`) and
+relays the reply, so consumers attached to different nodes share one cursor
+and one pending list. The home is normally the node `CLUSTER SLOTS` reports
+as the slot's master, so cluster-aware clients skip the hop. Group state
+replicates to the other home replicas like any write and converges after concurrent changes — the rules are in
+[Consumer groups](../data-model/#consumer-groups).
 
 ```warning
-**Consumer groups are not implemented** — `XGROUP`, `XREADGROUP`, `XACK`,
-`XCLAIM`, `XAUTOCLAIM`, `XPENDING`, and `XINFO GROUPS`/`XINFO CONSUMERS` are
-absent. Streams provide raw, at-least-once entry operations plus basic stream
-metadata.
+**Delivery across nodes is at-least-once.** While every node agrees on the
+stream's primary home and can reach it, a new entry goes to exactly one
+consumer. When the client's node cannot reach that node it serves the command
+from its own replica, and during a membership change two nodes can each act as
+the home: then two consumers on different nodes can receive the same new entry
+before the group records converge (each entry ends up pending for one of them).
+A forwarded command that gets no answer within 2 s replies `TRYAGAIN`; it may
+have run, in which case its entries are pending for that consumer. Consumers
+must tolerate duplicates — as they already must in Redis when a consumer fails
+before acknowledging.
 ```
+
+Other differences from Redis:
+
+- Concurrent operations on different nodes resolve by fixed rules rather than
+  by order: an `XACK` beats a concurrent `XCLAIM` of the same entry, `DESTROY`
+  beats concurrent work on the group, `XGROUP SETID` beats a concurrent
+  `XREADGROUP` advance, and `DELCONSUMER` beats a concurrent claim of that
+  consumer's entries. Two concurrent re-deliveries of one entry count as one in
+  its delivery count.
+- A group read sees an entry written through another node once it has
+  replicated to the stream's home (typically milliseconds).
+- `lag` uses the stream's `entries-added` counter, which is last-writer-wins
+  across concurrent `XADD`s on different nodes, so it can undercount briefly.
+- During a rolling upgrade, commands that write group state fail with
+  `ERR consumer groups are unavailable …` until every member supports them.
+- `XACKDEL`, `XDELEX` and the `KEEPREF`/`DELREF`/`ACKED` options of `XADD` and
+  `XTRIM` (Redis 8.2) are not implemented; marekvs reports `redis_version`
+  7.4.
+- Inside Lua scripts the group commands run once on the script's node (no
+  forwarding); `BLOCK` is refused, as in Redis.
 
 ## HyperLogLog
 
@@ -268,12 +319,11 @@ These are **not** in the dispatch table, even though some clients or older desig
 notes assume them. Calling one returns an error:
 
 - **Keyspace:** `SORT`, `DUMP`, `RESTORE`, `MOVE`
-- **Stream:** consumer-group commands (`XGROUP`, `XREADGROUP`, `XACK`,
-  `XCLAIM`, `XAUTOCLAIM`, `XPENDING`, `XINFO GROUPS`, `XINFO CONSUMERS`)
+- **Stream:** `XACKDEL`, `XDELEX` (Redis 8.2)
 - **Cluster / HA:** `WAIT`, `FAILOVER`, `FUNCTION`. `CLUSTER SETSLOT`/`FORGET`/
   `MEET` are also absent — topology is gossip+HRW managed, not client-mutated.
-  (Read-only `CLUSTER` topology commands *are* implemented — see
-  [Cluster protocol](../cluster-protocol/).)
+  (Read-only `CLUSTER` topology commands and `MOVED` redirects *are*
+  implemented — see [Cluster protocol](../cluster-protocol/).)
 - **Modules / extras:** `GEO*`, bitfield/bit ops, `CLIENT TRACKING`
   (client-side caching)
 - **Transport:** no TLS.
@@ -288,10 +338,14 @@ notes assume them. Calling one returns an error:
 - **Expiry:** absolute deadlines decided at the origin, converging cluster-wide.
 - **Counters:** exact under concurrency (PN-counters).
 - **Blocking commands:** implemented via ~50 ms polling that also wakes on a
-  replicated push.
-- **Cluster routing:** no `MOVED`/`ASK` redirects, no `CROSSSLOT` errors — any
-  node serves any key, cluster-aware clients just get to skip the extra hop.
-  See [Cluster protocol](../cluster-protocol/).
+  replicated push (lists, sorted sets, `XREAD`, `XREADGROUP`).
+- **Cluster routing:** any node serves any key. A connection that identified
+  itself as a cluster client (`CLUSTER SLOTS`/`SHARDS`/`NODES`, `READONLY`,
+  `READWRITE`, `ASKING`) gets `-MOVED slot ip:port` for a keyed command whose
+  keys share one slot that this node does not own; every other command and
+  connection is served where it lands. No `ASK`; no `CROSSSLOT` outside Lua
+  scripts. `MAREKVS_CLUSTER_REDIRECTS=off` disables redirects. See
+  [Cluster protocol](../cluster-protocol/#moved-redirects).
 
 ## Where to go next
 

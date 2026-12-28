@@ -25,6 +25,8 @@ pub struct Metrics {
     pub commands_total: IntCounterVec,          // {cmd}
     pub command_errors_total: IntCounterVec,    // {cmd}
     pub command_duration_seconds: HistogramVec, // {cmd}
+    /// `-MOVED` replies sent to cluster clients (design/15).
+    pub cluster_redirects_total: IntCounter,
 
     // --- client connections / RESP traffic (server) ---
     pub connections_accepted_total: IntCounter,
@@ -262,6 +264,10 @@ pub struct Metrics {
     pub interest_rejected_total: IntCounter,
     pub bootstraps_completed_total: IntCounter,
     pub join_gate_timeouts_total: IntCounter,
+    /// Crash-repair delay (docs/membership.md "Crash handling").
+    pub repair_delayed_partitions: IntGauge,
+    pub repair_streaming_partitions: IntGauge,
+    pub repair_delay_partitions_total: IntCounterVec, // {event}
 
     // --- seed mode (plan 02; joiner unless noted) ---
     pub seed_active: IntGauge,
@@ -277,6 +283,12 @@ pub struct Metrics {
     /// Donor side.
     pub seed_sync_scanned_bytes_total: IntCounter,
     pub seed_restore_failures_total: IntCounter,
+    // --- stream consumer groups ---
+    /// Consumer-group commands sent to the stream's primary home, by result
+    /// (ok, unreachable = ran locally instead, timeout = client told to retry).
+    pub stream_group_forwards_total: IntCounterVec, // {result}
+    /// Forwarded consumer-group commands this node ran for a peer.
+    pub stream_group_served_total: IntCounter,
 
     // --- cluster (repl stats task) ---
     pub cluster_members: IntGauge,
@@ -430,6 +442,11 @@ impl Metrics {
             db_cf_config_create_only_drift,
             command_errors_total,
             command_duration_seconds,
+            cluster_redirects_total: counter!(
+                registry,
+                "marekvs_cluster_redirects_total",
+                "MOVED redirects sent to cluster clients for keys this node does not own"
+            ),
 
             connections_accepted_total: counter!(
                 registry,
@@ -874,6 +891,28 @@ impl Metrics {
                 "marekvs_join_gate_timeouts_total",
                 "Times the join gate was overridden by MAREKVS_JOIN_TIMEOUT_SECS"
             ),
+            repair_delayed_partitions: gauge!(
+                registry,
+                "marekvs_repair_delayed_partitions",
+                "Partitions gained through a lost owner whose repair is still delayed"
+            ),
+            repair_streaming_partitions: gauge!(
+                registry,
+                "marekvs_repair_streaming_partitions",
+                "Gained partitions being repaired by a bootstrap stream (reads stay read-through)"
+            ),
+            repair_delay_partitions_total: {
+                let v = IntCounterVec::new(
+                    Opts::new(
+                        "marekvs_repair_delay_partitions_total",
+                        "Gained partitions by repair-delay event (delayed, released, cancelled)",
+                    ),
+                    &["event"],
+                )
+                .unwrap();
+                registry.register(Box::new(v.clone())).unwrap();
+                v
+            },
             seed_active: gauge!(
                 registry,
                 "marekvs_seed_active",
@@ -933,6 +972,24 @@ impl Metrics {
                 registry.register(Box::new(v.clone())).unwrap();
                 v
             },
+            stream_group_forwards_total: {
+                let v = IntCounterVec::new(
+                    Opts::new(
+                        "marekvs_stream_group_forwards_total",
+                        "Consumer-group commands forwarded to the stream's primary home, by result \
+                         (ok, unreachable, timeout)",
+                    ),
+                    &["result"],
+                )
+                .unwrap();
+                registry.register(Box::new(v.clone())).unwrap();
+                v
+            },
+            stream_group_served_total: counter!(
+                registry,
+                "marekvs_stream_group_served_total",
+                "Forwarded consumer-group commands run on this node for a peer"
+            ),
             seed_purged_unowned_pids_total: counter!(
                 registry,
                 "marekvs_seed_purged_unowned_pids_total",

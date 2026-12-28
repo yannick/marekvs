@@ -16,6 +16,7 @@ pub mod server;
 pub mod set;
 pub mod stream;
 pub mod string;
+pub mod xgroup;
 pub mod zset;
 
 use std::sync::Arc;
@@ -188,6 +189,7 @@ async fn dispatch_inner(
 
         // --- cluster topology, read-only (design/15) ---
         "CLUSTER" => cluster::cluster(engine, sess, &args),
+        "READONLY" | "READWRITE" | "ASKING" => cluster::mark_cluster_client(engine, sess),
 
         // --- budgets (BG.*, design/13) ---
         "BG.CREATE" => budget::create(engine, &args).await,
@@ -420,6 +422,12 @@ async fn dispatch_inner(
         "XTRIM" => stream::xtrim(engine, &args).await,
         "XSETID" => stream::xsetid(engine, &args).await,
         "XINFO" => stream::xinfo(engine, &args).await,
+        "XGROUP" => xgroup::xgroup(engine, &args).await,
+        "XREADGROUP" => xgroup::xreadgroup(engine, &args).await,
+        "XACK" => xgroup::xack(engine, &args).await,
+        "XPENDING" => xgroup::xpending(engine, &args).await,
+        "XCLAIM" => xgroup::xclaim(engine, &args).await,
+        "XAUTOCLAIM" => xgroup::xautoclaim(engine, &args).await,
 
         // --- Lua scripting (design/11) ---
         "EVAL" => script::eval(engine, &args).await,

@@ -882,55 +882,71 @@ budget_clock_skew() {
   local J; J=$(mktemp)
   budget_worker 40 "$J" & local W=$!
   sleep 5
-  clock_bump 1 10
-  assert_skewed 1 0
+  : > "$CHAOS_DIR/clock.bumps"
+  clock_reset 1
+  clock_bump 1 10000
+  assert_skewed 1 10000
   sleep 8
-  clock_bump 2 -10
+  clock_bump 2 -10000
   sleep 8
   clock_reset 1; clock_reset 2
   wait $W || true
+  assert_clock_verified
   budget_oracle "$J"
 }
 
+# Grudge scenarios run at N (from the environment) but never below 5: with
+# fewer nodes a bridge or ring has no interesting shape. `N=7 just
+# chaos-debug` runs them at seven nodes; the topology is exact for any N.
+grudge_n() { echo $(( N > 5 ? N : 5 )); }
+
 # ── scenario: bridge_partition (debug, docker) ───────────────────────────
-# Jepsen bridge nemesis: two halves that can't see each other, plus a lone
-# bridge node that sees both — writes flow through the bridge and diverge on
-# the two sides. Heal, assert CRDT convergence + counter/set correctness.
-# Needs N=5 for a meaningful bridge (2 | 2 + bridge).
+# Jepsen bridge nemesis: bisect the nodes (smaller half first); the first
+# node of the second half — the bridge — still sees everyone, every other
+# node sees only its own half plus the bridge. Writes flow through the
+# bridge and diverge on the two sides. Heal, assert CRDT convergence +
+# counter/set correctness.
 bridge_partition() {
-  N=5 fresh_cluster
-  N=5 counter_workload chaos:cnt 40 & local W1=$!
-  N=5 set_workload chaos:set 40 & local W2=$!
-  N=5 register_workload chaos:reg 40 & local W3=$!
+  local gn; gn=$(grudge_n)
+  local N=$gn # dynamic scope: every helper below sees this N
+  fresh_cluster
+  counter_workload chaos:cnt 40 & local W1=$!
+  set_workload chaos:set 40 & local W2=$!
+  register_workload chaos:reg 40 & local W3=$!
   sleep 5
-  N=5 grudge_apply bridge
+  grudge_apply bridge
+  grudge_verify bridge
   sleep 15
-  N=5 grudge_heal
+  grudge_heal
   wait $W1 $W2 $W3
   sleep 3
-  N=5 check_counter chaos:cnt
-  N=5 check_set chaos:set
-  N=5 check_converged "LWW register" 45 get chaos:reg
-  N=5 check_replication_healed 90
+  check_counter chaos:cnt
+  check_set chaos:set
+  check_converged "LWW register" 45 get chaos:reg
+  check_replication_healed 90
 }
 
 # ── scenario: majority_ring (debug, docker) ──────────────────────────────
-# Jepsen majorities-ring: every node sees a (different) majority; no clean
-# two-component split, so placement/AE are maximally stressed. N=5.
+# Jepsen majorities-ring: every node sees a majority, no two the same one,
+# views as small as symmetry allows (grudge.py). No clean two-component
+# split, so placement/AE are maximally stressed.
 majority_ring() {
-  N=5 fresh_cluster
-  N=5 counter_workload chaos:cnt 40 & local W1=$!
-  N=5 set_workload chaos:set 40 & local W2=$!
+  local gn; gn=$(grudge_n)
+  local N=$gn # dynamic scope: every helper below sees this N
+  fresh_cluster
+  counter_workload chaos:cnt 40 & local W1=$!
+  set_workload chaos:set 40 & local W2=$!
   sleep 5
-  N=5 grudge_apply ring
+  grudge_apply ring
+  grudge_verify ring
   sleep 15
-  N=5 grudge_heal
+  grudge_heal
   wait $W1 $W2
   sleep 3
-  N=5 check_counter chaos:cnt
-  N=5 check_set chaos:set
-  N=5 check_converged "counter" 45 get chaos:cnt
-  N=5 check_replication_healed 90
+  check_counter chaos:cnt
+  check_set chaos:set
+  check_converged "counter" 45 get chaos:cnt
+  check_replication_healed 90
 }
 
 # ── scenario: slow_peer (debug, docker) ──────────────────────────────────
@@ -972,6 +988,61 @@ lossy_writes() {
   check_counter chaos:cnt 90
   check_set chaos:set 90
   check_converged "counter" 90 get chaos:cnt
+  check_replication_healed 120
+}
+
+# ── scenario: reorder_mesh (debug, docker) ───────────────────────────────
+# Jepsen's reorder packet behaviour on EVERY node's mesh nic: 20 % of
+# packets (75 % correlation) skip a 50 ms ±10 ms delay queue, so packets
+# overtake each other on every link. TCP (replication, AE, fetch) restores
+# order but pays in retransmits and duplicate ACKs; gossip is UDP and sees
+# the reordering raw. Under counter+set+register load the checkers must pass
+# and the cluster converge once the qdiscs are gone.
+reorder_mesh() {
+  require_debug "tc-netem packet faults"
+  fresh_cluster
+  counter_workload chaos:cnt 40 & local W1=$!
+  set_workload chaos:set 40 & local W2=$!
+  register_workload chaos:reg 40 & local W3=$!
+  sleep 5
+  local i
+  for i in $(seq 0 $((N - 1))); do net_reorder "$i"; done
+  for i in $(seq 0 $((N - 1))); do net_verify "$i" reorder; done
+  sleep 20
+  for i in $(seq 0 $((N - 1))); do net_clear "$i"; done
+  wait $W1 $W2 $W3
+  sleep 3
+  check_counter chaos:cnt 90
+  check_set chaos:set 90
+  check_converged "LWW register" 60 get chaos:reg
+  check_converged "counter" 60 get chaos:cnt
+  check_replication_healed 120
+}
+
+# ── scenario: duplicate_mesh (debug, docker) ─────────────────────────────
+# Jepsen's duplicate packet behaviour on every mesh nic: 20 % of packets
+# (75 % correlation) are sent twice. Duplicated gossip datagrams and
+# duplicated TCP segments must not double-apply anything: counters stay in
+# the Jepsen window (a double-applied increment shows up as INVENTED), sets
+# have no duplicates, everything converges.
+duplicate_mesh() {
+  require_debug "tc-netem packet faults"
+  fresh_cluster
+  counter_workload chaos:cnt 40 & local W1=$!
+  set_workload chaos:set 40 & local W2=$!
+  register_workload chaos:reg 40 & local W3=$!
+  sleep 5
+  local i
+  for i in $(seq 0 $((N - 1))); do net_duplicate "$i"; done
+  for i in $(seq 0 $((N - 1))); do net_verify "$i" duplicate; done
+  sleep 20
+  for i in $(seq 0 $((N - 1))); do net_clear "$i"; done
+  wait $W1 $W2 $W3
+  sleep 3
+  check_counter chaos:cnt 90
+  check_set chaos:set 90
+  check_converged "LWW register" 60 get chaos:reg
+  check_converged "counter" 60 get chaos:cnt
   check_replication_healed 120
 }
 
@@ -1061,28 +1132,35 @@ backpressure_no_drop() {
 }
 
 # ── scenario: clock_bump_skew (debug, apple) ─────────────────────────────
-# Per-VM clocks (apple) let us skew ONE node's wall clock while it takes
-# writes. The HLC receive rule must absorb it: a node bumped +N seconds must
-# not make its LWW writes win forever, and counters/sets stay exact. This is
-# the regression test the receive rule never had.
+# Per-VM clocks (apple) let us skew single nodes' wall clocks while they take
+# writes. Jepsen bump-gen: four rounds, each bumping a random non-empty node
+# subset by its own offset drawn from ±1.5^(6+U[0,25)) ms (11 ms .. 288 s,
+# log-uniform), with a reset of every clock between rounds. The HLC receive
+# rule must absorb it: a node bumped far ahead must not make its LWW writes
+# win forever, and counters/sets stay exact. The first round's offsets are
+# redrawn until they are >= 2 s, so the offset probe always has a skew it can
+# resolve (assert_clock_verified fails a run with none).
 clock_bump_skew() {
   require_debug "clock skew"
   [ "$BACKEND" = apple ] || { echo "  (skipped: clock skew needs the apple backend)"; return 0; }
   fresh_cluster
-  counter_workload chaos:cnt 45 & local W1=$!
-  set_workload chaos:set 45 & local W2=$!
-  register_workload chaos:reg 45 & local W3=$!
+  : > "$CHAOS_DIR/clock.bumps"
+  echo "  clock draws: CHAOS_SEED=$CHAOS_SEED"
+  clock_reset_random_all # baseline: every node at host time (ms)
+  counter_workload chaos:cnt 50 & local W1=$!
+  set_workload chaos:set 50 & local W2=$!
+  register_workload chaos:reg 50 & local W3=$!
   sleep 5
-  clock_bump 1 10      # node 1 jumps +10s
-  assert_skewed 1 0    # fail loudly if the bump was a no-op (vacuous test)
-  sleep 5
-  clock_bump 2 -10     # node 2 jumps -10s (into the past)
-  sleep 8
-  clock_bump 1 100     # node 1 far future
-  sleep 5
-  clock_reset 1; clock_reset 2
+  local round
+  for round in 0 1 2 3; do
+    if [ "$round" = 0 ]; then clock_bump_random 2000; else clock_bump_random; fi
+    sleep 6
+    clock_reset_random_all
+    sleep 3
+  done
   wait $W1 $W2 $W3
   sleep 3
+  assert_clock_verified
   check_counter chaos:cnt
   check_set chaos:set
   check_converged "LWW register after skew" 45 get chaos:reg
@@ -1090,21 +1168,38 @@ clock_bump_skew() {
 }
 
 # ── scenario: clock_strobe (debug, apple) ────────────────────────────────
-# Strobe one node's clock ±4s for 20s under load (Jepsen strobe): rapid
-# back-and-forth jumps, the harshest test of HLC monotonicity.
+# Jepsen strobe-gen: on a random non-empty node subset, each node's clock
+# flips between true time and true time + delta every period, for a
+# duration — delta 2^(2+U[0,16)) ms (4 ms .. 262 s), period 2^U[0,10) ms
+# (1 ms .. 1 s), duration U[0,32) s capped to the 30 s load window. One
+# verified bump (>= 2 s) first proves the clock can be moved at all.
 clock_strobe() {
   require_debug "clock strobe"
   [ "$BACKEND" = apple ] || { echo "  (skipped: clock strobe needs the apple backend)"; return 0; }
   fresh_cluster
-  counter_workload chaos:cnt 45 & local W1=$!
-  set_workload chaos:set 45 & local W2=$!
+  : > "$CHAOS_DIR/clock.bumps"
+  echo "  clock draws: CHAOS_SEED=$CHAOS_SEED"
+  clock_reset_random_all # baseline: every node at host time (ms)
+  counter_workload chaos:cnt 50 & local W1=$!
+  set_workload chaos:set 50 & local W2=$!
   sleep 5
-  clock_bump 1 8       # prove skew works before strobing
-  assert_skewed 1 0
-  clock_strobe_run 1 4 500 20   # ±4s, toggle every 500ms, for 20s
+  clock_bump_random 2000
+  clock_reset_random_all
+  local nodes i d p t pids=()
+  nodes=$(clockdist subset "$N" "$(next_seed)")
+  for i in $nodes; do
+    read -r d p t <<<"$(clockdist strobe "$(next_seed)" 30)"
+    clock_strobe_run "$i" "$d" "$p" "$t"
+    pids+=($!)
+  done
+  wait "${pids[@]}" || true
+  for i in $nodes; do
+    echo "  (strobe on node $i: $(cat "$CHAOS_DIR/strobe.$i" 2>/dev/null || echo '?') clock steps)"
+  done
+  clock_reset_random_all
   wait $W1 $W2
-  clock_reset 1
   sleep 3
+  assert_clock_verified
   check_counter chaos:cnt
   check_set chaos:set
   check_converged "counter after strobe" 45 get chaos:cnt

@@ -1,7 +1,6 @@
 ---
 title: Overview
 description: SSD-backed storage with JSON and Protobuf CRDTs, distributed budgets, Redis compatibility, convergent replication, and online backups.
-status: mixed
 ---
 
 **MareKVS** is a distributed key-value database written in Rust with a
@@ -24,7 +23,8 @@ during network partitions and provides eventual consistency.
 - **Distributed budgets:** reserve capacity from any node with escrow accounting
   that prevents overspending during partitions and crashes.
 - **Redis protocol support:** RESP2 and RESP3 on port `6379`, with strings,
-  hashes, sets, sorted sets, lists, streams, pub/sub, and HyperLogLog.
+  hashes, sets, sorted sets, lists, streams with consumer groups, pub/sub, and
+  HyperLogLog.
 - **Convergent replication:** deterministic merge rules reconcile concurrent
   writes according to each data type’s semantics.
 - **Demand-driven replication:** a node that reads a remote key caches it and
@@ -75,7 +75,9 @@ Use it for version review or reconciling edited branches. Start with the
 
 - **Consistency:** reads and writes do not use quorums. Two clients on different
   nodes may observe different values until replicas converge.
-- **Redis Cluster:** `MOVED` / `ASK` redirects and client-side slot routing are unsupported.
+- **Redis Cluster:** client-side slot routing and `MOVED` redirects (for connections
+  that identify as cluster clients) are supported; `ASK` and slot migration
+  commands are not — see [Cluster protocol](../cluster-protocol/).
 - **Access control:** authentication uses a single password. TLS and ACLs are unsupported.
 - **Persistence format:** Redis RDB/AOF files are unsupported. Recovery uses
   ondaDB storage, replication, and anti-entropy.

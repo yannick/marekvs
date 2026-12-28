@@ -1,7 +1,6 @@
 ---
 title: Replication
 description: How writes fan out, how nodes own partitions, and how interest-based caching spreads hot data — the fire-and-forget push path and its crash-safety.
-status: mixed
 ---
 
 marekvs replicates by **pushing**, not by quorum. A write commits locally, acks
@@ -171,23 +170,24 @@ One bounded ring per process: **128 MiB or 262,144 ops, whichever comes first**.
 Shard threads write (one producer segment per shard, sequenced by ondaDB seq);
 per-peer sender tasks hold read cursors.
 
-Today the ring batches **256 ops per `ReplBatch`**, pumping on notify or a 50 ms
-tick. When a peer's cursor falls off the ring tail (overrun), the sender drops
-the cursor, marks the shared partitions dirty, and stops streaming to that peer;
-recovery is `ResumeFrom` replay if the seq is still in the ring, else Merkle
-anti-entropy on the dirty pairs. **There are no unbounded disk hint queues** —
-the ring plus a tight anti-entropy period is the whole lag story.
-
-```planned
-**Byte-cap and flow control are designed but not yet implemented.**
-
-- The **256 KiB batch byte cap + 2 ms linger** are design targets; the code
-  caps by op count (256) and time (50 ms tick) only.
-- **Per-peer unacked-window / `AckSeq` flow control** (designed 4 MiB send
-  window): `AckSeq` frames are received and ignored today — there is no
-  send-window backpressure. Acks are meant to advance the sender's persisted
-  cursor floor without ever gating client acks.
-```
+A `ReplBatch` carries at most **256 ops or 1 MiB**. A single sender task pumps
+every peer. After a ring notify it **lingers** up to 2 ms
+(`MAREKVS_REPL_LINGER_US`, `0` = off) so that commits arriving close together
+share a frame. It pumps as soon as every connected peer has a full batch waiting
+past its cursor, and in any case when the linger runs out. A 50 ms tick pumps
+without a notify, which retries stalled windows and deferred entries. A lone write
+therefore reaches its peers about one linger later than without it (the timer
+is armed one 1 ms tokio tick early, so the wait is the linger plus the OS timer
+wake-up: 2.5 ms p50 measured on macOS). Under load the frames fill instead of
+carrying one commit each. Each peer has a **4 MiB unacknowledged send window**
+(`MAREKVS_REPL_WINDOW_BYTES`): the receiver answers every batch with `AckSeq`,
+which drains the window. A full window stalls that peer's lane only; its
+entries stay in the ring and are re-read once acks arrive, and client writes are
+never gated on acks. When a peer's cursor falls off the ring tail (overrun), the
+sender drops the cursor, marks the shared partitions dirty, and stops streaming
+to that peer; recovery is `ResumeFrom` replay if the seq is still in the ring,
+else Merkle anti-entropy on the dirty pairs. **There are no unbounded disk hint
+queues** — the ring plus a tight anti-entropy period is the whole lag story.
 
 ### Apply path (receiver)
 
@@ -203,40 +203,30 @@ hot data spreads to where it is used. Home nodes hold the subscription state in
 memory:
 
 ```rust
-interest:      HashMap<Pid, HashMap<Bytes /*userkey*/, SmallVec<[(NodeId, Instant); 4]>>>
-part_interest: HashMap<Pid, HashMap<NodeId, Instant>>   // escalated whole-partition subs
+interest: HashMap<Pid, HashMap<Vec<u8> /* userkey */, HashMap<NodeId, Instant>>>
 ```
 
 Exact keys are tracked, not bloom filters: false positives would fan writes to
 uninterested nodes, and blooms can't expire entries.
 
-**Lifecycle (implemented):**
+**Lifecycle:**
 
 | Event | Behavior |
 |---|---|
 | Create | First remote `GET`: `FetchResp` carries the value **and** a lease (`interest_lease = 60 s`). Fetch implies subscribe — one RTT. Collections subscribe at collection granularity (head + all elements, one lease). |
 | Lease-expired read | The cached value stays on disk; an in-memory lease table gates freshness. A read of an expired-lease key sends `Check{ikey, hlc}` to H1 → `Fresh` (re-arm) or `Newer{env, payload}` (merge, re-arm). Cheaper than a refetch for large values. |
 | Subscriber restart | The lease table is memory-only, so every non-home local key is lease-expired → lazy revalidation on first read. No resubscription storm. |
-
-```planned
-**Renew, escalation, and the entry cap are designed but not wired up.**
-
-- **Interest renew interval** (design 15 s): the `InterestRenew` message exists
-  and is handled, but it is never sent — leases refresh by re-fetch on expiry
-  instead.
-- **Whole-partition escalation** (`interest_escalate`, design 4096 key-leases
-  per partition): converting a heavy subscriber into a partition-level shadow
-  replica is unimplemented.
-- **`interest_max_entries`** (design 1,000,000, LRU-evicted): there is no cap or
-  LRU on the interest map today; expired entries are GC'd each AE round.
-```
+| Entry cap | The map holds at most `MAREKVS_INTEREST_MAX_ENTRIES` (1,000,000) leases. At the cap a new registration is rejected — that key falls back to the 60 s lease bound — while existing leases still refresh; rejections count in `marekvs_interest_rejected_total`. Expired entries are dropped each AE round. |
 
 ## Read path
 
 `GET k` at node `X`, with `p = pid(k)`:
 
 1. **`X ∈ owners(p)`** → serve locally (envelope decode, TTL check). May be
-   behind an in-flight push — that is AP, bounded by anti-entropy.
+   behind an in-flight push — that is AP, bounded by anti-entropy. A partition
+   `X` gained because an owner dropped out of placement is the exception until
+   it is repaired: it is read through the surviving owners as in step 4 (see
+   [crash handling](../membership/#crash-handling)).
 2. **`X` caches `k`, lease valid** → serve locally.
 3. **`X` caches `k`, lease expired/invalid** → `Check` to H1(p), merge if newer,
    serve, re-arm.
@@ -255,6 +245,28 @@ uninterested nodes, and blooms can't expire entries.
 **Freshness honesty:** per-connection read-your-writes and monotonic reads hold
 (local-commit-first plus HLC max-wins merges). Nothing is promised across
 connections.
+
+## Consumer-group commands
+
+Writes normally commit on whichever node receives them. Stream consumer-group
+commands (`XGROUP`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`,
+`XINFO`) are the exception: the receiving node forwards them to `H1` of the
+stream's partition as a `StreamGroupCmd` on the ctl connection and relays the
+`StreamGroupResp`, so one node per stream hands out new entries. `H1` runs the
+command off its incoming-message loop and replicates the resulting records like
+any local write. A blocked `XREADGROUP` keeps its poll on the client's node and
+forwards each attempt.
+
+| Case | Behaviour |
+|---|---|
+| This node is `H1` | Runs locally. |
+| `H1` not connected, or not announcing `features::STREAM_GROUPS` | Runs on this node's replica (at-least-once across nodes; counted as `unreachable` in `marekvs_stream_group_forwards_total`). |
+| No answer within 2 s | `TRYAGAIN` to the client; the command may have run on `H1`. |
+| Inside a Lua script | Runs locally (a script cannot wait for the network). |
+
+The forwarded request is never forwarded again, so views that disagree about
+`H1` cannot make it loop. See [Consumer groups](../data-model/#consumer-groups)
+for the records and their merges.
 
 ## Pub/Sub
 

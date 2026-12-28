@@ -1,0 +1,11 @@
+MULTI
+INCR a
+SADD s x y z
+EXEC
+EVAL "return redis.call('GET', KEYS[1])" 1 k
+
+*2
+$4
+ECHO
+$20
+¥vLG†“/q/±/àDå³ßŸ

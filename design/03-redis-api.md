@@ -104,13 +104,14 @@ reports the true live count ([02-data-model.md](02-data-model.md#lists-per-eleme
 | Commands | Tier |
 |---|---|
 | XADD, XLEN, XRANGE, XREVRANGE, XREAD, XDEL, XTRIM, XSETID, XINFO STREAM | v1 |
-| XGROUP, XREADGROUP, XACK, XPENDING, XCLAIM, XAUTOCLAIM, XINFO GROUPS/CONSUMERS | v1.1 |
+| XGROUP, XREADGROUP, XACK, XPENDING, XCLAIM, XAUTOCLAIM, XINFO GROUPS/CONSUMERS | ✓ — run on the stream's primary home; group records merge as CRDTs (docs/data-model.md §Consumer groups) |
 
 XADD auto-ids embed the origin node in the sequence half — ids are unique
 cluster-wide and streams merge as a union
-([02-data-model.md](02-data-model.md#streams)). **Caveat:** consumer-group
-state is LWW; concurrent XREADGROUP on different nodes can double-deliver.
-Streams are at-least-once cross-node in v1.
+([02-data-model.md](02-data-model.md#streams)). Consumer-group commands are
+forwarded to the partition's primary home, which serializes deliveries; only
+when that node is unreachable (or during a membership change) can two nodes
+deliver the same entry — at-least-once across nodes.
 
 ### HyperLogLog
 

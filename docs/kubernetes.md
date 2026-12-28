@@ -1,7 +1,6 @@
 ---
 title: Kubernetes
 description: Run marekvs as a StatefulSet — identity from the pod ordinal, headless-Service gossip seeding, graceful drain, and safe scaling.
-status: implemented
 ---
 
 marekvs is Kubernetes-native, but it leans on the apiserver **only for
@@ -321,10 +320,9 @@ rolling update naturally respects the health rule.
 ## Observability
 
 - **Prometheus** on `:9121/metrics`: the `marekvs_cluster_*` gauges
-  (`members`, `effective_rf_min`, `underreplicated_partitions`), a per-partition
-  staleness gauge (worst-case age of the last anti-entropy round), per-peer
-  cursor lag, interest-table size, fetch/check rates, per-command RESP
-  latencies, and the storage engine's cache, compaction and format-upgrade
+  (`members`, `effective_rf_min`, `underreplicated_partitions`), anti-entropy
+  rounds and repairs, interest-table size, read-through fetch rates,
+  per-command RESP latencies, and the storage engine's cache, compaction and format-upgrade
   statistics. The [metrics reference](../metrics/) lists every series and
   suggests alert rules. Read profiling (`marekvs_db_read_profile_*`) is off
   by default; switch it on per pod with `CONFIG SET read-profiling yes` when

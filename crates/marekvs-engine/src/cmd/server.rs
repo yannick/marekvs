@@ -104,6 +104,7 @@ pub fn reset(engine: &Arc<Engine>, sess: &mut Session) -> Reply {
     sess.psubs.clear();
     sess.resp3 = false;
     sess.authenticated = engine.requirepass.read().is_empty();
+    sess.cluster_client = false;
     Reply::Simple("RESET")
 }
 
@@ -244,7 +245,7 @@ fn loglevel_to_filter(level: &str) -> String {
 }
 
 /// `yes`/`no`, `on`/`off`, `1`/`0`, case-insensitive.
-fn parse_switch(v: &str) -> Option<bool> {
+pub(crate) fn parse_switch(v: &str) -> Option<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "yes" | "on" | "1" => Some(true),
         "no" | "off" | "0" => Some(false),
@@ -275,6 +276,18 @@ pub fn config(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                 ("lua-time-limit", limit.clone()),
                 ("busy-reply-threshold", limit),
                 ("loglevel", engine.log_filter.read().clone()),
+                (
+                    "cluster-redirects",
+                    if engine
+                        .cluster_redirects
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                    .into(),
+                ),
                 (
                     "read-profiling",
                     if engine.store.db.read_profiling_enabled() {
@@ -357,6 +370,16 @@ pub fn config(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
                                 ))
                             }
                         }
+                    }
+                    "cluster-redirects" => {
+                        let Some(on) = parse_switch(&val) else {
+                            return Reply::err(format!(
+                                "ERR CONFIG SET failed - argument must be 'yes' or 'no' for '{key}'"
+                            ));
+                        };
+                        engine
+                            .cluster_redirects
+                            .store(on, std::sync::atomic::Ordering::Relaxed);
                     }
                     "read-profiling" => {
                         let Some(on) = parse_switch(&val) else {

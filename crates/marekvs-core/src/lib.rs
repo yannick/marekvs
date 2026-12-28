@@ -14,6 +14,7 @@ pub mod merge;
 pub mod pdoc;
 pub mod protohead;
 pub mod score;
+pub mod streamgroup;
 
 pub use envelope::{Envelope, RecordType, COLLECTION_HEAD, ENVELOPE_LEN, TOMBSTONE};
 pub use hlc::{hlc_pack, hlc_phys_ms, Hlc};

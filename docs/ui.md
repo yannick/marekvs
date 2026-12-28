@@ -1,7 +1,6 @@
 ---
 title: Monitoring UI
 description: marekvs-ui — live fleet status and metrics, the partition map, a keyspace explorer sized with MEMORY USAGE, and key editing, in one binary.
-status: implemented
 ---
 
 [marekvs-ui](https://github.com/yannick/marekvs-ui) watches a marekvs cluster

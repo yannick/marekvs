@@ -34,12 +34,14 @@ pub enum ProtoError {
 /// One replicated operation: full internal key + verbatim stored value
 /// (19-byte envelope + payload).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ReplOp {
     pub ikey: Vec<u8>,
     pub value: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ReplBatch {
     pub origin: NodeId,
     /// Origin's ondaDB commit sequence of the first op (cursor resume).
@@ -91,10 +93,17 @@ pub mod features {
     /// but only for a peer announcing this bit; an older peer would drop the
     /// connection on the unknown variant.
     pub const FRAGMENT: u32 = 1 << 3;
-    pub const ALL: u32 = COUNTER_FIELD | COLD_PROOF | SEED_SYNC | FRAGMENT;
+    /// The peer understands stream consumer-group records (`Tag::StreamGroup`,
+    /// merged by `marekvs_core::streamgroup::merge_stream_group`) and serves
+    /// forwarded consumer-group commands ([`PeerMsg::StreamGroupCmd`]). An
+    /// older peer would merge those records as plain LWW and diverge, so no
+    /// node writes one until every member of the view announces this bit.
+    pub const STREAM_GROUPS: u32 = 1 << 4;
+    pub const ALL: u32 = COUNTER_FIELD | COLD_PROOF | SEED_SYNC | FRAGMENT | STREAM_GROUPS;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum PeerMsg {
     /// First message on every connection: identify the dialer and announce
     /// what it can speak.
@@ -337,10 +346,25 @@ pub enum PeerMsg {
     AuthProof {
         mac: [u8; 32],
     },
+    // APPEND ONLY. Send only to a peer that advertises features::STREAM_GROUPS.
+    /// Run one consumer-group command (`XREADGROUP`, `XACK`, `XGROUP` …) on
+    /// the receiver, which is the primary home of the stream's partition:
+    /// the per-stream serialization point that keeps concurrent consumers on
+    /// different nodes from being handed the same new entries.
+    StreamGroupCmd {
+        id: u64,
+        args: Vec<Vec<u8>>,
+    },
+    /// The reply, encoded with `marekvs_engine::reply::Reply::encode_wire`.
+    StreamGroupResp {
+        id: u64,
+        reply: Vec<u8>,
+    },
 }
 
 /// One range of a [`PeerMsg::SeedDigests`] batch.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct SeedRange {
     /// Last internal key of the range (inclusive); empty = partition end.
     pub end: Vec<u8>,
@@ -352,6 +376,7 @@ pub struct SeedRange {
 
 /// Token identity on the wire (client form is `gen-hlc-node-epoch` hex).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct BudgetTokenId {
     pub gen: u64,
     pub hlc: u64,
@@ -360,6 +385,7 @@ pub struct BudgetTokenId {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct BudgetGrantWire {
     /// Client-facing token id string bytes.
     pub token: Vec<u8>,
@@ -369,6 +395,7 @@ pub struct BudgetGrantWire {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum BudgetErrKind {
     Exhausted,
     NoBudget,
@@ -379,6 +406,7 @@ pub enum BudgetErrKind {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum ConnKind {
     Ctl,
     Bulk,
@@ -423,12 +451,27 @@ pub fn encode_any(msg: &PeerMsg) -> Result<Encoded, ProtoError> {
 
 /// Split an encoded message body into ready-to-write fragment frames.
 pub fn fragment_frames(id: u64, body: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
-    let n = body.len().div_ceil(FRAGMENT_CHUNK).max(1);
-    body.chunks(FRAGMENT_CHUNK).enumerate().map(move |(i, c)| {
+    fragment_frames_sized(id, body, FRAGMENT_CHUNK)
+}
+
+/// [`fragment_frames`] with an explicit payload size per fragment (at most
+/// [`FRAGMENT_CHUNK`]; the fuzz round-trip target uses tiny chunks so that a
+/// small message still crosses several fragments). An empty body yields one
+/// empty `last` fragment.
+pub fn fragment_frames_sized(
+    id: u64,
+    body: &[u8],
+    chunk: usize,
+) -> impl Iterator<Item = Vec<u8>> + '_ {
+    let chunk = chunk.clamp(1, FRAGMENT_CHUNK);
+    let n = body.len().div_ceil(chunk).max(1);
+    (0..n).map(move |i| {
+        let from = (i * chunk).min(body.len());
+        let to = (from + chunk).min(body.len());
         encode(&PeerMsg::Fragment {
             id,
             last: i + 1 == n,
-            data: c.to_vec(),
+            data: body[from..to].to_vec(),
         })
         .expect("a fragment is always below MAX_FRAME")
     })
@@ -491,6 +534,98 @@ pub fn decode(buf: &[u8]) -> Result<Option<(PeerMsg, usize)>, ProtoError> {
     Ok(Some((msg, 4 + len)))
 }
 
+/// Streaming receive side of one mesh connection: socket bytes in, whole
+/// messages out, with [`PeerMsg::Fragment`]s reassembled.
+///
+/// Consumed frames are dropped from the front of the buffer only once they
+/// make up at least half of it, so the bytes moved by compaction never exceed
+/// the bytes consumed. Draining after every frame instead is quadratic in the
+/// number of frames per read: one 64 KiB read holding two thousand small acks
+/// moved the remaining buffer two thousand times.
+#[derive(Default)]
+pub struct FrameDecoder {
+    buf: Vec<u8>,
+    /// Start of the first unconsumed byte in `buf`.
+    start: usize,
+    reassembly: Reassembler,
+    /// Bytes moved by compaction (amortization regression test).
+    #[cfg(test)]
+    moved: usize,
+}
+
+impl FrameDecoder {
+    /// An empty decoder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A decoder whose stream starts with `preread` (bytes read past the
+    /// handshake).
+    pub fn with_buffer(preread: Vec<u8>) -> Self {
+        FrameDecoder {
+            buf: preread,
+            ..Self::default()
+        }
+    }
+
+    /// Append socket bytes.
+    pub fn feed(&mut self, data: &[u8]) {
+        self.compact();
+        self.buf.extend_from_slice(data);
+    }
+
+    /// Bytes received but not yet consumed.
+    pub fn buffered(&self) -> usize {
+        self.buf.len() - self.start
+    }
+
+    /// The next complete frame as sent, fragments included. `Ok(None)` means
+    /// more bytes are needed. After an error the stream cannot be
+    /// resynchronized: drop the connection.
+    pub fn next_frame(&mut self) -> Result<Option<PeerMsg>, ProtoError> {
+        match decode(&self.buf[self.start..])? {
+            Some((msg, used)) => {
+                self.start += used;
+                Ok(Some(msg))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The next complete message: a plain frame, or the message carried by a
+    /// finished run of fragments.
+    pub fn next_msg(&mut self) -> Result<Option<PeerMsg>, ProtoError> {
+        loop {
+            match self.next_frame()? {
+                None => return Ok(None),
+                Some(PeerMsg::Fragment { id, last, data }) => {
+                    if let Some(whole) = self.reassembly.push(id, last, data)? {
+                        return Ok(Some(whole));
+                    }
+                }
+                Some(msg) => return Ok(Some(msg)),
+            }
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.start == 0 {
+            return;
+        }
+        if self.start == self.buf.len() {
+            self.buf.clear();
+            self.start = 0;
+        } else if self.start >= self.buf.len() - self.start {
+            #[cfg(test)]
+            {
+                self.moved += self.buf.len() - self.start;
+            }
+            self.buf.drain(..self.start);
+            self.start = 0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,6 +646,25 @@ mod tests {
         let (decoded, consumed) = decode(&frame).unwrap().unwrap();
         assert_eq!(consumed, frame.len());
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn stream_group_forwarding_roundtrips() {
+        for msg in [
+            PeerMsg::StreamGroupCmd {
+                id: 11,
+                args: vec![b"".to_vec(), b"XACK".to_vec(), b"s".to_vec(), b"g".to_vec()],
+            },
+            PeerMsg::StreamGroupResp {
+                id: 11,
+                reply: vec![3, 0, 0, 0, 0, 0, 0, 0, 1],
+            },
+        ] {
+            let frame = encode(&msg).unwrap();
+            let (decoded, consumed) = decode(&frame).unwrap().unwrap();
+            assert_eq!(consumed, frame.len());
+            assert_eq!(decoded, msg);
+        }
     }
 
     #[test]
@@ -616,7 +770,8 @@ mod proto_tests {
             features::COUNTER_FIELD
                 | features::COLD_PROOF
                 | features::SEED_SYNC
-                | features::FRAGMENT,
+                | features::FRAGMENT
+                | features::STREAM_GROUPS,
             "a capability bit was added to ALL — confirm the code that honours \
              it landed in the same change"
         );
@@ -815,5 +970,88 @@ mod fragment_tests {
         let proof = postcard::to_allocvec(&PeerMsg::AuthProof { mac: [0; 32] }).unwrap();
         assert_eq!(challenge[0], frag[0] + 1);
         assert_eq!(proof[0], frag[0] + 2);
+    }
+}
+
+#[cfg(test)]
+mod frame_decoder_tests {
+    use super::*;
+
+    fn acks(n: u64) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for seq in 0..n {
+            wire.extend(encode(&PeerMsg::AckSeq { origin: 1, seq }).unwrap());
+        }
+        wire
+    }
+
+    /// Regression: the mesh reader drained its buffer after every frame, so a
+    /// read holding k small frames moved O(k * buffer) bytes. Compaction must
+    /// move at most as many bytes as were consumed, however the stream is cut.
+    #[test]
+    fn compaction_is_amortized() {
+        let wire = acks(20_000);
+        for read in [1usize, 7, 64 * 1024, wire.len()] {
+            let mut d = FrameDecoder::new();
+            let mut got = 0u64;
+            for piece in wire.chunks(read) {
+                d.feed(piece);
+                while let Some(msg) = d.next_msg().unwrap() {
+                    assert_eq!(
+                        msg,
+                        PeerMsg::AckSeq {
+                            origin: 1,
+                            seq: got
+                        }
+                    );
+                    got += 1;
+                }
+            }
+            assert_eq!(got, 20_000);
+            assert_eq!(d.buffered(), 0);
+            assert!(
+                d.moved <= wire.len(),
+                "read size {read}: compaction moved {} bytes for a {}-byte stream",
+                d.moved,
+                wire.len()
+            );
+        }
+    }
+
+    #[test]
+    fn preread_bytes_and_fragments_reassemble() {
+        let msg = PeerMsg::Publish {
+            channel: b"news".to_vec(),
+            payload: (0..=255).collect(),
+        };
+        let body = postcard::to_allocvec(&msg).unwrap();
+        let mut wire = encode(&PeerMsg::Ping { nonce: 3 }).unwrap();
+        for f in fragment_frames_sized(7, &body, 10) {
+            wire.extend(f);
+        }
+        wire.extend(encode(&PeerMsg::Pong { nonce: 4 }).unwrap());
+        let (head, tail) = wire.split_at(5);
+        let mut d = FrameDecoder::with_buffer(head.to_vec());
+        assert_eq!(d.next_msg().unwrap(), None);
+        d.feed(tail);
+        assert_eq!(d.next_msg().unwrap(), Some(PeerMsg::Ping { nonce: 3 }));
+        assert_eq!(d.next_msg().unwrap(), Some(msg));
+        assert_eq!(d.next_msg().unwrap(), Some(PeerMsg::Pong { nonce: 4 }));
+        assert_eq!(d.next_msg().unwrap(), None);
+    }
+
+    #[test]
+    fn empty_body_is_one_last_fragment() {
+        let frames: Vec<_> = fragment_frames_sized(1, &[], 4).collect();
+        assert_eq!(frames.len(), 1);
+        let (m, _) = decode(&frames[0]).unwrap().unwrap();
+        assert_eq!(
+            m,
+            PeerMsg::Fragment {
+                id: 1,
+                last: true,
+                data: vec![]
+            }
+        );
     }
 }

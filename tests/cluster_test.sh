@@ -187,6 +187,36 @@ $R2 incr rt:cnt >/dev/null
 converge "INCR folds remote base (node0)" "7" 30 $R0 get rt:cnt
 converge "INCR folds remote base (node1)" "7" 30 $R1 get rt:cnt
 
+echo "--- consumer groups: consumers on different nodes share one cursor"
+# Every group command runs on the stream's primary home, so consumers
+# attached to different nodes are never handed the same new entry.
+$R0 del cg:s >/dev/null
+for i in $(seq 1 30); do $R0 xadd cg:s "$i-0" f "$i" >/dev/null; done
+converge "entries on node1" "30" 20 $R1 xlen cg:s
+converge "entries on node2" "30" 20 $R2 xlen cg:s
+$R1 xgroup create cg:s g 0 >/dev/null
+cg_out=$(mktemp)
+for p in $P0 $P1 $P2; do
+  (for _ in $(seq 1 10); do
+    redis-cli -h "$HOST" -p "$p" xreadgroup group g "c$p" count 1 streams cg:s '>'
+  done) >>"$cg_out" &
+done
+wait
+cg_ids=$(grep -E '^[0-9]+-0$' "$cg_out" | sort)
+rm -f "$cg_out"
+if [ "$(echo "$cg_ids" | wc -l | tr -d ' ')" = 30 ] && [ -z "$(echo "$cg_ids" | uniq -d)" ]; then
+  echo "ok: 30 entries delivered once each across 3 nodes"
+else
+  echo "FAIL: XREADGROUP across nodes delivered [$(echo "$cg_ids" | tr '\n' ' ')]"
+  fail=1
+fi
+converge "XPENDING on node0" "30" 20 bash -c "$R0 xpending cg:s g | head -1"
+converge "XPENDING on node2" "30" 20 bash -c "$R2 xpending cg:s g | head -1"
+# shellcheck disable=SC2086 # the ids are separate arguments
+acked=$($R2 xack cg:s g $(echo "$cg_ids" | tr '\n' ' '))
+if [ "$acked" = 30 ]; then echo "ok: XACK through node2"; else echo "FAIL: XACK got [$acked]"; fail=1; fi
+converge "PEL empty seen from node1" "0" 20 bash -c "$R1 xpending cg:s g | head -1"
+
 echo "--- INFO reports cluster"
 if $R0 info cluster | grep -q "cluster_enabled:1"; then
   echo "ok: INFO cluster section"

@@ -1,7 +1,6 @@
 ---
 title: Quickstart
 description: Run a 1-node or 3-node marekvs cluster from the published images — Docker and Apple containers.
-status: implemented
 ---
 
 Get a marekvs endpoint on `:6379` in one command, then scale it to a real

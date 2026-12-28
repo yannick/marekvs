@@ -1,7 +1,6 @@
 ---
 title: Architecture
 description: The five subsystems inside one marekvs node, the shard-thread storage model, and how the crates fit together.
-status: mixed
 ---
 
 Every marekvs node is a single Rust process, built from a small cargo workspace.
@@ -71,7 +70,7 @@ design. marekvs is AP and coordination-free. Any node can serve any key.
 
 `marekvs-engine` holds the `Engine`, the per-connection `Session`, and the
 command families under `marekvs-engine::cmd` (`string`, `list`, `set`, `hash`,
-`zset`, `stream`, `generic`, `pubsub`, `server`, `script`). Each handler parses
+`zset`, `stream`, `xgroup`, `generic`, `pubsub`, `server`, `script`). Each handler parses
 its arguments, derives the partition (`pid`) from the key, submits a storage job
 to the shard thread that owns that partition, and builds the reply. Multi-key
 commands group their keys per shard and run per-shard batches.

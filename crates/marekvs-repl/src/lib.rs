@@ -5,6 +5,7 @@
 pub mod ae;
 pub mod auth;
 pub mod mesh;
+mod repair_delay;
 pub mod ring;
 pub mod seed;
 mod seed_join;
@@ -21,7 +22,9 @@ use marekvs_core::envelope::Envelope;
 use marekvs_core::ikey::{self, Pid};
 use marekvs_core::NodeId;
 use marekvs_engine::store::{self, disk_min_avail_bytes, disk_water_marks, Store};
-use marekvs_engine::{BudgetErr, BudgetGrant, BudgetPeer, Engine, ReadThrough};
+use marekvs_engine::{
+    BudgetErr, BudgetGrant, BudgetPeer, Engine, ForwardErr, GroupRouter, ReadThrough,
+};
 use marekvs_proto::{BudgetErrKind, BudgetGrantWire, BudgetTokenId, PeerMsg, ReplBatch, ReplOp};
 use mesh::Mesh;
 use parking_lot::Mutex;
@@ -42,8 +45,14 @@ const BATCH_MAX_BYTES: usize = 1024 * 1024;
 /// large records exceed MAX_FRAME, and the frame vanished.
 const BOOTSTRAP_CHUNK_OPS: usize = 256;
 
-/// Partition streams served concurrently. Each is its own task; the rest wait
-/// for a slot instead of occupying the AE lane. `MAREKVS_BOOTSTRAP_MAX_STREAMS`.
+/// Default of [`bootstrap_max_streams`].
+const BOOTSTRAP_MAX_STREAMS_DEFAULT: usize = 8;
+
+/// Partition streams (and seed-sync serves) a donor runs concurrently. Each
+/// is its own task; the rest wait for a slot instead of occupying the AE lane.
+/// Streams read their partition on the shard in bounded chunks and pin no read
+/// view, so this limit is independent of `MAREKVS_READ_VIEW_MAX_LIVE`.
+/// `MAREKVS_BOOTSTRAP_MAX_STREAMS`.
 fn bootstrap_max_streams() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| {
@@ -51,8 +60,61 @@ fn bootstrap_max_streams() -> usize {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
-            .unwrap_or(4)
+            .unwrap_or(BOOTSTRAP_MAX_STREAMS_DEFAULT)
     })
+}
+
+/// How long the sender lets a replication batch fill after a ring notify
+/// before it pumps (a full batch is sent at once). `MAREKVS_REPL_LINGER_US`,
+/// default 2000 µs, `0` = pump on every notify.
+fn repl_linger() -> Duration {
+    static V: OnceLock<Duration> = OnceLock::new();
+    *V.get_or_init(|| {
+        Duration::from_micros(
+            std::env::var("MAREKVS_REPL_LINGER_US")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(2000),
+        )
+    })
+}
+
+/// Idle pump tick: retries stalled windows and deferred entries without a
+/// new write.
+const SENDER_TICK: Duration = Duration::from_millis(50);
+
+/// Resolution of tokio's timer wheel.
+const TIMER_TICK: Duration = Duration::from_millis(1);
+
+/// Wait until `full()` holds (re-checked on every ring notify) or `linger`
+/// has passed, whichever comes first. `0` returns at once.
+async fn linger_until(ring: &Ring, linger: Duration, full: impl Fn() -> bool) {
+    if linger.is_zero() {
+        return;
+    }
+    // tokio timers fire on a 1 ms tick and round a deadline UP to the next
+    // one, so a timer armed at the deadline itself waits up to a tick longer
+    // than the linger. Arm it a tick early: the wait is then at most the
+    // linger plus the OS wake latency (measured on macOS: a 2 ms linger waits
+    // 2.5 ms p50 this way, 3.8 ms when armed at the deadline).
+    let now = tokio::time::Instant::now();
+    let deadline = (now + linger)
+        .checked_sub(TIMER_TICK)
+        .filter(|d| *d > now)
+        .unwrap_or(now + linger);
+    loop {
+        // Registered before the check: a push between check and await wakes it.
+        let notified = ring.notify.notified();
+        let mut notified = std::pin::pin!(notified);
+        notified.as_mut().enable();
+        if full() {
+            return;
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => return,
+        }
+    }
 }
 
 /// Split `ops` into messages of at most `max_bytes` payload each. A single
@@ -775,6 +837,10 @@ pub struct ReplEngine {
     /// In-flight fetch/check requests.
     pending: Mutex<HashMap<u64, oneshot::Sender<PeerMsg>>>,
     next_req: AtomicU64,
+    /// Every cluster member has been seen announcing
+    /// `features::STREAM_GROUPS` (see [`GroupRouter::writable`]). Sticky: a
+    /// member that later becomes unreachable was already upgraded.
+    groups_proven: std::sync::atomic::AtomicBool,
     /// Per-peer flow state into OUR ring (cursor + unacked send window;
     /// reset by ResumeFrom).
     flows: Mutex<HashMap<NodeId, PeerFlow>>,
@@ -811,6 +877,15 @@ pub struct ReplEngine {
     /// This process is a healthy member returning within gc_grace: skip
     /// bootstrapping locally-empty partitions (see ReplEngine::start).
     returning_member: bool,
+    /// Crash-repair delay for partitions gained through a lost owner (see
+    /// [`repair_delay`]).
+    repair: Mutex<repair_delay::RepairDelays>,
+    /// Lock-free mirror of `repair`: partitions not yet repaired after a
+    /// gain, which are neither served locally nor offered as a source.
+    repair_bits: repair_delay::PidBits,
+    repair_cfg: repair_delay::SharedDelayConfig,
+    /// Sender linger in µs ([`repl_linger`]); a field so tests can vary it.
+    linger_us: AtomicU64,
     started: Instant,
 }
 
@@ -1021,6 +1096,7 @@ impl ReplEngine {
             interest: Mutex::new(Interest::new(interest_max_entries())),
             leases: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            groups_proven: std::sync::atomic::AtomicBool::new(false),
             next_req: AtomicU64::new(1),
             flows: Mutex::new(HashMap::new()),
             last_ring_gap: Mutex::new(None),
@@ -1048,6 +1124,10 @@ impl ReplEngine {
             cold_requests: Arc::new(Mutex::new(ColdProofRequests::new())),
             ae_dirty: ae_dirty.clone(),
             returning_member,
+            repair: Mutex::new(repair_delay::RepairDelays::default()),
+            repair_bits: repair_delay::PidBits::new(),
+            repair_cfg: repair_delay::SharedDelayConfig::new(repair_delay::DelayConfig::from_env()),
+            linger_us: AtomicU64::new(repl_linger().as_micros() as u64),
             started: Instant::now(),
         });
 
@@ -1128,6 +1208,8 @@ impl ReplEngine {
 
         // 6. Anti-entropy rounds.
         repl.clone().spawn_ae();
+        // 6a. Delayed crash repair of gained partitions.
+        repl.clone().spawn_repair_delay();
 
         // 6b. Join-gate bootstrap retry tick.
         repl.clone().spawn_join_retry();
@@ -1165,6 +1247,8 @@ impl ReplEngine {
         //     always run at or ahead of ring-local seqs, so ordering never
         //     inverts for resuming cursors.
         engine.set_budget_peer(repl.clone());
+        // 8c. Consumer-group commands run on the stream's primary home.
+        engine.set_group_router(repl.clone());
         {
             let ring = ring.clone();
             let self_node = store.node_id;
@@ -1399,6 +1483,272 @@ impl ReplEngine {
     // background tasks
     // ------------------------------------------------------------------
 
+    // ------------------------------------------------------------------
+    // crash-repair delay (repair_delay.rs)
+    // ------------------------------------------------------------------
+
+    /// Partition gained through a lost owner and not repaired yet (delayed,
+    /// or its repair stream still in flight). Lock-free.
+    fn gained_unrepaired(&self, pid: Pid) -> bool {
+        self.repair_bits.get(pid)
+    }
+
+    /// Repair-delay state of `pid` on this node: (delayed, not yet repaired).
+    /// Test and diagnostics hook, not a stable API.
+    #[doc(hidden)]
+    pub fn repair_state(&self, pid: Pid) -> (bool, bool) {
+        (
+            self.repair.lock().is_delayed(pid),
+            self.gained_unrepaired(pid),
+        )
+    }
+
+    /// Whether this node believes `node` may still be delaying its gain of
+    /// `pid`. Test and diagnostics hook, not a stable API.
+    #[doc(hidden)]
+    pub fn peer_repair_delayed(&self, pid: Pid, node: NodeId) -> bool {
+        self.repair.lock().peer_delayed(pid, node, Instant::now())
+    }
+
+    /// Replace the repair delay on a running engine (tests).
+    #[doc(hidden)]
+    pub fn set_repair_delay(&self, delay: Duration, jitter: Duration) {
+        self.repair_cfg
+            .set(repair_delay::DelayConfig { delay, jitter });
+    }
+
+    /// Replace the sender linger on a running engine (tests, benchmarks).
+    #[doc(hidden)]
+    pub fn set_repl_linger(&self, linger: Duration) {
+        self.linger_us
+            .store(linger.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// `items` with owners that may still be delaying a gained `pid` moved
+    /// to the end (order otherwise kept). Survivors answer; they do not.
+    fn settled_first<T>(&self, pid: Pid, mut items: Vec<T>, node: impl Fn(&T) -> NodeId) -> Vec<T> {
+        if !self.repair_cfg.get().enabled() {
+            return items;
+        }
+        let now = Instant::now();
+        let d = self.repair.lock();
+        items.sort_by_key(|i| d.peer_delayed(pid, node(i), now));
+        items
+    }
+
+    /// Bootstrap / repair source for `pid`: the first owner in rank order
+    /// that is neither this node nor still delaying its own gain of `pid`
+    /// (falling back to such an owner when no other exists).
+    fn repair_source(&self, pid: Pid, view: &marekvs_cluster::View) -> Option<NodeId> {
+        let self_id = self.store.node_id;
+        let others: Vec<NodeId> = view
+            .owners(pid, self.cluster.replicas_n)
+            .into_iter()
+            .filter(|o| *o != self_id)
+            .collect();
+        self.settled_first(pid, others, |o| *o).first().copied()
+    }
+
+    /// Anti-entropy peer for `pid`: a random other owner, avoiding owners
+    /// still delaying their gain of `pid` while a settled one exists.
+    fn ae_peer(&self, pid: Pid, others: &[NodeId]) -> Option<NodeId> {
+        if others.is_empty() {
+            return None;
+        }
+        let settled: Vec<NodeId> = if self.repair_cfg.get().enabled() {
+            let now = Instant::now();
+            let d = self.repair.lock();
+            others
+                .iter()
+                .copied()
+                .filter(|o| !d.peer_delayed(pid, *o, now))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let pool = if settled.is_empty() { others } else { &settled };
+        Some(pool[(self.pseudo_rand() % pool.len() as u64) as usize])
+    }
+
+    fn repair_jitter(&self, pid: Pid) -> Duration {
+        let max = self.repair_cfg.get().jitter.as_millis() as u64;
+        if max == 0 {
+            return Duration::ZERO;
+        }
+        let mut seed = [0u8; 20];
+        seed[..2].copy_from_slice(&self.store.node_id.to_le_bytes());
+        seed[2..4].copy_from_slice(&pid.to_le_bytes());
+        seed[4..12].copy_from_slice(&store::now_ms().to_le_bytes());
+        seed[12..20].copy_from_slice(&self.next_req.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        Duration::from_millis(xxhash_rust::xxh3::xxh3_64(&seed) % (max + 1))
+    }
+
+    fn publish_repair(&self, d: &repair_delay::RepairDelays) {
+        d.publish(&self.repair_bits);
+        let m = &self.engine.metrics;
+        m.repair_delayed_partitions.set(d.delayed_count() as i64);
+        m.repair_streaming_partitions
+            .set(d.repairing_count() as i64);
+    }
+
+    /// Fold the CURRENT view into the repair-delay state. The view is read
+    /// under the state lock, so whoever calls this, transitions are observed
+    /// in order and never against an older view. Called on every view change
+    /// (spawn_repair_delay) and first thing by the paths that must see a gain
+    /// as delayed (AE round, bootstrap sweep).
+    fn sync_repair_delays(&self) {
+        let mut d = self.repair.lock();
+        let view = self.cluster.view();
+        let out = d.observe(
+            &view,
+            self.cluster.replicas_n,
+            self.store.node_id,
+            Instant::now(),
+            self.repair_cfg.get(),
+            |pid| self.repair_jitter(pid),
+        );
+        let m = &self.engine.metrics.repair_delay_partitions_total;
+        if !out.delayed.is_empty() {
+            m.with_label_values(&["delayed"])
+                .inc_by(out.delayed.len() as u64);
+            tracing::info!(
+                partitions = out.delayed.len(),
+                delay_ms = self.repair_cfg.get().delay.as_millis() as u64,
+                jitter_ms = self.repair_cfg.get().jitter.as_millis() as u64,
+                "gained partitions through a lost owner: repair delayed"
+            );
+        }
+        if !out.cancelled.is_empty() {
+            m.with_label_values(&["cancelled"])
+                .inc_by(out.cancelled.len() as u64);
+            tracing::info!(
+                partitions = out.cancelled.len(),
+                "gained partitions left our ownership before repair: delay cancelled"
+            );
+        }
+        self.publish_repair(&d);
+    }
+
+    /// Release delayed partitions as they fall due and start their repair.
+    fn spawn_repair_delay(self: Arc<Self>) {
+        tokio::spawn(async move {
+            let mut watch = self.cluster.watch();
+            self.sync_repair_delays();
+            loop {
+                let wait = self
+                    .repair
+                    .lock()
+                    .next_due()
+                    .map_or(Duration::from_secs(1), |at| {
+                        at.saturating_duration_since(Instant::now())
+                    })
+                    .clamp(Duration::from_millis(10), Duration::from_secs(1));
+                tokio::select! {
+                    changed = watch.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        // Promptly, not behind the view watcher's slower work.
+                        self.sync_repair_delays();
+                        continue;
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                let due = {
+                    let mut d = self.repair.lock();
+                    let due = d.take_due(Instant::now());
+                    if !due.is_empty() {
+                        self.publish_repair(&d);
+                    }
+                    due
+                };
+                if due.is_empty() {
+                    continue;
+                }
+                self.engine
+                    .metrics
+                    .repair_delay_partitions_total
+                    .with_label_values(&["released"])
+                    .inc_by(due.len() as u64);
+                tracing::info!(partitions = due.len(), "repair delay over: repairing");
+                for pid in due {
+                    self.start_gained_repair(pid).await;
+                }
+            }
+        });
+    }
+
+    /// Repair a gained partition whose delay ran out (it arrives here still
+    /// unserved, see `RepairDelays::take_due`): stream it from a surviving
+    /// owner when we hold nothing for it, else start a Merkle exchange now
+    /// (and every AE round after, as for any owned partition) and serve it
+    /// locally again.
+    async fn start_gained_repair(&self, pid: Pid) {
+        let release = || {
+            let mut d = self.repair.lock();
+            d.release(pid);
+            self.publish_repair(&d);
+        };
+        let view = self.cluster.view();
+        let n = self.cluster.replicas_n;
+        let self_id = self.store.node_id;
+        let source = if view.is_owner(pid, n, self_id) {
+            self.repair_source(pid, &view)
+        } else {
+            None
+        };
+        let Some(source) = source else {
+            // Not ours any more, or no other owner to repair from.
+            release();
+            return;
+        };
+        let probe = self
+            .store
+            .run(pid, move |ctx| store::partition_has_data(ctx, pid))
+            .await;
+        // An unreadable partition is streamed: merges make that safe even
+        // over data we do hold.
+        let has_data = match probe {
+            Ok(v) => v,
+            Err(_) => {
+                self.engine.metrics.scan_errors_total.inc();
+                false
+            }
+        };
+        if has_data {
+            release();
+            match self.partition_root_cached(pid).await {
+                Ok(root) => {
+                    self.mesh
+                        .send_ctl(source, PeerMsg::MerkleRoot { pid, root });
+                }
+                // The next AE round probes it again.
+                Err(_) => self.engine.metrics.ae_scan_failures_total.inc(),
+            }
+            return;
+        }
+        {
+            // An earlier stream of this pid (our own join) must not count:
+            // the pending entry also makes the retry sweep re-request it.
+            let mut g = self.gate.lock();
+            g.bootstrap_done.remove(&pid);
+            g.bootstrap_pending.insert(pid, (Instant::now(), 0));
+        }
+        self.persist_join_pending().await;
+        self.mesh
+            .send_bulk(source, PeerMsg::BootstrapReq { pid })
+            .await;
+    }
+
+    /// A bootstrap stream completed; if it was a gained partition's repair,
+    /// the partition is served locally again.
+    fn repair_stream_done(&self, pid: Pid) {
+        let mut d = self.repair.lock();
+        if d.repaired(pid) {
+            self.publish_repair(&d);
+        }
+    }
+
     fn spawn_view_watcher(self: Arc<Self>) {
         tokio::spawn(async move {
             let mut watch = self.cluster.watch();
@@ -1466,7 +1816,8 @@ impl ReplEngine {
     /// not up yet at the first view change) — callers re-run this on view
     /// changes and on the 2 s retry tick.
     async fn request_bootstraps(&self, view: &marekvs_cluster::View) {
-        let n = self.cluster.replicas_n;
+        // A partition gained through a lost owner is delayed, not requested.
+        self.sync_repair_delays();
         let self_id = self.store.node_id;
         let mut changed = false;
         let mut re_requests = 0usize;
@@ -1526,7 +1877,10 @@ impl ReplEngine {
                     || g.rejoin_pending.contains(&pid)
                     // Seed partitions are verified by seed sync, or demoted
                     // (emptied) and then streamed.
-                    || self.seed_holds(pid);
+                    || self.seed_holds(pid)
+                    // Gained through a lost owner: repaired when the delay
+                    // ends (spawn_repair_delay), unless the owner is back.
+                    || self.repair.lock().is_delayed(pid);
                 let next_attempts = if entry.is_some() { attempts + 1 } else { 0 };
                 (
                     skip,
@@ -1546,8 +1900,7 @@ impl ReplEngine {
                     continue;
                 }
             }
-            let owners = view.owners(pid, n);
-            let Some(source) = owners.iter().find(|o| **o != self_id).copied() else {
+            let Some(source) = self.repair_source(pid, view) else {
                 continue;
             };
             let probe = self
@@ -2182,14 +2535,55 @@ impl ReplEngine {
 
     fn spawn_sender(self: Arc<Self>) {
         tokio::spawn(async move {
+            // Registered before each pump, so a push that lands while the pump
+            // runs wakes the next one (`notify_waiters` stores no permit; the
+            // old loop slept until the next write or tick in that case).
+            let notify = &self.ring.notify;
+            let mut notified = std::pin::pin!(notify.notified());
+            notified.as_mut().enable();
             loop {
-                tokio::select! {
-                    _ = self.ring.notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                let woken = tokio::select! {
+                    _ = notified.as_mut() => true,
+                    _ = tokio::time::sleep(SENDER_TICK) => false,
+                };
+                if woken {
+                    self.linger().await;
                 }
+                notified.set(notify.notified());
+                notified.as_mut().enable();
                 self.pump_peers();
             }
         });
+    }
+
+    /// After a ring notify, give the batch up to the linger to fill: return
+    /// as soon as every connected peer has a full pump's worth of entries
+    /// waiting, or when the linger runs out. `MAREKVS_REPL_LINGER_US`.
+    async fn linger(&self) {
+        let linger = Duration::from_micros(self.linger_us.load(Ordering::Relaxed));
+        linger_until(&self.ring, linger, || self.batch_full()).await;
+    }
+
+    /// Every connected peer has at least one full batch (BATCH_MAX_OPS ring
+    /// entries or BATCH_MAX_BYTES) past its cursor, so waiting longer cannot
+    /// make the next frame any fuller. A peer without a flow yet starts at
+    /// the ring head and has nothing to wait for.
+    fn batch_full(&self) -> bool {
+        let peers = self.mesh.connected_peers();
+        if peers.is_empty() {
+            return true;
+        }
+        let cursor = {
+            let flows = self.flows.lock();
+            peers
+                .iter()
+                .filter_map(|p| flows.get(p).map(|f| f.sent))
+                .max()
+        };
+        match cursor {
+            None => true,
+            Some(c) => self.ring.backlog_reaches(c, BATCH_MAX_OPS, BATCH_MAX_BYTES),
+        }
     }
 
     /// Drain new ring entries to every connected peer under the fan-out rule.
@@ -2438,6 +2832,7 @@ impl ReplEngine {
                 self.gc_interest();
                 self.engine.metrics.ae_rounds_total.inc();
                 round = round.wrapping_add(1);
+                self.sync_repair_delays();
                 let owned = self.cluster.owned_pids();
                 let view = self.cluster.view();
                 let n = self.cluster.replicas_n;
@@ -2457,15 +2852,19 @@ impl ReplEngine {
                     owned.clone()
                 };
                 for pid in probe {
+                    // Gained through a lost owner: its repair (this exchange)
+                    // is what the delay defers. Offered push-only below.
+                    if self.repair.lock().is_delayed(pid) {
+                        continue;
+                    }
                     let owners = view.owners(pid, n);
                     let others: Vec<NodeId> = owners
                         .into_iter()
                         .filter(|o| *o != self.store.node_id)
                         .collect();
-                    if others.is_empty() {
+                    let Some(peer) = self.ae_peer(pid, &others) else {
                         continue;
-                    }
-                    let peer = others[(self.pseudo_rand() % others.len() as u64) as usize];
+                    };
                     // Offering a root we could not compute would advertise an
                     // empty partition and invite the peer to "repair" us.
                     let Ok(root) = self.partition_root_cached(pid).await else {
@@ -2484,10 +2883,15 @@ impl ReplEngine {
                 if round.is_multiple_of(3) && !self.rejoin.lock().active {
                     let owned_set: std::collections::HashSet<Pid> = owned.iter().copied().collect();
                     for pid in 0..marekvs_core::PARTITIONS as Pid {
-                        if owned_set.contains(&pid) {
+                        // A delayed gained partition is treated like stranded
+                        // data: what we hold (writes taken as an owner) is
+                        // offered to a settled owner, nothing is pulled.
+                        let delayed = self.repair.lock().is_delayed(pid);
+                        if owned_set.contains(&pid) && !delayed {
                             continue;
                         }
-                        let owners = view.owners(pid, n);
+                        let mut owners = view.owners(pid, n);
+                        owners.retain(|o| *o != self.store.node_id);
                         if owners.is_empty() {
                             continue;
                         }
@@ -2498,9 +2902,13 @@ impl ReplEngine {
                         if root == 0 {
                             continue; // no local data for this pid
                         }
-                        let peer = owners[(self.pseudo_rand() % owners.len() as u64) as usize];
+                        let Some(peer) = self.ae_peer(pid, &owners) else {
+                            continue;
+                        };
                         self.mesh.send_ctl(peer, PeerMsg::MerkleRoot { pid, root });
-                        self.offer_cold_proof(pid, peer).await;
+                        if !delayed {
+                            self.offer_cold_proof(pid, peer).await;
+                        }
                     }
                 }
             }
@@ -2719,6 +3127,12 @@ impl ReplEngine {
                 );
             }
             PeerMsg::FetchCollection { id, userkey } => {
+                // Our copy of a gained, unrepaired partition may lack the key,
+                // and the requester caches an answer under a lease. Silence
+                // makes it try the next owner.
+                if self.gained_unrepaired(marekvs_core::pid_of(&userkey)) {
+                    return;
+                }
                 self.engine.metrics.fetches_served_total.inc();
                 // Do not answer with a partial collection: the requester caches
                 // the response under an INTEREST_LEASE and would serve the
@@ -2765,10 +3179,27 @@ impl ReplEngine {
             | PeerMsg::FetchCollectionResp { id, .. }
             | PeerMsg::CheckResp { id, .. }
             | PeerMsg::BudgetReserveResp { id, .. }
-            | PeerMsg::BudgetCloseResp { id, .. } => {
+            | PeerMsg::BudgetCloseResp { id, .. }
+            | PeerMsg::StreamGroupResp { id, .. } => {
                 if let Some(tx) = self.pending.lock().remove(&id) {
                     let _ = tx.send(msg);
                 }
+            }
+            PeerMsg::StreamGroupCmd { id, args } => {
+                // Off the incoming loop: one slow command must not hold up
+                // every other message from every peer.
+                let me = self.clone();
+                tokio::spawn(async move {
+                    let reply =
+                        marekvs_engine::cmd::xgroup::serve_forwarded(&me.engine, args).await;
+                    me.mesh.send_ctl(
+                        peer,
+                        PeerMsg::StreamGroupResp {
+                            id,
+                            reply: reply.encode_wire(),
+                        },
+                    );
+                });
             }
             PeerMsg::BudgetReserve {
                 id,
@@ -2830,6 +3261,12 @@ impl ReplEngine {
                 }
             }
             PeerMsg::MerkleRoot { pid, root } => {
+                // A delayed gained partition takes part in no exchange: its
+                // repair is what the delay defers. Silence is the answer a
+                // failed scan gets too; the peer tries again next round.
+                if self.repair.lock().is_delayed(pid) {
+                    return;
+                }
                 // Staying silent is the only safe answer to a failed scan here.
                 // Replying MerkleRootMatch would let a rejoining peer mark the
                 // partition synced against a digest we never computed, and
@@ -2879,7 +3316,10 @@ impl ReplEngine {
                     self.engine.metrics.ae_scan_failures_total.inc();
                     return;
                 };
-                let we_own = self.cluster.owned_pids().contains(&pid);
+                // A delayed gained partition is offered push-only, like
+                // stranded data: refresh what we hold, never backfill.
+                let we_own =
+                    self.cluster.owned_pids().contains(&pid) && !self.repair.lock().is_delayed(pid);
                 // A rejoining node owns nothing (it is Joining) but WANTS
                 // backfill for the home partitions it is re-syncing.
                 let rejoin_wants = {
@@ -3059,6 +3499,15 @@ impl ReplEngine {
                 // from the right owner once views converge.
                 if !self.cluster.owned_pids().contains(&pid) {
                     tracing::info!(pid, peer, "refusing bootstrap request: not an owner");
+                } else if self.gained_unrepaired(pid) {
+                    // Promoted by a lost owner and not repaired yet: our copy
+                    // is incomplete, and a Done from it would certify holes.
+                    // The joiner retries, preferring a settled owner.
+                    tracing::info!(
+                        pid,
+                        peer,
+                        "refusing bootstrap request: gained partition not repaired yet"
+                    );
                 } else {
                     // Dedup: a joiner may re-request a pid that is merely
                     // queued behind our other streams — serving duplicates
@@ -3115,6 +3564,7 @@ impl ReplEngine {
                     g.chunks_applied += 1;
                 }
                 self.engine.metrics.bootstraps_completed_total.inc();
+                self.repair_stream_done(pid);
                 self.seed_streamed(pid);
                 self.persist_join_pending().await;
             }
@@ -3694,13 +4144,96 @@ impl BudgetPeer for ReplEngine {
     }
 }
 
+/// How long a node waits for the stream owner to answer a forwarded
+/// consumer-group command before telling the client to retry.
+const GROUP_FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn announces_stream_groups(features: Option<u32>) -> bool {
+    features.is_some_and(|f| f & marekvs_proto::features::STREAM_GROUPS != 0)
+}
+
+impl GroupRouter for ReplEngine {
+    /// The partition's primary home `H1`, when that is another node that is
+    /// connected and serves forwarded group commands. `None` (run locally)
+    /// when this node is `H1`, or `H1` cannot take the command — then this
+    /// node's replica answers, and concurrent consumers elsewhere may be
+    /// handed the same new entries until the records converge.
+    fn route(&self, key: &[u8]) -> Option<u16> {
+        let h1 = self.cluster.h1(marekvs_core::pid_of(key))?;
+        if h1 == self.store.node_id || !announces_stream_groups(self.mesh.peer_features(h1)) {
+            return None;
+        }
+        Some(h1)
+    }
+
+    /// No connected member may lack the feature, and every member of the
+    /// view must have announced it at least once. The second half is sticky
+    /// so a partition does not switch consumer groups off; the first half
+    /// catches an un-upgraded node joining (or a node rolled back).
+    fn writable(&self) -> bool {
+        let view = self.cluster.view();
+        let connected: HashSet<NodeId> = self.mesh.connected_peers().into_iter().collect();
+        let others = view.members.iter().filter(|m| m.node != self.store.node_id);
+        let mut all_announced = true;
+        for m in others {
+            let announced = announces_stream_groups(self.mesh.peer_features(m.node));
+            if connected.contains(&m.node) && !announced {
+                return false;
+            }
+            all_announced &= connected.contains(&m.node) && announced;
+        }
+        if all_announced {
+            self.groups_proven.store(true, Ordering::Relaxed);
+            return true;
+        }
+        self.groups_proven.load(Ordering::Relaxed)
+    }
+
+    fn forward<'a>(
+        &'a self,
+        node: u16,
+        args: Vec<Vec<u8>>,
+    ) -> Pin<Box<dyn Future<Output = Result<marekvs_engine::reply::Reply, ForwardErr>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let id = self.req_id();
+            let (tx, rx) = oneshot::channel();
+            self.pending.lock().insert(id, tx);
+            if !self
+                .mesh
+                .send_ctl(node, PeerMsg::StreamGroupCmd { id, args })
+            {
+                self.pending.lock().remove(&id);
+                return Err(ForwardErr::Unreachable);
+            }
+            match tokio::time::timeout(GROUP_FORWARD_TIMEOUT, rx).await {
+                Ok(Ok(PeerMsg::StreamGroupResp { reply, .. })) => Ok(
+                    marekvs_engine::reply::Reply::decode_wire(&reply).unwrap_or_else(|| {
+                        marekvs_engine::reply::Reply::err(
+                            "ERR malformed reply from the stream's consumer-group owner",
+                        )
+                    }),
+                ),
+                _ => {
+                    self.pending.lock().remove(&id);
+                    Err(ForwardErr::Timeout)
+                }
+            }
+        })
+    }
+}
+
 impl ReadThrough for ReplEngine {
     /// Read path steps 2–4 of design/04: home → serve local; lease-valid →
     /// serve local; else fetch the whole user key from H1 and subscribe.
     fn fetch<'a>(&'a self, userkey: &'a [u8]) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             let pid = marekvs_core::pid_of(userkey);
-            if self.cluster.is_home(pid) {
+            // A home serves locally, except a partition it gained through a
+            // lost owner and has not repaired yet: that copy may be missing
+            // the key, so it reads through the surviving owners like a
+            // non-owner (and caches what it fetches, under a lease).
+            if self.cluster.is_home(pid) && !self.gained_unrepaired(pid) {
                 return false;
             }
             // Lease still fresh? Serve the local copy.
@@ -3718,6 +4251,8 @@ impl ReadThrough for ReplEngine {
                     targets.swap(0, pos);
                 }
             }
+            // A freshly promoted owner does not answer before its repair.
+            let targets = self.settled_first(pid, targets, |t| *t);
             for target in targets {
                 let id = self.req_id();
                 self.engine.metrics.fetches_issued_total.inc();
@@ -3747,6 +4282,128 @@ impl ReadThrough for ReplEngine {
             }
             false
         })
+    }
+}
+
+#[cfg(test)]
+mod linger_tests {
+    use super::*;
+
+    fn op(i: u32) -> ReplOp {
+        ReplOp {
+            ikey: i.to_be_bytes().to_vec(),
+            value: vec![0; 16],
+        }
+    }
+
+    fn full(ring: &Ring, cursor: u64) -> bool {
+        ring.backlog_reaches(cursor, BATCH_MAX_OPS, BATCH_MAX_BYTES)
+    }
+
+    #[tokio::test]
+    async fn a_lone_write_waits_out_the_linger_and_no_longer() {
+        let ring = Ring::new();
+        let cursor = ring.last_seq();
+        ring.push(1, vec![op(0)]);
+        let t = Instant::now();
+        linger_until(&ring, Duration::from_millis(200), || full(&ring, cursor)).await;
+        let waited = t.elapsed();
+        assert!(waited >= Duration::from_millis(185), "{waited:?}");
+        assert!(waited < Duration::from_millis(1000), "{waited:?}");
+        // Linger off: no wait at all.
+        let t = Instant::now();
+        linger_until(&ring, Duration::ZERO, || false).await;
+        assert!(t.elapsed() < Duration::from_millis(50));
+    }
+
+    /// What the linger adds to a lone write, against a plain tokio sleep
+    /// of the same length (which rounds up to the next 1 ms tick). Timing
+    /// benchmark: `cargo test -p marekvs-repl --release --lib
+    /// linger_wait_distribution -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "timing benchmark"]
+    async fn linger_wait_distribution() {
+        let ring = Ring::new();
+        let cursor = ring.last_seq();
+        ring.push(1, vec![op(0)]);
+        let linger = Duration::from_millis(2);
+        let mut ours = Vec::new();
+        let mut plain = Vec::new();
+        for _ in 0..500 {
+            let t = Instant::now();
+            linger_until(&ring, linger, || full(&ring, cursor)).await;
+            ours.push(t.elapsed().as_micros());
+            let t = Instant::now();
+            tokio::time::sleep(linger).await;
+            plain.push(t.elapsed().as_micros());
+        }
+        ours.sort_unstable();
+        plain.sort_unstable();
+        let q = |v: &[u128], p: usize| v[v.len() * p / 100];
+        println!(
+            "linger 2 ms wait: p50={}us p99={}us max={}us | plain sleep(2 ms): p50={}us p99={}us",
+            q(&ours, 50),
+            q(&ours, 99),
+            ours[ours.len() - 1],
+            q(&plain, 50),
+            q(&plain, 99)
+        );
+        // The linger plus OS timer-wake latency (~0.5 ms measured on macOS),
+        // and below what a plain sleep of the linger costs.
+        assert!(
+            q(&ours, 50) <= 3_000,
+            "median linger wait {}us",
+            q(&ours, 50)
+        );
+        assert!(q(&ours, 50) < q(&plain, 50));
+    }
+
+    #[tokio::test]
+    async fn a_full_batch_is_sent_at_once() {
+        let ring = Ring::new();
+        let cursor = ring.last_seq();
+        ring.push(1, (0..BATCH_MAX_OPS as u32).map(op).collect());
+        let t = Instant::now();
+        linger_until(&ring, Duration::from_secs(5), || full(&ring, cursor)).await;
+        assert!(t.elapsed() < Duration::from_secs(1));
+        // Byte-full counts too: four 300 KiB records.
+        let ring = Ring::new();
+        let cursor = ring.last_seq();
+        ring.push(
+            1,
+            (0..4)
+                .map(|i| ReplOp {
+                    ikey: vec![i],
+                    value: vec![0; 300 * 1024],
+                })
+                .collect(),
+        );
+        let t = Instant::now();
+        linger_until(&ring, Duration::from_secs(5), || full(&ring, cursor)).await;
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_linger_ends_when_the_batch_fills_up() {
+        let ring = Ring::new();
+        let cursor = ring.last_seq();
+        ring.push(1, vec![op(0)]);
+        let filler = {
+            let ring = ring.clone();
+            tokio::spawn(async move {
+                for i in 1..BATCH_MAX_OPS as u32 {
+                    ring.push(1, vec![op(i)]);
+                    if i % 32 == 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            })
+        };
+        let t = Instant::now();
+        linger_until(&ring, Duration::from_secs(5), || full(&ring, cursor)).await;
+        assert!(full(&ring, cursor));
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        filler.await.unwrap();
     }
 }
 

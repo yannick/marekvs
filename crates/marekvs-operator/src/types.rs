@@ -22,15 +22,38 @@ use serde::{Deserialize, Serialize};
     printcolumn = r#"{"name":"Ready","type":"integer","jsonPath":".status.readyNodes"}"#,
     printcolumn = r#"{"name":"Underrep","type":"integer","jsonPath":".status.underreplicatedPartitions"}"#,
     printcolumn = r#"{"name":"Ops/s","type":"string","jsonPath":".status.opsPerSecond"}"#,
-    printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#
+    printcolumn = r#"{"name":"Disk%","type":"string","jsonPath":".status.diskUsedPercent"}"#,
+    printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#,
+    scale(
+        spec_replicas_path = ".spec.nodes",
+        status_replicas_path = ".status.currentNodes",
+        label_selector_path = ".status.selector"
+    )
 )]
 #[serde(rename_all = "camelCase")]
+// Admission rules (CEL, enforced by the apiserver; rules that use `oldSelf`
+// only run on update). They make `kubectl scale` fail loudly instead of being
+// silently overridden: while `autoscale` is set the controller owns the node
+// count, so a change to `nodes` is rejected. The floor rule only fires when
+// `nodes` changes, so an existing object below the floor stays updatable.
+#[schemars(extend("x-kubernetes-validations" = [
+    {
+        "rule": "!has(self.autoscale) || self.nodes == oldSelf.nodes",
+        "message": "spec.nodes cannot be changed while spec.autoscale is set: the autoscaler owns the node count. Change spec.autoscale.minNodes/maxNodes, or remove spec.autoscale to size the cluster by hand."
+    },
+    {
+        "rule": "self.nodes == oldSelf.nodes || self.nodes >= self.replicationFactor + 1",
+        "message": "spec.nodes must be at least spec.replicationFactor + 1"
+    }
+]))]
 pub struct MarekvsClusterSpec {
     /// Container image for the marekvs nodes.
     pub image: String,
 
-    /// Desired node count. With `autoscale` set this is only the initial
-    /// size; the controller then owns the count within [minNodes, maxNodes].
+    /// Desired node count, and the field the scale subresource sets
+    /// (`kubectl scale --replicas`). With `autoscale` set this is only the
+    /// initial size (clamped to [minNodes, maxNodes]); the controller then
+    /// owns the count and the apiserver rejects changes to this field.
     #[serde(default = "default_nodes")]
     pub nodes: i32,
 
@@ -47,7 +70,7 @@ pub struct MarekvsClusterSpec {
     #[serde(default)]
     pub resources: ResourcesSpec,
 
-    /// Enable ops/s-driven autoscaling.
+    /// Enable autoscaling on command rate and, optionally, disk fill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autoscale: Option<AutoscaleSpec>,
 
@@ -253,6 +276,19 @@ pub struct AutoscaleSpec {
     /// Minimum gap between two scale-ups.
     #[serde(default = "default_up_cooldown")]
     pub scale_up_cooldown_seconds: i64,
+    /// Second sizing signal: the used percentage of each node's data volume
+    /// to stay under. The cluster gets enough nodes that its data, spread
+    /// evenly, stays below it, and a node is only removed when the remaining
+    /// nodes would stay below it too. Unset: command rate only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 99))]
+    pub target_disk_used_percent: Option<f64>,
+    /// Minimum gap between the last scale step and a disk-driven scale-up.
+    /// Disk use lags a scale-out: the old nodes keep the partitions they gave
+    /// up until the cold purge drops them (15 minutes by default) and reclaim
+    /// frees the space, so a shorter gap would size again from stale bytes.
+    #[serde(default = "default_disk_up_cooldown")]
+    pub disk_scale_up_cooldown_seconds: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -276,6 +312,20 @@ pub struct MarekvsClusterStatus {
     /// stringified to keep the CRD schema integer-free (printer column).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ops_per_second: Option<String>,
+    /// Highest used percentage of any node's data volume (filesystem used
+    /// over size, from `marekvs_disk_total_bytes` and
+    /// `marekvs_disk_avail_bytes`), stringified like `opsPerSecond`. Absent
+    /// unless every pod reported both gauges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_used_percent: Option<String>,
+    /// StatefulSet replicas as set by the last reconcile: the scale
+    /// subresource's `status.replicas`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_nodes: Option<i32>,
+    /// Label selector of the cluster's pods (`app=<name>`): the scale
+    /// subresource's `status.selector`, which an HPA needs to find the pods.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
     /// Unix seconds of the last completed scale operation; gates the
     /// autoscaler's cooldown/stabilization windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -317,6 +367,9 @@ impl MarekvsClusterStatus {
         "rolloutPartition",
         "updatedNodes",
         "lastBackupTime",
+        "diskUsedPercent",
+        "currentNodes",
+        "selector",
     ];
 
     /// The JSON merge patch that makes the stored status equal `self`.
@@ -426,6 +479,9 @@ pub fn default_stabilization() -> i64 {
 pub fn default_up_cooldown() -> i64 {
     60
 }
+pub fn default_disk_up_cooldown() -> i64 {
+    1800
+}
 
 #[cfg(test)]
 mod tests {
@@ -456,6 +512,9 @@ mod tests {
             rollout_partition: Some(1),
             updated_nodes: Some(1),
             last_backup_time: Some("t".into()),
+            disk_used_percent: Some("1".into()),
+            current_nodes: Some(1),
+            selector: Some("app=x".into()),
         };
         let populated = serde_json::to_value(&full).unwrap();
         let cleared = MarekvsClusterStatus::default().to_merge_patch();
@@ -467,6 +526,95 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn crd_json() -> serde_json::Value {
+        use kube::CustomResourceExt;
+        serde_json::to_value(MarekvsCluster::crd()).unwrap()
+    }
+
+    /// k8s/operator/crd.yaml is generated (`just operator-crd`); this fails
+    /// when the types changed and the file was not regenerated. Compared as
+    /// data, so a YAML serializer's quoting style is not drift.
+    #[test]
+    fn checked_in_crd_matches_the_types() {
+        let raw = include_str!("../../../k8s/operator/crd.yaml");
+        let file: serde_json::Value = serde_saphyr::from_str(raw).unwrap();
+        assert!(
+            file == crd_json(),
+            "k8s/operator/crd.yaml is stale: run `just operator-crd`"
+        );
+    }
+
+    /// The JSON schema at a `.a.b` path under the version's openAPIV3Schema.
+    fn schema_at<'a>(crd: &'a serde_json::Value, path: &str) -> &'a serde_json::Value {
+        let mut s = &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"];
+        for part in path.trim_start_matches('.').split('.') {
+            s = &s["properties"][part];
+        }
+        s
+    }
+
+    /// `kubectl scale` / an HPA go through the scale subresource; every path
+    /// it names must exist in the schema with the type the apiserver expects.
+    #[test]
+    fn scale_subresource_points_at_real_fields() {
+        let crd = crd_json();
+        let v = &crd["spec"]["versions"][0];
+        let scale = &v["subresources"]["scale"];
+        assert_eq!(scale["specReplicasPath"], ".spec.nodes");
+        assert_eq!(scale["statusReplicasPath"], ".status.currentNodes");
+        assert_eq!(scale["labelSelectorPath"], ".status.selector");
+        assert!(
+            v["subresources"]["status"].is_object(),
+            "scale needs status"
+        );
+        for key in ["specReplicasPath", "statusReplicasPath"] {
+            let path = scale[key].as_str().unwrap();
+            assert_eq!(schema_at(&crd, path)["type"], "integer", "{path}");
+        }
+        assert_eq!(schema_at(&crd, ".status.selector")["type"], "string");
+    }
+
+    #[test]
+    fn crd_guards_spec_nodes_with_cel() {
+        let crd = crd_json();
+        let rules: Vec<String> = schema_at(&crd, ".spec")["x-kubernetes-validations"]
+            .as_array()
+            .expect("validations on spec")
+            .iter()
+            .map(|r| {
+                assert!(r["message"].as_str().is_some_and(|m| !m.is_empty()));
+                r["rule"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert!(rules.contains(&"!has(self.autoscale) || self.nodes == oldSelf.nodes".into()));
+        assert!(rules
+            .iter()
+            .any(|r| r.contains("self.replicationFactor + 1")));
+        // The rules dereference these without has(): both must be defaulted.
+        assert_eq!(schema_at(&crd, ".spec.nodes")["default"], 3);
+        assert_eq!(schema_at(&crd, ".spec.replicationFactor")["default"], 2);
+    }
+
+    #[test]
+    fn crd_exposes_disk_fields() {
+        let crd = crd_json();
+        let t = schema_at(&crd, ".spec.autoscale.targetDiskUsedPercent");
+        assert_eq!(
+            (t["minimum"].as_f64(), t["maximum"].as_f64()),
+            (Some(1.0), Some(99.0))
+        );
+        assert_eq!(
+            schema_at(&crd, ".spec.autoscale.diskScaleUpCooldownSeconds")["default"],
+            1800
+        );
+        let cols = crd["spec"]["versions"][0]["additionalPrinterColumns"]
+            .as_array()
+            .unwrap();
+        assert!(cols
+            .iter()
+            .any(|c| c["jsonPath"] == ".status.diskUsedPercent"));
     }
 
     /// The shipped example must always parse with the real types — this is
@@ -481,6 +629,8 @@ mod tests {
         assert_eq!((a.min_nodes, a.max_nodes), (3, 8));
         assert_eq!(a.target_ops_per_node, 5000.0);
         assert_eq!(a.scale_down_stabilization_seconds, 300);
+        assert_eq!(a.target_disk_used_percent, Some(75.0));
+        assert_eq!(a.disk_scale_up_cooldown_seconds, 1800);
         assert!(!spec.reclaim_pvcs);
         let b = spec.backup.expect("example demonstrates backups");
         assert!(b.destination.starts_with("s3://"));

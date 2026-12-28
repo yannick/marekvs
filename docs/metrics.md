@@ -1,7 +1,6 @@
 ---
 title: Metrics reference
 description: Every Prometheus series marekvs exports on :9121/metrics, what it means, which engine statistics stand behind the marekvs_db_* family, and suggested alert rules.
-status: implemented
 ---
 
 Every node serves Prometheus text format on `MAREKVS_METRICS_ADDR` (default
@@ -261,11 +260,13 @@ them: [backup](../backup/), [disk reclaim](../disk-reclaim/) and read views in
 | `marekvs_repl_batches_sent_total` | counter | Replication batches pushed to peers |
 | `marekvs_repl_inflight_bytes` | gauge | Largest per-peer unacked replication window (bytes) |
 | `marekvs_repl_ops_applied_total` | counter | Remote ops merged into local storage |
-| `marekvs_repl_ops_sent_total` | counter | Replication ops pushed to peers |
+| `marekvs_repl_ops_sent_total` | counter | Replication ops pushed to peers; `ops_sent / batches_sent` is the mean batch fill the linger buys |
 | `marekvs_repl_send_failures_total` | counter | Replication batches dropped because the peer's writer queue was full or the peer was absent |
 | `marekvs_repl_window_stalls_total` | counter | Pump passes that skipped a peer because its unacked replication window was full |
 | `marekvs_ring_bytes` | gauge | Replication ring occupancy (bytes) |
 | `marekvs_ring_ops` | gauge | Replication ring occupancy (ops) |
+| `marekvs_stream_group_forwards_total{result}` | counter | Consumer-group commands forwarded to the stream's primary home: `ok`, `unreachable` (ran on this node's replica instead — delivery may duplicate), `timeout` (client told `TRYAGAIN`) |
+| `marekvs_stream_group_served_total` | counter | Forwarded consumer-group commands run on this node for a peer |
 
 ### Anti-entropy, purge and expiry
 
@@ -309,15 +310,34 @@ them: [backup](../backup/), [disk reclaim](../disk-reclaim/) and read views in
 | `marekvs_join_gate_timeouts_total` | counter | Times the join gate was overridden by MAREKVS_JOIN_TIMEOUT_SECS |
 | `marekvs_rejoin_active` | gauge | 1 while the gc_grace pull-only rejoin is syncing home partitions |
 | `marekvs_rejoin_dropped_records_total` | counter | Stale extra records shed during a gc_grace rejoin instead of being served |
+| `marekvs_repair_delay_partitions_total` | counter | Gained partitions by repair-delay event, label `event`: `delayed` (gained through a lost owner), `released` (delay over, repair started), `cancelled` (left our ownership first, typically because the owner came back) |
+| `marekvs_repair_delayed_partitions` | gauge | Partitions gained through a lost owner whose repair is still delayed |
+| `marekvs_repair_streaming_partitions` | gauge | Gained partitions being repaired by a bootstrap stream; their reads stay read-through until it completes |
 
 ### Disk
 
 | Metric | Type | Meaning |
 |---|---|---|
 | `marekvs_db_total_bytes` | gauge | On-disk SSTable bytes reported by the storage engine |
-| `marekvs_disk_avail_bytes` | gauge | Available bytes on the filesystem holding the data directory |
-| `marekvs_disk_total_bytes` | gauge | Size of the filesystem holding the data directory |
+| `marekvs_disk_avail_bytes` | gauge | Available bytes on the filesystem holding the data directory (statvfs `f_bavail`: blocks reserved for root are not available) |
+| `marekvs_disk_total_bytes` | gauge | Size of the filesystem holding the data directory (statvfs `f_blocks`) |
 | `marekvs_disk_write_stopped` | gauge | 1 while client write commands are refused (disk above high-water) |
+
+Both disk gauges are sampled every 2 s and are absent when statvfs fails.
+Used space is `marekvs_disk_total_bytes - marekvs_disk_avail_bytes`: the whole
+filesystem, including root-reserved blocks and anything other than marekvs on
+the volume. It is the figure the write-stop water marks
+(`MAREKVS_DISK_HIGH_WATER_PCT` / `_LOW_WATER_PCT`) compare against, and the one
+the [operator](../operator/#disk-fill) sizes on with
+`autoscale.targetDiskUsedPercent` and checks before every scale-down step.
+Unlike `marekvs_db_total_bytes`, which counts only flushed SSTables, it covers
+everything on the volume, including partitions the node gave up but has not
+reclaimed yet.
+
+```promql
+# used fraction of each node's data volume
+1 - marekvs_disk_avail_bytes / marekvs_disk_total_bytes
+```
 
 ### Reclaim worker
 

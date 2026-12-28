@@ -42,6 +42,14 @@ fn array(r: Reply) -> Vec<Reply> {
     }
 }
 
+/// A map reply as its RESP2 form, `[k1, v1, k2, v2, ...]`.
+fn flat_map(r: Reply) -> Vec<Reply> {
+    match r {
+        Reply::Map(pairs) => pairs.into_iter().flat_map(|(k, v)| [k, v]).collect(),
+        other => panic!("expected Map, got {other:?}"),
+    }
+}
+
 fn bulk_list(r: Reply) -> Vec<Vec<u8>> {
     array(r).into_iter().map(bulk).collect()
 }
@@ -547,7 +555,7 @@ async fn xsetid_xinfo_and_copy_object() {
         .await,
         Reply::Simple("OK")
     ));
-    let info = array(stream::xinfo(&e, &a(&[b"XINFO", b"STREAM", b"s"])).await);
+    let info = flat_map(stream::xinfo(&e, &a(&[b"XINFO", b"STREAM", b"s"])).await);
     assert!(info.windows(2).any(
         |w| matches!((&w[0], &w[1]), (Reply::Bulk(k), Reply::Int(10)) if k == b"entries-added")
     ));
@@ -700,7 +708,7 @@ async fn stream_xsetid_xinfo_errors_and_deletion_metadata() {
         .await,
         Reply::Simple("OK")
     ));
-    let info = array(stream::xinfo(&e, &a(&[b"XINFO", b"STREAM", b"s"])).await);
+    let info = flat_map(stream::xinfo(&e, &a(&[b"XINFO", b"STREAM", b"s"])).await);
     assert!(matches!(info_value(&info, b"length"), Reply::Int(0)));
     assert_eq!(
         bulk(info_value(&info, b"last-generated-id")),

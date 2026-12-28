@@ -12,9 +12,11 @@ members = [
     "crates/marekvs-server",
     "crates/marekvs-operator",
 ]
+# cargo-fuzz targets: nightly + libFuzzer, built on their own (`just fuzz`).
+exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 # 1.89: ondaDB ≥0.7 uses std::fs::File advisory locking for its DB LOCK file.
 rust-version = "1.89"
