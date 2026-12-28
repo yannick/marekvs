@@ -75,9 +75,9 @@ fn script_safe(name: &str) -> bool {
     if name.starts_with("PROTO.") || name.starts_with("DIFF.") {
         return false;
     }
-    // XREADGROUP may block, so it is not parallel-safe; inside a script it
-    // refuses BLOCK (as Redis does) and runs once.
-    Engine::parallel_safe(name) || matches!(name, "PING" | "ECHO" | "TIME" | "XREADGROUP")
+    // XREAD and XREADGROUP may block, so they are not parallel-safe; inside a
+    // script they refuse BLOCK (as Redis does) and run once.
+    Engine::parallel_safe(name) || matches!(name, "PING" | "ECHO" | "TIME" | "XREAD" | "XREADGROUP")
 }
 
 /// Poll a future exactly once. `Ready` = completed synchronously (the

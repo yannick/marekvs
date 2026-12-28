@@ -762,7 +762,6 @@ impl Engine {
                 | "XLEN"
                 | "XRANGE"
                 | "XREVRANGE"
-                | "XREAD"
                 | "XDEL"
                 | "XTRIM"
                 | "XSETID"
