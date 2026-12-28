@@ -185,6 +185,10 @@ fn main() {
     fs::create_dir_all(&assets).unwrap();
     fs::copy(theme_dir.join("site.css"), assets.join("site.css")).unwrap();
     fs::copy(theme_dir.join("site.js"), assets.join("site.js")).unwrap();
+    // Pictures the pages show (`![…](../../assets/images/x.png)`).
+    if docs_dir.join("images").is_dir() {
+        copy_dir(&docs_dir.join("images"), &assets.join("images"));
+    }
     fs::write(out.join(".nojekyll"), "").unwrap();
     // Custom domain: emit a CNAME so GitHub Pages keeps serving at the domain
     // across deploys (a deploy without it would clear the custom-domain setting).

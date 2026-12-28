@@ -8,6 +8,25 @@ New entries go under **Unreleased** in the same pull request as the change.
 
 ## Unreleased
 
+## 0.7.1 — 2026-12-28
+
+Commands for monitoring tools: exact key sizes with `MEMORY USAGE`, node phases
+with `CLUSTER MEMBERS` and the partition map with `CLUSTER PARTITIONS`. They are
+what [marekvs-ui](https://github.com/yannick/marekvs-ui) uses, now described in
+the new [Monitoring UI](https://marekvs.com/docs/ui/) page. No storage or
+replication change.
+[Full release notes](https://marekvs.com/docs/releases/0.7.1/).
+
+### Added
+
+- **`MEMORY USAGE key`** returns the exact bytes stored for a key (its records'
+  internal keys and values, before compression). It reads a snapshot, so a large
+  collection does not block other commands on its shard. `SAMPLES` is accepted
+  for compatibility and ignored.
+- **`CLUSTER MEMBERS`** lists every member with its phase (joining, active,
+  leaving), and **`CLUSTER PARTITIONS`** the owners of every partition. Both
+  are marekvs extensions for monitoring tools.
+
 ## 0.7.0 — 2026-12-27
 
 marekvs can now follow a PostgreSQL database. `KEYS` and `SCAN` no longer list

@@ -276,6 +276,7 @@ async fn dispatch_inner(
         "RENAMENX" => generic::rename(engine, &args, true).await,
         "COPY" => generic::copy(engine, &args).await,
         "OBJECT" => generic::object(engine, &args).await,
+        "MEMORY" => generic::memory(engine, &args).await,
         "TOUCH" => generic::exists(engine, &args).await,
 
         // --- strings ---

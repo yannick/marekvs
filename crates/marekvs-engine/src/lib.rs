@@ -962,6 +962,7 @@ mod write_command_tests {
             "XRANGE",
             "XINFO",
             "OBJECT",
+            "MEMORY",
             "PFCOUNT",
             "INFO",
             "CONFIG",

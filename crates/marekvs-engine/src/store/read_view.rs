@@ -759,23 +759,33 @@ where
 /// Reads behind [`key_exists`], from a view or from a shard.
 trait KeyReads {
     fn get(&self, ikey: &[u8]) -> Result<Option<Vec<u8>>, ScanIncomplete>;
+    /// Forward from `start` while keys start with `prefix`.
+    fn scan_from(
+        &self,
+        start: &[u8],
+        prefix: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), ScanIncomplete>;
     fn scan(
         &self,
         prefix: &[u8],
         f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
-    ) -> Result<(), ScanIncomplete>;
+    ) -> Result<(), ScanIncomplete> {
+        self.scan_from(prefix, prefix, f)
+    }
 }
 
 impl KeyReads for ReadView {
     fn get(&self, ikey: &[u8]) -> Result<Option<Vec<u8>>, ScanIncomplete> {
         self.get_raw(ikey)
     }
-    fn scan(
+    fn scan_from(
         &self,
+        start: &[u8],
         prefix: &[u8],
         f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<(), ScanIncomplete> {
-        self.scan_prefix(prefix, f)
+        ReadView::scan_from(self, start, prefix, f)
     }
 }
 
@@ -784,12 +794,13 @@ impl KeyReads for ShardCtx {
         super::with_raw(self, ikey, |v| v.map(<[u8]>::to_vec))
             .map_err(|e| ScanIncomplete(format!("{e:?}")))
     }
-    fn scan(
+    fn scan_from(
         &self,
+        start: &[u8],
         prefix: &[u8],
         f: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<(), ScanIncomplete> {
-        super::scan_prefix(self, prefix, f)
+        super::scan_from(self, start, prefix, f)
     }
 }
 
@@ -879,6 +890,147 @@ pub async fn retain_existing(
     let mut keep = keep.into_iter();
     keys.retain(|_| keep.next().unwrap_or(false));
     Ok(keys)
+}
+
+/// How long [`key_usage`] may run on a key's shard before it moves to a view.
+/// The clock is read every [`WALK_CLOCK_EVERY`] records, so a key smaller than
+/// that never looks at it.
+const USAGE_ON_SHARD: Duration = Duration::from_millis(1);
+
+/// Where [`key_usage`] stands between chunks.
+#[derive(Default)]
+struct Usage {
+    /// Whether the key exists; decided by the first chunk.
+    exists: Option<bool>,
+    bytes: u64,
+    /// The element prefix being summed, as an index into [`usage_prefixes`].
+    prefix: usize,
+    /// The first record of that prefix not yet counted.
+    resume: Option<Vec<u8>>,
+}
+
+/// Every element prefix a user key can own records under. The zset score
+/// index is not an element tag (a transfer rebuilds it) but takes space.
+fn usage_prefixes(userkey: &[u8]) -> Vec<Vec<u8>> {
+    ikey::ELEMENT_TAGS
+        .iter()
+        .chain(std::iter::once(&ikey::Tag::ZsetScore))
+        .map(|&tag| ikey::collection_prefix(tag, userkey))
+        .collect()
+}
+
+/// One chunk of [`key_usage`]: continue from `u` until done or `limit`.
+fn usage_chunk(
+    r: &dyn KeyReads,
+    userkey: &[u8],
+    prefixes: &[Vec<u8>],
+    u: &mut Usage,
+    began: Instant,
+    limit: Duration,
+) -> Result<(), ScanIncomplete> {
+    if u.exists.is_none() {
+        let exists = key_exists(r, userkey)?;
+        u.exists = Some(exists);
+        if !exists {
+            return Ok(());
+        }
+        for point in [
+            ikey::string_key(userkey),
+            ikey::head_key(userkey),
+            ikey::list_key(userkey),
+        ] {
+            if let Some(v) = r.get(&point)? {
+                u.bytes += (point.len() + v.len()) as u64;
+            }
+        }
+    }
+    if u.exists == Some(false) {
+        return Ok(());
+    }
+    let mut n = 0usize;
+    while let Some(prefix) = prefixes.get(u.prefix) {
+        let start = u.resume.take().unwrap_or_else(|| prefix.clone());
+        let mut stopped = None;
+        let mut bytes = 0u64;
+        r.scan_from(&start, prefix, &mut |k, v| {
+            n += 1;
+            if n.is_multiple_of(WALK_CLOCK_EVERY) && began.elapsed() >= limit {
+                stopped = Some(k.to_vec());
+                return false;
+            }
+            bytes += (k.len() + v.len()) as u64;
+            true
+        })?;
+        u.bytes += bytes;
+        if let Some(k) = stopped {
+            u.resume = Some(k);
+            return Ok(());
+        }
+        u.prefix += 1;
+    }
+    Ok(())
+}
+
+/// `MEMORY USAGE`: the bytes of every record stored for `userkey` (internal
+/// keys plus values, before compression), or `None` when the key does not
+/// exist. Element records that a later delete hides but compaction has not
+/// yet removed are counted: they take the space too.
+///
+/// Most keys are small: the first chunk runs on the key's shard with a
+/// budget of [`USAGE_ON_SHARD`]. A key that needs longer continues under
+/// keyspace views on the blocking pool, so a large collection does not stall
+/// its shard; one that outlasts a view resumes in the next at the first
+/// record not yet counted. Without views it continues on the shard.
+pub async fn key_usage(
+    store: &Arc<Store>,
+    userkey: Vec<u8>,
+) -> Result<Option<u64>, ScanIncomplete> {
+    let prefixes = Arc::new(usage_prefixes(&userkey));
+    let userkey = Arc::new(userkey);
+    let limit = store.views.config().deadline(ViewPurpose::Keyspace) / 2;
+    let mut u = {
+        let (key, prefixes) = (userkey.clone(), prefixes.clone());
+        let (u, r) = store
+            .run_key(&userkey, move |ctx| {
+                let mut u = Usage::default();
+                let r = usage_chunk(ctx, &key, &prefixes, &mut u, Instant::now(), USAGE_ON_SHARD);
+                (u, r)
+            })
+            .await;
+        r?;
+        u
+    };
+    loop {
+        if u.exists == Some(false) {
+            return Ok(None);
+        }
+        if u.prefix >= prefixes.len() {
+            return Ok(Some(u.bytes));
+        }
+        let result;
+        (u, result) = match ReadView::pin_unaligned(store, ViewPurpose::Keyspace) {
+            Ok(view) => {
+                let (key, prefixes) = (userkey.clone(), prefixes.clone());
+                tokio::task::spawn_blocking(move || {
+                    let r = usage_chunk(&view, &key, &prefixes, &mut u, view.slot.pinned_at, limit);
+                    drop(view);
+                    (u, r)
+                })
+                .await
+                .map_err(|e| ScanIncomplete(format!("memory usage: {e}")))?
+            }
+            Err(_) => {
+                let (key, prefixes) = (userkey.clone(), prefixes.clone());
+                store
+                    .run_key(&userkey, move |ctx| {
+                        let r = usage_chunk(ctx, &key, &prefixes, &mut u, Instant::now(), limit);
+                        (u, r)
+                    })
+                    .await
+            }
+        };
+        result?;
+    }
 }
 
 #[cfg(test)]
