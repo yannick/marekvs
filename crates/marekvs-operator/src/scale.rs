@@ -3,10 +3,12 @@
 //! Two separate questions, two functions:
 //!
 //! 1. [`autoscale_target`] — how many nodes *should* exist (the autoscaler's
-//!    sizing decision, with hysteresis and time windows).
+//!    sizing decision from command rate and disk fill, with hysteresis and
+//!    time windows).
 //! 2. [`next_replicas`] — what the StatefulSet may be set to *right now*
 //!    (the safety stepper: up freely, down one node at a time and only
-//!    while every partition is fully replicated).
+//!    while every partition is fully replicated and the remaining nodes'
+//!    disks have room for the data they inherit).
 
 use crate::types::AutoscaleSpec;
 
@@ -33,7 +35,158 @@ pub struct Observed {
     /// Every remaining peer's gossip view holds exactly `current` members, so
     /// the node removed by the previous step is gone from all of them.
     pub membership_converged: bool,
+    /// `replicationFactor`: how many nodes hold each partition.
+    pub rf: i32,
+    /// Data-volume usage folded from every pod (see [`fold_disk`]); None =
+    /// not every pod reported both disk gauges.
+    pub disk: Option<DiskUsage>,
+    /// The disk check every scale-down step must pass; None = no check.
+    pub disk_guard: Option<DiskGuard>,
 }
+
+/// Data-volume usage across the cluster, folded from every pod's
+/// `marekvs_disk_total_bytes` and `marekvs_disk_avail_bytes` (the statvfs of
+/// the filesystem holding the data directory). "Used" is size minus
+/// available, the same figure the node's own write-stop water marks use.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiskUsage {
+    /// Pods the reading covers (equals the StatefulSet's replicas).
+    pub nodes: i32,
+    /// Sum of used bytes over every pod. Every replica of a partition is on
+    /// some node's disk, so this already counts all `rf` copies.
+    pub used_bytes: f64,
+    /// The smallest data volume among the pods.
+    pub min_total_bytes: f64,
+    /// Highest per-pod used fraction, 0..=1.
+    pub worst_fraction: f64,
+}
+
+/// Fold per-pod `(total, avail)` disk gauges into a [`DiskUsage`]. Same
+/// completeness rule as [`gate_underreplicated`]: `None` unless every pod
+/// that should exist answered with both gauges and a non-zero size. A
+/// partial reading would understate the data and make a removal look safe.
+pub fn fold_disk(
+    replicas: i32,
+    eligible: usize,
+    scraped: usize,
+    per_pod: &[Option<(i64, i64)>],
+) -> Option<DiskUsage> {
+    if replicas <= 0
+        || eligible != replicas as usize
+        || scraped != eligible
+        || per_pod.len() != scraped
+    {
+        return None;
+    }
+    let mut used = 0.0;
+    let mut min_total = f64::INFINITY;
+    let mut worst = 0.0_f64;
+    for sample in per_pod {
+        let (total, avail) = (*sample)?;
+        if total <= 0 || avail < 0 {
+            return None;
+        }
+        let t = total as f64;
+        let u = t - avail.min(total) as f64;
+        used += u;
+        min_total = min_total.min(t);
+        worst = worst.max(u / t);
+    }
+    Some(DiskUsage {
+        nodes: replicas,
+        used_bytes: used,
+        min_total_bytes: min_total,
+        worst_fraction: worst,
+    })
+}
+
+impl DiskUsage {
+    /// Nodes that hold the data at a cluster size of `n`: every node holds
+    /// every partition while `n <= rf`, so the data never spreads over fewer
+    /// than `rf` volumes' worth of copies.
+    fn holders(rf: i32, n: i32) -> f64 {
+        n.max(rf).max(1) as f64
+    }
+
+    /// Used fraction the cluster's average node would have at `m` nodes,
+    /// assuming HRW spreads the data evenly over them. Divides by the
+    /// smallest volume, so mixed sizes are judged by the tightest one.
+    pub fn mean_fraction_at(&self, rf: i32, m: i32) -> f64 {
+        self.used_bytes / Self::holders(rf, m) / self.min_total_bytes
+    }
+
+    /// Used fraction the fullest node would have at `m` nodes: its share
+    /// scales by `nodes / m` like everyone else's, so today's imbalance (HRW
+    /// variance, or a node still holding partitions it gave up) is kept.
+    pub fn worst_fraction_at(&self, rf: i32, m: i32) -> f64 {
+        self.worst_fraction * Self::holders(rf, self.nodes) / Self::holders(rf, m)
+    }
+
+    /// The conservative projection a scale-down is judged by: the larger of
+    /// the mean and the fullest-node projections.
+    pub fn projected_fraction_at(&self, rf: i32, m: i32) -> f64 {
+        self.mean_fraction_at(rf, m)
+            .max(self.worst_fraction_at(rf, m))
+    }
+
+    /// Fewest nodes at which the mean projection is at or under `target`
+    /// (a fraction). Sizing up uses the mean, not the fullest node: right
+    /// after a scale-out the old nodes still hold what they gave up, and
+    /// sizing from them would add nodes again and again until the cold purge
+    /// caught up.
+    pub fn nodes_for(&self, target: f64) -> i32 {
+        let n = (self.used_bytes / (target * self.min_total_bytes)).ceil();
+        if n.is_finite() && n < f64::from(i32::MAX) {
+            (n as i32).max(1)
+        } else {
+            i32::MAX
+        }
+    }
+}
+
+/// The disk check a scale-down step must pass (see [`next_replicas`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiskGuard {
+    /// Used fraction the remaining nodes must stay under after the removal.
+    pub ceiling: f64,
+    /// Block when there is no complete disk reading. True when the user set
+    /// `targetDiskUsedPercent`; false for the default write-stop ceiling, so
+    /// a node image without the gauges does not wedge fixed-size clusters.
+    pub required: bool,
+}
+
+/// The guard for a cluster: `targetDiskUsedPercent` when the autoscaler has
+/// one (required), else the nodes' write-stop high-water mark (best effort):
+/// a step down that would push the survivors into refusing writes is never
+/// what anyone wants, whoever lowered the count.
+pub fn disk_guard(target_disk_used_percent: Option<f64>, high_water_pct: u8) -> DiskGuard {
+    match target_disk_used_percent {
+        Some(p) => DiskGuard {
+            ceiling: (p / 100.0).clamp(0.01, 0.99),
+            required: true,
+        },
+        None => DiskGuard {
+            ceiling: f64::from(high_water_pct.clamp(1, 100)) / 100.0,
+            required: false,
+        },
+    }
+}
+
+/// The nodes' write-stop high-water mark as their environment sets it:
+/// `MAREKVS_DISK_HIGH_WATER_PCT` from `extraEnv`, parsed like the server does
+/// (1..=100), else the server default of 90.
+pub fn high_water_pct(extra_env: &std::collections::BTreeMap<String, String>) -> u8 {
+    extra_env
+        .get("MAREKVS_DISK_HIGH_WATER_PCT")
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|&v| v > 0 && v <= 100)
+        .unwrap_or(90)
+}
+
+/// A disk-permitted scale-down must leave real headroom: the projection at
+/// `current - 1` nodes has to stay under this share of the target, the disk
+/// analogue of the 60 % band on the command rate.
+pub const DISK_DOWN_BAND: f64 = 0.9;
 
 /// Minimum gap between two scale-down steps, independent of the autoscaler's
 /// own stabilization window (fixed-size clusters step down too). The
@@ -157,36 +310,51 @@ pub fn retired_ordinal(sts: &str, pvc: &str, replicas: i32) -> Option<i32> {
     (n >= replicas && n >= 0).then_some(n)
 }
 
-/// The autoscaler's ideal node count, given the observed load.
+/// The autoscaler's `[floor, ceiling]`: `max(min_nodes, rf+1)` and
+/// `max_nodes` (never below the floor).
+pub fn autoscale_bounds(spec: &AutoscaleSpec, rf: i32) -> (i32, i32) {
+    let floor = spec.min_nodes.max(rf + 1);
+    (floor, spec.max_nodes.max(floor))
+}
+
+/// The autoscaler's ideal node count: the larger of what the command rate
+/// and (with `targetDiskUsedPercent`) the disk fill ask for, clamped to
+/// [`autoscale_bounds`]. Taking the maximum means either signal can grow the
+/// cluster, and a node only goes when both agree it may.
+pub fn autoscale_target(spec: &AutoscaleSpec, rf: i32, obs: &Observed) -> i32 {
+    let (floor, ceil) = autoscale_bounds(spec, rf);
+    let since_scale = obs
+        .last_scale_epoch
+        .map(|t| obs.now_epoch - t)
+        .unwrap_or(i64::MAX);
+    let ops = ops_wish(spec, floor, obs, since_scale);
+    let wish = match disk_wish(spec, rf, obs, since_scale) {
+        Some(disk) => ops.max(disk),
+        None => ops,
+    };
+    wish.clamp(floor, ceil)
+}
+
+/// Node count the command rate asks for (unclamped).
 ///
-/// Sizing: `ceil(total_ops / target_ops_per_node)`, clamped to
-/// `[max(min_nodes, rf+1), max_nodes]`. Hysteresis:
+/// Sizing: `ceil(total_ops / target_ops_per_node)`. Hysteresis:
 /// * scale UP whenever the ideal exceeds current and the up-cooldown has
 ///   passed — undersized clusters hurt immediately;
 /// * scale DOWN only one node per stabilization window, and only when the
 ///   per-node load has real headroom (< 60% of target at `current - 1`
 ///   nodes), so the cluster doesn't flap around the threshold.
-pub fn autoscale_target(spec: &AutoscaleSpec, rf: i32, obs: &Observed) -> i32 {
-    let floor = spec.min_nodes.max(rf + 1);
-    let ceil = spec.max_nodes.max(floor);
-    let clamp = |n: i32| n.clamp(floor, ceil);
-
+/// * no signal (bootstrap, scrape failure): hold position.
+fn ops_wish(spec: &AutoscaleSpec, floor: i32, obs: &Observed, since_scale: i64) -> i32 {
     let Some(ops) = obs.ops_per_second else {
-        // No load signal (bootstrap, scrape failure): hold position.
-        return clamp(obs.current);
+        return obs.current;
     };
     let ideal = (ops / spec.target_ops_per_node).ceil() as i32;
 
-    let since_scale = obs
-        .last_scale_epoch
-        .map(|t| obs.now_epoch - t)
-        .unwrap_or(i64::MAX);
-
     if ideal > obs.current {
         if since_scale >= spec.scale_up_cooldown_seconds {
-            return clamp(ideal);
+            return ideal;
         }
-        return clamp(obs.current);
+        return obs.current;
     }
 
     if ideal < obs.current && obs.current > floor {
@@ -195,10 +363,42 @@ pub fn autoscale_target(spec: &AutoscaleSpec, rf: i32, obs: &Observed) -> i32 {
         if load_after < 0.6 * spec.target_ops_per_node
             && since_scale >= spec.scale_down_stabilization_seconds
         {
-            return clamp(obs.current - 1);
+            return obs.current - 1;
         }
     }
-    clamp(obs.current)
+    obs.current
+}
+
+/// Node count the disk fill asks for (unclamped); None without
+/// `targetDiskUsedPercent`.
+///
+/// * UP to [`DiskUsage::nodes_for`] the target when the data, spread evenly,
+///   no longer fits under it at the current size, once
+///   `diskScaleUpCooldownSeconds` has passed since the last scale step.
+/// * The disk never asks for a removal by itself; it *permits* one (returns
+///   `current - 1`) only when the remaining nodes would stay under
+///   [`DISK_DOWN_BAND`] of the target by the conservative projection, and
+///   otherwise holds, which vetoes a removal the command rate wants.
+/// * No complete disk reading: hold. A removal is never allowed blind.
+fn disk_wish(spec: &AutoscaleSpec, rf: i32, obs: &Observed, since_scale: i64) -> Option<i32> {
+    let pct = spec.target_disk_used_percent?;
+    let target = (pct / 100.0).clamp(0.01, 0.99);
+    let Some(d) = obs.disk else {
+        return Some(obs.current);
+    };
+    let ideal = d.nodes_for(target);
+    if ideal > obs.current {
+        return Some(if since_scale >= spec.disk_scale_up_cooldown_seconds {
+            ideal
+        } else {
+            obs.current
+        });
+    }
+    if obs.current > 1 && d.projected_fraction_at(rf, obs.current - 1) < DISK_DOWN_BAND * target {
+        Some(obs.current - 1)
+    } else {
+        Some(obs.current)
+    }
 }
 
 /// What the stepper decided this round.
@@ -227,6 +427,12 @@ pub enum BlockReason {
     MembershipSettling,
     /// Too soon after the previous scale step.
     Cooldown,
+    /// The remaining nodes would fill their data volumes past the guard's
+    /// ceiling (see [`DiskGuard`]).
+    DiskFull,
+    /// `targetDiskUsedPercent` is set but not every pod reported its disk
+    /// gauges.
+    NoDiskMetrics,
 }
 
 /// The safety stepper. `target` is where we eventually want to be
@@ -236,7 +442,8 @@ pub enum BlockReason {
 /// Scale-up jumps straight to the target (adding nodes never removes data
 /// copies). Scale-down moves ONE node per call and only while
 /// `underreplicated == 0` with all pods ready, the StatefulSet converged, the
-/// previously removed node gone from every peer's view and the step cooldown
+/// previously removed node gone from every peer's view, the remaining nodes'
+/// projected disk use under the [`DiskGuard`] ceiling and the step cooldown
 /// elapsed — the codified version of the runbook in k8s/README.md. The extra
 /// gates matter because patching `replicas` triggers an immediate reconcile
 /// in which readiness and the gauge are still those of the previous state.
@@ -245,15 +452,51 @@ pub fn next_replicas(target: i32, obs: &Observed) -> Step {
     match target.cmp(&obs.current) {
         Equal => Step::Hold,
         Greater => Step::Set(target),
-        Less => match obs.underreplicated {
-            None => Step::Blocked(BlockReason::NoMetrics),
-            Some(n) if n > 0 => Step::Blocked(BlockReason::Underreplicated),
-            Some(_) if obs.ready < obs.current => Step::Blocked(BlockReason::NotAllReady),
-            Some(_) if !obs.sts_converged => Step::Blocked(BlockReason::StatefulSetSettling),
-            Some(_) if !obs.membership_converged => Step::Blocked(BlockReason::MembershipSettling),
-            Some(_) if step_cooling_down(obs) => Step::Blocked(BlockReason::Cooldown),
-            Some(_) => Step::Set(obs.current - 1),
+        Less => match step_down_blocker(obs) {
+            Some(why) => Step::Blocked(why),
+            None => Step::Set(obs.current - 1),
         },
+    }
+}
+
+/// The first gate a one-node scale-down step fails, in reporting order.
+fn step_down_blocker(obs: &Observed) -> Option<BlockReason> {
+    match obs.underreplicated {
+        None => return Some(BlockReason::NoMetrics),
+        Some(n) if n > 0 => return Some(BlockReason::Underreplicated),
+        Some(_) => {}
+    }
+    if obs.ready < obs.current {
+        return Some(BlockReason::NotAllReady);
+    }
+    if let Some(why) = disk_blocks_step_down(obs) {
+        return Some(why);
+    }
+    if !obs.sts_converged {
+        return Some(BlockReason::StatefulSetSettling);
+    }
+    if !obs.membership_converged {
+        return Some(BlockReason::MembershipSettling);
+    }
+    if step_cooling_down(obs) {
+        return Some(BlockReason::Cooldown);
+    }
+    None
+}
+
+/// The disk gate of a scale-down step: would the `current - 1` nodes left
+/// stay under the guard's ceiling by the conservative projection
+/// ([`DiskUsage::projected_fraction_at`])? Data per node grows as nodes
+/// leave, so this is checked before each single step, not once for the target.
+fn disk_blocks_step_down(obs: &Observed) -> Option<BlockReason> {
+    let guard = obs.disk_guard?;
+    match obs.disk {
+        None if guard.required => Some(BlockReason::NoDiskMetrics),
+        None => None,
+        Some(d) if d.projected_fraction_at(obs.rf, obs.current - 1) >= guard.ceiling => {
+            Some(BlockReason::DiskFull)
+        }
+        Some(_) => None,
     }
 }
 
@@ -369,6 +612,8 @@ mod tests {
             target_ops_per_node: 1000.0,
             scale_down_stabilization_seconds: 300,
             scale_up_cooldown_seconds: 60,
+            target_disk_used_percent: None,
+            disk_scale_up_cooldown_seconds: 1800,
         }
     }
 
@@ -382,6 +627,9 @@ mod tests {
             last_scale_epoch: None,
             sts_converged: true,
             membership_converged: true,
+            rf: 2,
+            disk: None,
+            disk_guard: None,
         }
     }
 
@@ -725,5 +973,259 @@ mod tests {
         assert_eq!(ops_rate(Some(100.0), Some(0), 700.0, 0), None); // dt=0
         assert_eq!(ops_rate(Some(100.0), Some(0), 700.0, 9999), None); // stale
         assert_eq!(ops_rate(None, None, 700.0, 60), None); // no baseline
+    }
+
+    // ── disk signal ──────────────────────────────────────────────────────
+
+    const GIB: i64 = 1 << 30;
+
+    /// Pods with 100 GiB volumes at these used percentages.
+    fn disk(used_pct: &[i64]) -> DiskUsage {
+        let per_pod: Vec<_> = used_pct
+            .iter()
+            .map(|p| Some((100 * GIB, (100 - p) * GIB)))
+            .collect();
+        let n = per_pod.len();
+        fold_disk(n as i32, n, n, &per_pod).expect("complete reading")
+    }
+
+    fn disk_spec(target_pct: f64) -> AutoscaleSpec {
+        AutoscaleSpec {
+            target_disk_used_percent: Some(target_pct),
+            ..spec()
+        }
+    }
+
+    /// `obs` with a disk reading and an idle command rate (the ops side then
+    /// wants to shrink, so these tests isolate what the disk allows).
+    fn dobs(used_pct: &[i64]) -> Observed {
+        let mut o = obs(used_pct.len() as i32, Some(0.0));
+        o.disk = Some(disk(used_pct));
+        o.last_scale_epoch = Some(o.now_epoch - 100_000);
+        o
+    }
+
+    #[test]
+    fn fold_disk_needs_every_pod() {
+        let full = [Some((100, 40)), Some((100, 60)), Some((200, 100))];
+        let d = fold_disk(3, 3, 3, &full).unwrap();
+        assert_eq!(d.nodes, 3);
+        assert_eq!(d.used_bytes, 60.0 + 40.0 + 100.0);
+        assert_eq!(d.min_total_bytes, 100.0);
+        assert_eq!(d.worst_fraction, 0.6);
+        // a pod did not answer / has no IP / lacks a gauge / reports size 0
+        assert_eq!(fold_disk(3, 3, 2, &full[..2]), None);
+        assert_eq!(fold_disk(3, 2, 2, &full[..2]), None);
+        assert_eq!(fold_disk(3, 3, 3, &[full[0], None, full[2]]), None);
+        assert_eq!(fold_disk(3, 3, 3, &[full[0], Some((0, 0)), full[2]]), None);
+        assert_eq!(fold_disk(0, 0, 0, &[]), None);
+        // avail above total (racy statvfs) counts as empty, not negative
+        assert_eq!(
+            fold_disk(1, 1, 1, &[Some((100, 150))]).unwrap().used_bytes,
+            0.0
+        );
+    }
+
+    #[test]
+    fn projection_spreads_the_data_over_the_remaining_nodes() {
+        // 3 x 60% = 180 GiB of copies; on 2 nodes that is 90% each.
+        let d = disk(&[60, 60, 60]);
+        assert!((d.mean_fraction_at(2, 2) - 0.9).abs() < 1e-9);
+        assert!((d.worst_fraction_at(2, 2) - 0.9).abs() < 1e-9);
+        // on 4 nodes: 45%
+        assert!((d.mean_fraction_at(2, 4) - 0.45).abs() < 1e-9);
+        // The copies already include every replica: RF changes nothing while
+        // the cluster has at least RF nodes...
+        assert_eq!(d.mean_fraction_at(3, 4), d.mean_fraction_at(2, 4));
+        // ...and below RF each node holds everything, so it stops growing.
+        assert_eq!(d.mean_fraction_at(3, 2), d.mean_fraction_at(3, 3));
+    }
+
+    #[test]
+    fn projection_keeps_the_fullest_node() {
+        // One node holds far more than the rest (e.g. partitions it gave up
+        // and has not purged yet). The mean at 3 nodes is ~42%, but that node
+        // would sit at 65% * 4/3 = 87%.
+        let d = disk(&[65, 20, 20, 20]);
+        assert!(d.mean_fraction_at(2, 3) < 0.45);
+        assert!((d.projected_fraction_at(2, 3) - 0.65 * 4.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn nodes_for_sizes_to_the_target() {
+        // 240 GiB of copies on 100 GiB volumes at 70%: 240/70 = 3.43 -> 4.
+        assert_eq!(disk(&[80, 80, 80]).nodes_for(0.7), 4);
+        // exactly on target needs no extra node
+        assert_eq!(disk(&[70, 70, 70]).nodes_for(0.7), 3);
+        assert_eq!(disk(&[0, 0, 0]).nodes_for(0.7), 1);
+    }
+
+    #[test]
+    fn disk_scales_up_after_its_cooldown() {
+        let s = disk_spec(70.0);
+        let mut o = dobs(&[80, 80, 80]);
+        assert_eq!(autoscale_target(&s, 2, &o), 4);
+        // Within diskScaleUpCooldownSeconds of the last step: hold, even
+        // though the ops up-cooldown (60 s) has long passed.
+        o.last_scale_epoch = Some(o.now_epoch - 600);
+        assert_eq!(autoscale_target(&s, 2, &o), 3);
+        o.last_scale_epoch = Some(o.now_epoch - s.disk_scale_up_cooldown_seconds);
+        assert_eq!(autoscale_target(&s, 2, &o), 4);
+        // capped by maxNodes
+        let mut o = dobs(&[95, 95, 95]);
+        o.current = 3;
+        let mut small = s.clone();
+        small.max_nodes = 4;
+        assert_eq!(autoscale_target(&small, 2, &o), 4);
+    }
+
+    #[test]
+    fn disk_scales_up_without_an_ops_rate() {
+        let mut o = dobs(&[80, 80, 80]);
+        o.ops_per_second = None;
+        assert_eq!(autoscale_target(&disk_spec(70.0), 2, &o), 4);
+    }
+
+    #[test]
+    fn ops_scale_up_wins_over_a_disk_hold() {
+        let mut o = dobs(&[30, 30, 30]);
+        o.ops_per_second = Some(6500.0);
+        assert_eq!(autoscale_target(&disk_spec(70.0), 2, &o), 7);
+    }
+
+    /// Desired = max(ops, disk): a busy cluster grows on load, a full one on
+    /// disk, whichever asks for more.
+    #[test]
+    fn desired_is_the_larger_of_both_signals() {
+        let mut o = dobs(&[80, 80, 80]);
+        o.ops_per_second = Some(3500.0); // ops: 4, disk: 4
+        assert_eq!(autoscale_target(&disk_spec(70.0), 2, &o), 4);
+        o.ops_per_second = Some(5500.0); // ops: 6 > disk: 4
+        assert_eq!(autoscale_target(&disk_spec(70.0), 2, &o), 6);
+        o.ops_per_second = Some(500.0); // ops: hold/down < disk: 4
+        assert_eq!(autoscale_target(&disk_spec(70.0), 2, &o), 4);
+    }
+
+    #[test]
+    fn disk_vetoes_an_ops_scale_down() {
+        // 5 x 60% on the way to 4 nodes: 75% each > target 70%.
+        assert_eq!(autoscale_target(&disk_spec(70.0), 2, &dobs(&[60; 5])), 5);
+        // 5 x 52%: 65% after the removal, under target but inside the band
+        // (0.9 * 70% = 63%): still hold.
+        assert_eq!(autoscale_target(&disk_spec(70.0), 2, &dobs(&[52; 5])), 5);
+        // 5 x 30%: 37.5% after the removal, plenty of room.
+        assert_eq!(autoscale_target(&disk_spec(70.0), 2, &dobs(&[30; 5])), 4);
+    }
+
+    #[test]
+    fn disk_veto_uses_the_fullest_node() {
+        // mean at 3 nodes is ~42% (fine) but the 65% node would reach 87%.
+        let o = dobs(&[65, 20, 20, 20]);
+        assert_eq!(autoscale_target(&disk_spec(70.0), 2, &o), 4);
+    }
+
+    #[test]
+    fn disk_never_asks_for_a_removal_by_itself() {
+        // Empty disks but the ops side holds (load right at target).
+        let mut o = dobs(&[5; 5]);
+        o.ops_per_second = Some(4500.0);
+        assert_eq!(autoscale_target(&disk_spec(70.0), 2, &o), 5);
+    }
+
+    #[test]
+    fn missing_disk_reading_blocks_autoscaler_shrink_only() {
+        let s = disk_spec(70.0);
+        let mut o = obs(5, Some(0.0));
+        o.last_scale_epoch = Some(o.now_epoch - 100_000);
+        assert_eq!(autoscale_target(&s, 2, &o), 5, "no blind removal");
+        o.ops_per_second = Some(7500.0);
+        assert_eq!(autoscale_target(&s, 2, &o), 8, "ops can still grow");
+        // without targetDiskUsedPercent nothing changes
+        o.ops_per_second = Some(0.0);
+        assert_eq!(autoscale_target(&spec(), 2, &o), 4);
+    }
+
+    /// After 3 -> 5 the old nodes still hold what they gave up. Within the
+    /// disk cooldown that must not size the cluster up again.
+    #[test]
+    fn stale_bytes_after_a_scale_out_do_not_cascade() {
+        // New nodes still streaming, old ones not purged: the mean (75%) is
+        // over target, but the last step was 2 minutes ago.
+        let mut o = dobs(&[85, 85, 85, 60, 60]);
+        o.last_scale_epoch = Some(o.now_epoch - 120);
+        assert_eq!(autoscale_target(&disk_spec(70.0), 2, &o), 5);
+        // Settled but not purged: the mean (67%) is under target, so no
+        // further growth although the fullest node is above it.
+        let mut o = dobs(&[85, 85, 85, 40, 40]);
+        o.last_scale_epoch = Some(o.now_epoch - 100_000);
+        assert_eq!(autoscale_target(&disk_spec(70.0), 2, &o), 5);
+    }
+
+    fn guarded(used_pct: &[i64], guard: DiskGuard) -> Observed {
+        let mut o = dobs(used_pct);
+        o.disk_guard = Some(guard);
+        o
+    }
+
+    #[test]
+    fn stepper_refuses_a_step_that_overfills_the_survivors() {
+        let g = disk_guard(Some(70.0), 90);
+        // 4 x 60% -> 3 nodes at 80%: blocked
+        assert_eq!(
+            next_replicas(3, &guarded(&[60; 4], g)),
+            Step::Blocked(BlockReason::DiskFull)
+        );
+        // 4 x 50% -> 3 nodes at 66.7%: allowed
+        assert_eq!(next_replicas(3, &guarded(&[50; 4], g)), Step::Set(3));
+        // Checked per step, not once for the target: 5 x 40% -> 4 at 50% is
+        // fine, while 3 x 67% -> 2 would be over 100%.
+        assert_eq!(next_replicas(2, &guarded(&[40; 5], g)), Step::Set(4));
+        assert_eq!(
+            next_replicas(2, &guarded(&[67; 3], g)),
+            Step::Blocked(BlockReason::DiskFull)
+        );
+    }
+
+    #[test]
+    fn stepper_disk_guard_defaults_to_the_write_stop_mark() {
+        // A fixed-size cluster: no target, ceiling = high-water 90%.
+        let g = disk_guard(None, 90);
+        assert_eq!(next_replicas(3, &guarded(&[60; 4], g)), Step::Set(3)); // 80%
+        assert_eq!(
+            next_replicas(3, &guarded(&[70; 4], g)), // 93%
+            Step::Blocked(BlockReason::DiskFull)
+        );
+        // No reading: best effort, the other gates decide.
+        let mut o = obs(4, None);
+        o.disk_guard = Some(g);
+        assert_eq!(next_replicas(3, &o), Step::Set(3));
+        // With a configured target a missing reading blocks.
+        o.disk_guard = Some(disk_guard(Some(70.0), 90));
+        assert_eq!(
+            next_replicas(3, &o),
+            Step::Blocked(BlockReason::NoDiskMetrics)
+        );
+    }
+
+    #[test]
+    fn disk_guard_never_slows_a_scale_up() {
+        let o = guarded(&[95; 3], disk_guard(Some(70.0), 90));
+        assert_eq!(next_replicas(5, &o), Step::Set(5));
+    }
+
+    #[test]
+    fn high_water_is_read_like_the_server_reads_it() {
+        let mut env = std::collections::BTreeMap::new();
+        assert_eq!(high_water_pct(&env), 90);
+        env.insert("MAREKVS_DISK_HIGH_WATER_PCT".into(), "80".into());
+        assert_eq!(high_water_pct(&env), 80);
+        env.insert("MAREKVS_DISK_HIGH_WATER_PCT".into(), "0".into());
+        assert_eq!(high_water_pct(&env), 90);
+        env.insert("MAREKVS_DISK_HIGH_WATER_PCT".into(), "101".into());
+        assert_eq!(high_water_pct(&env), 90);
+        env.insert("MAREKVS_DISK_HIGH_WATER_PCT".into(), "x".into());
+        assert_eq!(high_water_pct(&env), 90);
+        assert_eq!(disk_guard(Some(70.0), 80).ceiling, 0.7);
+        assert_eq!(disk_guard(None, 80).ceiling, 0.8);
     }
 }

@@ -1,6 +1,7 @@
 # A MarekvsCluster with autoscaling: the operator sizes the cluster between
-# 3 and 8 nodes so that each node carries ~5000 commands/sec, scaling down
-# one node at a time and only while every partition is fully replicated.
+# 3 and 8 nodes so that each node carries ~5000 commands/sec and keeps its
+# data volume under 75% full, scaling down one node at a time and only while
+# every partition is fully replicated and the remaining disks have room.
 apiVersion: marekvs.io/v1alpha1
 kind: MarekvsCluster
 metadata:
@@ -20,6 +21,11 @@ spec:
     targetOpsPerNode: 5000
     scaleDownStabilizationSeconds: 300
     scaleUpCooldownSeconds: 60
+    # Disk fill as a second signal: enough nodes that the data, spread
+    # evenly, stays under 75% of each volume; never remove a node if the
+    # remaining ones would go over it.
+    targetDiskUsedPercent: 75
+    diskScaleUpCooldownSeconds: 1800
   # Keep volumes of scaled-away nodes (default). Set true to have the
   # operator delete them once the cluster is fully replicated again.
   reclaimPvcs: false

@@ -2,11 +2,13 @@
 //!
 //! Reconcile loop (design/12):
 //! 1. Server-side-apply the child objects (StatefulSet, Services, PDB).
-//! 2. Scrape every pod's :9121/metrics — ops rate + worst
-//!    underreplicated-partitions value.
-//! 3. Decide the node-count target: spec.nodes, or the autoscaler.
+//! 2. Scrape every pod's :9121/metrics — ops rate, worst
+//!    underreplicated-partitions value, data-volume usage.
+//! 3. Decide the node-count target: spec.nodes, or the autoscaler (command
+//!    rate and disk fill).
 //! 4. Step the StatefulSet toward it under the safety rules (up freely,
-//!    down one node at a time, only while fully replicated).
+//!    down one node at a time, only while fully replicated and while the
+//!    remaining disks have room).
 //! 5. Optionally reclaim PVCs of retired ordinals; publish status.
 //!
 //! `marekvs-operator crd` prints the CRD YAML (k8s/operator/crd.yaml is
@@ -32,9 +34,10 @@ use kube::{Client, CustomResourceExt, ResourceExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use scale::{
-    autoscale_target, gate_underreplicated, may_reclaim, membership_converged, next_replicas,
-    ops_rate, retired_ordinal, rollout_step, sts_converged, BlockReason, Observed, ReclaimObserved,
-    Rollout, RolloutObserved, Step, StsObserved,
+    autoscale_bounds, autoscale_target, disk_guard, fold_disk, gate_underreplicated,
+    high_water_pct, may_reclaim, membership_converged, next_replicas, ops_rate, retired_ordinal,
+    rollout_step, sts_converged, BlockReason, Observed, ReclaimObserved, Rollout, RolloutObserved,
+    Step, StsObserved,
 };
 use types::{Condition, MarekvsCluster, MarekvsClusterStatus};
 
@@ -94,6 +97,9 @@ struct ClusterMetrics {
     under_samples: Vec<Option<i64>>,
     /// Per scraped pod: `marekvs_cluster_members` (its gossip view size).
     member_samples: Vec<Option<i64>>,
+    /// Per scraped pod: `(marekvs_disk_total_bytes, marekvs_disk_avail_bytes)`,
+    /// None unless the pod exported both.
+    disk_samples: Vec<Option<(i64, i64)>>,
     scraped: usize,
     /// Pods that were eligible to scrape (have an IP). `scraped` out of this
     /// many answered — the difference is what the MetricsAvailable condition
@@ -120,6 +126,7 @@ async fn scrape(client: &Client, cr: &MarekvsCluster) -> ClusterMetrics {
                 ops_total: None,
                 under_samples: Vec::new(),
                 member_samples: Vec::new(),
+                disk_samples: Vec::new(),
                 scraped: 0,
                 eligible: 0,
                 list_error: Some(e.to_string()),
@@ -131,6 +138,7 @@ async fn scrape(client: &Client, cr: &MarekvsCluster) -> ClusterMetrics {
     let mut got_ops = false;
     let mut under_samples = Vec::new();
     let mut member_samples = Vec::new();
+    let mut disk_samples = Vec::new();
     let mut scraped = 0;
     let mut eligible = 0;
     let mut backup_last_success = Vec::new();
@@ -157,6 +165,10 @@ async fn scrape(client: &Client, cr: &MarekvsCluster) -> ClusterMetrics {
             "marekvs_cluster_underreplicated_partitions",
         ));
         member_samples.push(promtext::gauge(&body, "marekvs_cluster_members"));
+        disk_samples.push(
+            promtext::gauge(&body, "marekvs_disk_total_bytes")
+                .zip(promtext::gauge(&body, "marekvs_disk_avail_bytes")),
+        );
         backup_last_success.push((
             pod.name_any(),
             promtext::gauge(&body, "marekvs_backup_last_success_timestamp_seconds"),
@@ -166,6 +178,7 @@ async fn scrape(client: &Client, cr: &MarekvsCluster) -> ClusterMetrics {
         ops_total: got_ops.then_some(ops),
         under_samples,
         member_samples,
+        disk_samples,
         scraped,
         eligible,
         list_error: None,
@@ -310,6 +323,15 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
         })
     });
     let members_ok = membership_converged(current, m.eligible, m.scraped, &m.member_samples);
+    let disk = fold_disk(current, m.eligible, m.scraped, &m.disk_samples);
+    let rf = cr.spec.replication_factor;
+    let guard = disk_guard(
+        cr.spec
+            .autoscale
+            .as_ref()
+            .and_then(|a| a.target_disk_used_percent),
+        high_water_pct(&cr.spec.extra_env),
+    );
     let now = now_epoch();
     let prev = cr.status.clone().unwrap_or_default();
     let rate = match m.ops_total {
@@ -326,11 +348,18 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
         last_scale_epoch: prev.last_scale_epoch,
         sts_converged: sts_ok,
         membership_converged: members_ok,
+        rf,
+        disk,
+        disk_guard: Some(guard),
     };
 
     // ── decide ───────────────────────────────────────────────────────────
-    let rf = cr.spec.replication_factor;
     let target = match &cr.spec.autoscale {
+        // No StatefulSet yet: spec.nodes is the initial size.
+        Some(a) if existing.is_none() => {
+            let (floor, ceil) = autoscale_bounds(a, rf);
+            cr.spec.nodes.clamp(floor, ceil)
+        }
         Some(a) => autoscale_target(a, rf, &obs),
         None => cr.spec.nodes.max(rf + 1),
     };
@@ -375,6 +404,16 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
                 BlockReason::Cooldown => format!(
                     "scale-down to {target} deferred: previous scale step less than {}s ago",
                     scale::SCALE_DOWN_STEP_COOLDOWN_SECS
+                ),
+                BlockReason::DiskFull => format!(
+                    "scale-down to {target} deferred: {} nodes would be at {:.1}% disk used (limit {:.0}%)",
+                    current - 1,
+                    disk.map_or(0.0, |d| d.projected_fraction_at(rf, current - 1) * 100.0),
+                    guard.ceiling * 100.0
+                ),
+                BlockReason::NoDiskMetrics => format!(
+                    "scale-down to {target} deferred: disk usage incomplete ({}/{} pods scraped, {current} expected, each must export marekvs_disk_total_bytes and marekvs_disk_avail_bytes)",
+                    m.scraped, m.eligible
                 ),
                 BlockReason::NoMetrics => format!(
                     "scale-down to {target} deferred: metrics incomplete ({}/{} pods scraped, {current} expected)",
@@ -563,6 +602,9 @@ async fn reconcile(cr: Arc<MarekvsCluster>, ctx: Arc<Ctx>) -> Result<Action, Err
         ready_nodes: Some(ready),
         underreplicated_partitions: underreplicated,
         ops_per_second: rate.map(|r| format!("{r:.1}")),
+        disk_used_percent: disk.map(|d| format!("{:.1}", d.worst_fraction * 100.0)),
+        current_nodes: Some(replicas),
+        selector: Some(format!("app={name}")),
         last_scale_epoch: if scaled {
             Some(now)
         } else {
