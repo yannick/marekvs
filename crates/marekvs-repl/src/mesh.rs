@@ -20,8 +20,8 @@ use std::time::Duration;
 use crate::auth::{self, ClusterSecret, Exchange, Role};
 use marekvs_core::NodeId;
 use marekvs_proto::{
-    decode, encode, encode_any, features, fragment_frames, ConnKind, Encoded, PeerMsg, ProtoError,
-    Reassembler,
+    decode, encode, encode_any, features, fragment_frames, ConnKind, Encoded, FrameDecoder,
+    PeerMsg, ProtoError,
 };
 use parking_lot::RwLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -825,23 +825,13 @@ impl Mesh {
         // Reader loop on this task. Any inbound bytes (data, Ping, Pong)
         // count as liveness; a silent connection is closed after the idle
         // timeout so the dial loop + ResumeFrom machinery can rebuild it.
-        let mut buf = preread;
+        // FrameDecoder reassembles fragments and compacts its buffer
+        // amortized (draining after every frame was quadratic per read).
+        let mut frames = FrameDecoder::with_buffer(preread);
         let mut chunk = vec![0u8; 64 * 1024];
-        let mut reassembly = Reassembler::default();
         let result: anyhow::Result<()> = loop {
-            match decode(&buf) {
-                Ok(Some((msg, consumed))) => {
-                    buf.drain(..consumed);
-                    let msg = match msg {
-                        PeerMsg::Fragment { id, last, data } => {
-                            match reassembly.push(id, last, data) {
-                                Ok(Some(whole)) => whole,
-                                Ok(None) => continue,
-                                Err(e) => break Err(e.into()),
-                            }
-                        }
-                        other => other,
-                    };
+            match frames.next_msg() {
+                Ok(Some(msg)) => {
                     // Liveness frames are answered on THIS connection (a bulk
                     // conn's ping answered on ctl would leave the bulk read
                     // side idle) and never forwarded to the engine.
@@ -921,7 +911,7 @@ impl Mesh {
             if let Some((i, _)) = &self.traffic {
                 i.inc_by(n as u64);
             }
-            buf.extend_from_slice(&chunk[..n]);
+            frames.feed(&chunk[..n]);
         };
 
         writer.abort();

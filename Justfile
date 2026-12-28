@@ -169,7 +169,8 @@ _stage-ctx:
     fi
     rm -rf .build-ctx && mkdir -p .build-ctx/marekvs/.cargo
     rsync -a --exclude target --exclude .git "{{ondadb_dir}}/" .build-ctx/ondadb/
-    rsync -a --exclude target --exclude .git --exclude .data --exclude .build-ctx ./ .build-ctx/marekvs/
+    rsync -a --exclude target --exclude .git --exclude .data --exclude .build-ctx \
+        --exclude /fuzz/corpus --exclude /fuzz/artifacts ./ .build-ctx/marekvs/
     printf '[patch."https://github.com/yannick/ondadb.git"]\nondadb = { path = "../ondadb" }\n' > .build-ctx/marekvs/.cargo/config.toml
 
 # build the FROM-scratch image (native arch)
@@ -268,13 +269,15 @@ debug-apple-build: _stage-ctx
     container build -f .build-ctx/marekvs/Dockerfile.debug -t marekvs:debug .build-ctx
 
 # privileged-fault suite on docker: grudge partitions (bridge, majority
-# ring) + tc-netem packet faults. Needs the debug image + NET_ADMIN.
+# ring) + tc-netem packet faults (delay, loss/corrupt, reorder, duplicate).
+# Needs the debug image + NET_ADMIN. Grudge scenarios run at max(N, 5)
+# nodes, the rest at N: `N=7 just chaos-debug`.
 [group('chaos')]
 chaos-debug: debug-build
     #!/usr/bin/env bash
     set -euo pipefail
     trap 'CHAOS_DEBUG=1 BACKEND=docker bash -c "source tests/chaos/lib.sh; cluster_down"' EXIT
-    CHAOS_DEBUG=1 BACKEND=docker ./tests/chaos/chaos_test.sh bridge_partition majority_ring slow_peer lossy_writes blackhole_conn backpressure_no_drop
+    CHAOS_DEBUG=1 BACKEND=docker ./tests/chaos/chaos_test.sh bridge_partition majority_ring slow_peer lossy_writes reorder_mesh duplicate_mesh blackhole_conn backpressure_no_drop
     printf '{{bold}}{{green}}✓ debug fault suite passed{{reset}}\n'
 
 # clock-fault suite on apple containers (per-VM clocks): bump + strobe
@@ -286,10 +289,12 @@ chaos-clock: debug-apple-build
     CHAOS_DEBUG=1 BACKEND=apple ./tests/chaos/chaos_test.sh clock_bump_skew clock_strobe
     printf '{{bold}}{{green}}✓ clock fault suite passed{{reset}}\n'
 
-# self-test the pure grudge topology builders (no cluster needed)
+# self-test the pure grudge topology builders and the clock-fault draws
+# (no cluster needed)
 [group('chaos')]
 grudge-test:
     python3 tests/chaos/grudge.py --test
+    python3 tests/chaos/clockdist.py --test
 
 # Docker host ports — RESP 26379/26380/26381, metrics 27121/27122/27123.
 # Apple: no host ports; connect on each container IP :6379 / :9121 (printed
@@ -443,6 +448,45 @@ docs-serve port="8791": docs
     fi
     printf '▸ serving _site on http://localhost:{{port}}\n'
     python3 -m http.server {{port}} --directory _site --bind 127.0.0.1
+
+# ══ fuzzing (cargo-fuzz, nightly) ════════════════════════════════════════
+
+fuzz_targets := "resp_parse resp_parse_incremental peer_frame_decode peer_frame_roundtrip"
+
+# fuzz one target for SECS s (0 = until Ctrl-C), e.g. `just fuzz resp_parse 600 -jobs=4`
+[group('fuzz')]
+fuzz target secs="0" *flags:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # New inputs go to fuzz/corpus/<target> (gitignored), crashes to
+    # fuzz/artifacts/<target>; fuzz/seeds/<target> is read-only seed input.
+    cd fuzz
+    # cargo-fuzz needs nightly. With rustup, pin it explicitly (RUSTC too,
+    # so a RUSTC_WRAPPER like sccache does not pick a stable rustc off PATH).
+    if command -v rustup >/dev/null; then
+        export RUSTC="$(rustup which --toolchain nightly rustc)"
+        cargo=(rustup run nightly cargo)
+    else
+        cargo=(cargo)
+    fi
+    mkdir -p corpus/{{target}}
+    "${cargo[@]}" fuzz run {{target}} corpus/{{target}} seeds/{{target}} -- \
+        -max_total_time={{secs}} -timeout=5 -max_len=16384 {{flags}}
+
+# run every fuzz target for SECS seconds each (CI runs 60)
+[group('fuzz')]
+fuzz-all secs="60":
+    for t in {{fuzz_targets}}; do just fuzz "$t" {{secs}}; done
+
+# list the fuzz targets
+[group('fuzz')]
+fuzz-list:
+    @printf '%s\n' {{fuzz_targets}}
+
+# regenerate the seed corpora in fuzz/seeds/ (captures + encoder-built frames)
+[group('fuzz')]
+fuzz-seeds:
+    cd fuzz && cargo run --example gen_seeds
 
 # ══ housekeeping ═════════════════════════════════════════════════════════
 

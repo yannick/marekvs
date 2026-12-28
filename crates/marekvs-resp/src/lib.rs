@@ -114,6 +114,9 @@ pub struct RespParser {
     mb: Option<Multibulk>,
     limits: ParserLimits,
     restricted: bool,
+    /// Bytes moved by compaction (amortization regression test).
+    #[cfg(test)]
+    moved: usize,
 }
 
 impl RespParser {
@@ -132,6 +135,8 @@ impl RespParser {
             mb: None,
             limits,
             restricted: false,
+            #[cfg(test)]
+            moved: 0,
         }
     }
 
@@ -362,11 +367,20 @@ impl RespParser {
         Ok(Step::Command(args))
     }
 
+    /// Drop consumed bytes from the front of the buffer. Only once they are
+    /// at least half of it: the bytes moved then never exceed the bytes
+    /// consumed. Draining at a fixed threshold alone moved the whole
+    /// remainder every `COMPACT_THRESHOLD` consumed bytes — quadratic in the
+    /// size of one large pipelined feed.
     fn maybe_compact(&mut self) {
         if self.head == self.buf.len() {
             self.buf.clear();
             self.head = 0;
-        } else if self.head >= COMPACT_THRESHOLD {
+        } else if self.head >= COMPACT_THRESHOLD && self.head >= self.buf.len() - self.head {
+            #[cfg(test)]
+            {
+                self.moved += self.buf.len() - self.head;
+            }
             self.buf.drain(0..self.head);
             self.head = 0;
         }
@@ -911,6 +925,31 @@ mod tests {
         let mut p = RespParser::new();
         p.feed(b"*1\r\n$-1\r\n");
         assert!(matches!(p.next_command(), Err(RespError::Protocol(_))));
+    }
+
+    /// Regression: compaction at a fixed 8 KiB threshold moved the whole
+    /// unparsed remainder each time, so one large pipelined feed (a REPLICAOF
+    /// stream's leftover, a client writing megabytes at once) cost
+    /// O(feed² / 8 KiB) memmove. The bytes moved must stay below the bytes fed.
+    #[test]
+    fn compaction_is_amortized_for_one_large_feed() {
+        let cmd = b"*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n";
+        let n = 200_000;
+        let mut p = RespParser::new();
+        p.feed(&cmd.repeat(n));
+        let mut got = 0;
+        while let Some(args) = p.next_command().unwrap() {
+            assert_eq!(args[0], b"SET");
+            got += 1;
+        }
+        assert_eq!(got, n);
+        assert_eq!(p.buffered(), 0);
+        let fed = cmd.len() * n;
+        assert!(
+            p.moved <= fed,
+            "compaction moved {} bytes for {fed} fed",
+            p.moved
+        );
     }
 
     #[test]

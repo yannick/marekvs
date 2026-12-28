@@ -1,0 +1,14 @@
+*3
+$6
+CONFIG
+$3
+GET
+$4
+save
+*3
+$6
+CONFIG
+$3
+GET
+$10
+appendonly

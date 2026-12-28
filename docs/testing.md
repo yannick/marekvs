@@ -43,6 +43,64 @@ These run against a real ondaDB instance, not a mock.
   golden-file suite for RESP2/RESP3 framing (HELLO switching, map/set/push
   frames, downgrades).
 
+## Fuzzing
+
+Two places consume bytes from outside the process: the RESP request parser
+(`marekvs-resp`, every client connection) and the peer-frame decoder
+(`marekvs-proto`, every mesh connection: `[len u32 LE][postcard PeerMsg]`
+frames, at most 8 MiB, with `Fragment` reassembly for larger messages). The
+`fuzz/` crate holds cargo-fuzz (libFuzzer) targets for both. It is excluded
+from the workspace because it needs nightly.
+
+| Target | Input | Checks |
+|---|---|---|
+| `resp_parse` | a byte stream, parsed in one read, with default or small limits, authenticated or not | no panic; every command is non-empty and within the limits; the commands, written again as multibulk, parse back to the same commands |
+| `resp_parse_incremental` | the same stream cut into arbitrary reads (up to 31 cut points), and byte by byte | the same commands, the same error and the same leftover bytes as the one-read parse |
+| `peer_frame_decode` | a byte stream through `FrameDecoder`, the mesh reader's decoder | no panic; any cut into reads gives the same messages and outcome; no `Fragment` escapes reassembly; every decoded message re-encodes to a frame that decodes to itself |
+| `peer_frame_roundtrip` | an arbitrary `PeerMsg` (the wire types derive `Arbitrary` under the `arbitrary` feature) | `decode(encode(m)) == m` as one frame, and as fragments of a random size delivered in reads of a random size; a fragment nested in fragments is refused |
+
+The stream targets read a two-byte header (flags, cut count) and the cut
+offsets in front of the stream. The flags pick small parser limits so
+the limit checks are reachable with inputs of a few KiB. Seeds live in
+`fuzz/seeds/<target>/`: client traffic captured from redis-cli and
+redis-benchmark (`fuzz/captures/`), hand-written RESP edge cases, and
+frames built with the real encoder for every message family the mesh
+sends (handshake, replication, fetch, anti-entropy, bootstrap and seed
+sync, budgets, and a fragmented batch). `just fuzz-seeds` regenerates
+them.
+
+```bash
+just fuzz resp_parse            # until Ctrl-C
+just fuzz peer_frame_decode 600 # ten minutes
+just fuzz-all 60                # every target, 60 s each
+```
+
+Runs pass `-timeout=5 -max_len=16384`. New corpus entries go to
+`fuzz/corpus/<target>/` and crashes to `fuzz/artifacts/<target>/`; both
+are gitignored.
+
+CI runs the `fuzz` job in `.github/workflows/ci.yml` on every pull request
+and on pushes to `main`, through `docker.yml`. It installs nightly, restores
+`cargo-fuzz` (0.13.2) and the build from the Actions cache, and runs each
+target for 60 s. The corpus is saved back to the cache so coverage grows
+from run to run. Crash artifacts are uploaded when the job fails.
+
+Ten-minute runs of each target found no crash, panic or OOM. Reading the
+two decode paths while writing the targets found two quadratic slowdowns.
+The fuzzer cannot see these: its inputs of a few KiB are too small. Both
+are fixed, each with a regression test that counts the bytes moved:
+
+- **The mesh reader drained its buffer after every frame.** One 64 KiB
+  read holding thousands of small frames (acks, pings) moved the rest of
+  the buffer once per frame. `FrameDecoder` now keeps a read offset and
+  compacts only when the consumed bytes are at least half the buffer, so
+  the bytes moved never exceed the bytes received.
+- **The RESP parser compacted at a fixed 8 KiB threshold.** Each time,
+  it moved the whole unparsed remainder, which is quadratic in the size
+  of one large feed (a REPLICAOF stream's leftover, a client writing
+  megabytes at once). A 6.6 MB pipelined feed moved 2.6 GB. Compaction
+  now also waits until consumed bytes are at least half the buffer.
+
 ## PostgreSQL replication
 
 `tests/postgres.sh` runs marekvs against a real PostgreSQL 17, 18 or 19 in four
@@ -179,9 +237,11 @@ stories from the harness's first days of existence.
 | `just test` | the Rust unit + property + storage-integration suites |
 | `just chaos-docker` | the full chaos suite on the Docker backend (true partitions) |
 | `just chaos-apple` | the chaos suite on Apple containers (per-VM clocks) |
-| `just chaos-debug` | grudge partitions + netem packet faults (Docker, privileged — see below) |
+| `just chaos-debug` | grudge partitions + netem packet faults: delay, loss/corruption, reorder, duplicate (Docker, privileged — see below) |
 | `just chaos-clock` | clock bump/strobe scenarios (Apple, privileged — see below) |
-| `just grudge-test` | pure unit self-test of the grudge topology builders (no cluster) |
+| `just grudge-test` | pure self-tests of the grudge topology builders and the clock-fault draws (no cluster) |
+| `just fuzz <target> [secs]` | one cargo-fuzz target (nightly); `just fuzz-all 60` runs each for 60 s |
+| `just fuzz-seeds` | regenerate the seed corpora under `fuzz/seeds/` |
 | `just ci` | the gating suite; the privileged debug suites are **not** included |
 
 ## Debug-image faults (opt-in)
@@ -197,19 +257,76 @@ never runs privileged.
 The debug binary is built from a second final stage over the *same* build stage,
 so the marekvs binary is byte-identical to production. These run now:
 
-- **Grudge partitions + packet faults** — `just chaos-debug` (Docker). Jepsen's
-  grudge topologies (`bridge`, `majorities-ring`) applied as symmetric iptables
-  DROP rules on the mesh subnet — arbitrary split-brain shapes while both sides
-  accept writes — plus `tc`-netem `slow_peer` (overrun the ring, force the
-  gap → Merkle repair path; verified converging through 126 ring-gap warnings)
-  and `lossy_writes` (loss + corruption under load). The topology builders in
-  `tests/chaos/grudge.py` are pure and unit-tested via `just grudge-test`.
+- **Grudge partitions** — `just chaos-debug` (Docker). Jepsen's grudge
+  topologies applied as symmetric iptables DROP rules on the mesh subnet —
+  arbitrary split-brain shapes while every side accepts writes. The builders
+  in `tests/chaos/grudge.py` are exact for any N ≥ 3:
+  - `bridge` — Jepsen's bisect (smaller half first); the first node of the
+    second half is the bridge and sees all N nodes, every other node sees
+    its own half plus the bridge, and the two halves are cut from each other.
+  - `majority_ring` — every node sees a majority (N/2 + 1, itself included)
+    and no two nodes see the same set. Each node needs d = N/2 neighbours
+    (rounded down): for even d the view is the window of d/2 nodes on each
+    side of the ring; for odd d and even N, the window plus the antipodal
+    node; for odd d and odd N no symmetric graph gives every node exactly a
+    majority (Jepsen's note on seven nodes), so one node sees one more. Jepsen
+    builds the exact ring only up to five nodes and a randomized graph
+    above; this one is exact and minimal at every size.
+
+  Grudge scenarios run at max(N, 5) nodes (`N=7 just chaos-debug`).
+  `CHAOS_GRUDGE_SEED` shuffles which node plays which role, and the per-node
+  views are printed in the run log. After applying a grudge, `grudge_verify`
+  checks each node's DROP-rule count and probes one cut peer (must not
+  answer) and one visible peer (must answer), so a partition that did not
+  take fails the run instead of making it vacuous. `just grudge-test`
+  checks the topology properties for every N from 3 to 64, shuffled and
+  unshuffled.
+- **Packet faults** — `tc` netem on the mesh nic, in the same suite:
+  - `slow_peer` delays one node by 800 ms ± 200 ms, long enough to overrun
+    the replication ring, so the push path hits a gap and Merkle
+    anti-entropy repairs it.
+  - `lossy_writes` applies 25 % loss on one node and 5 % corruption on
+    another under load.
+  - `reorder_mesh` puts Jepsen's reorder behaviour on every node: a
+    50 ms ± 10 ms delay, and 20 % of packets (75 % correlation) skip the
+    queue and overtake the others.
+  - `duplicate_mesh` sends 20 % of packets twice (75 % correlation) on every
+    node.
+
+  Each of these runs for 20 s under counter, set and register load. TCP
+  hides reordering and duplication from replication but pays in
+  retransmits; gossip is UDP and receives both as they are. `net_verify`
+  checks that the qdisc is installed on every node. After the faults clear,
+  the counter and set checkers must pass, register and counter must
+  converge on every node, and `underreplicated_partitions` must return to 0.
+
+  If the Docker VM's disk is nearly full, set `CHAOS_DATA_TMPFS=256m` to
+  put every node's `/data` on its own tmpfs. On a full disk each node's
+  disk guard refuses writes with `MISCONF`, and every checker then fails.
 - **Clock faults** — `just chaos-clock` (Apple). Per-VM clocks make Apple the
   only place single-node skew is meaningful (a static-musl binary defeats
-  libfaketime, and Docker shares the host VM's `CLOCK_REALTIME`). `clock_bump`
-  and `clock_strobe` skew one node's wall clock; **bugs 5 and 6 above were caught
-  here.** An offset check (`assert_skewed`) fails the run if the skew was a no-op,
-  so the test can never pass vacuously.
+  libfaketime, and Docker shares the host VM's `CLOCK_REALTIME`). Offsets
+  follow Jepsen's `nemesis/time.clj` generators, drawn by
+  `tests/chaos/clockdist.py`:
+  - `clock_bump_skew` — four rounds. Each round bumps a random non-empty
+    node subset, and every node gets its own offset of ±1.5^(6+U[0,25))
+    ms: 11 ms to 288 s, log-uniform, random sign. All clocks are reset
+    between rounds.
+  - `clock_strobe` — a random subset of nodes. Each node's clock flips
+    between true time and true time + delta: delta 2^(2+U[0,16)) ms (4 ms
+    to 262 s), every period 2^U[0,10) ms (1 ms to 1 s), for U[0,30) s. The
+    flip loop runs inside the node and steers from `/proc/uptime`, so the
+    flips do not drift. A period shorter than one loop iteration (a few ms)
+    runs as fast as the loop allows; the log reports the steps taken.
+
+  `CHAOS_SEED` fixes the draws and is printed in the log. Bumps are set and
+  measured with millisecond resolution. `assert_skewed` reads each bumped
+  node's clock between two host readings. A bump that is large enough to
+  resolve must show up within the probe's uncertainty plus 250 ms, or the
+  run fails. Each scenario's first bump is redrawn until it is at least
+  2 s, and `assert_clock_verified` fails a scenario in which no bump was
+  measured, so a run whose skew was a silent no-op cannot pass. **Bugs 5 and
+  6 above were caught here.**
 ```
 
 ```note Docker cannot skew a single clock, by construction

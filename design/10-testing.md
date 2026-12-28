@@ -188,4 +188,5 @@ Chaos Mesh (or Litmus) on a kind/k3s cluster in CI-nightly:
   design-doc promise.
 - Nightly bench regression suite ([09-performance.md](09-performance.md#benchmark-plan)).
 - Fuzzing: `cargo fuzz` targets for the RESP parser and the peer-frame decoder
-  (both consume untrusted bytes).
+  (both consume untrusted bytes) — `fuzz/`, `just fuzz <target>`, a 60 s
+  per-target CI job; see docs/testing.md#fuzzing.

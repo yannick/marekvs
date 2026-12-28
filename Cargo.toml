@@ -12,6 +12,8 @@ members = [
     "crates/marekvs-server",
     "crates/marekvs-operator",
 ]
+# cargo-fuzz targets: nightly + libFuzzer, built on their own (`just fuzz`).
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.7.1"
