@@ -68,6 +68,7 @@ pub(crate) fn revision(ctx: &ShardCtx, key: &[u8], config: &DiffConfig) -> Resul
         ikey::Tag::ListElem,
         ikey::Tag::HllRegister,
         ikey::Tag::StreamEntry,
+        ikey::Tag::StreamGroup,
         ikey::Tag::Budget,
         ikey::Tag::Json,
         ikey::Tag::ProtoField,

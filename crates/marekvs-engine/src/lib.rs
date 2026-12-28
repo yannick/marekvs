@@ -108,6 +108,37 @@ pub trait BudgetPeer: Send + Sync {
     fn owners_for(&self, key: &[u8]) -> Vec<u16>;
 }
 
+/// Why a forwarded consumer-group command did not run on its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardErr {
+    /// The request could not be sent (no connection to the target). Nothing
+    /// ran there; the caller runs the command locally.
+    Unreachable,
+    /// The request was sent but no answer came in time. It may have run.
+    Timeout,
+}
+
+/// Routing for stream consumer-group commands, installed by the replication
+/// layer (docs/data-model.md §Consumer groups). Every command that reads or
+/// writes group state runs on the stream partition's **primary home**, so
+/// consumers attached to different nodes are still served from one cursor
+/// and one pending list. Absent in embedded / single-node use.
+pub trait GroupRouter: Send + Sync {
+    /// The node that should run consumer-group commands for `key`, when that
+    /// is not this node and the node can take them. `None` = run locally.
+    fn route(&self, key: &[u8]) -> Option<u16>;
+    /// Whether this node may write consumer-group records: every member of
+    /// the cluster has shown it understands them (`features::STREAM_GROUPS`).
+    /// An older node would merge them as plain LWW and diverge.
+    fn writable(&self) -> bool;
+    /// Run `args` on `node` and return its reply.
+    fn forward<'a>(
+        &'a self,
+        node: u16,
+        args: Vec<Vec<u8>>,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::reply::Reply, ForwardErr>> + Send + 'a>>;
+}
+
 /// Ring-publish hook for the durable-before-publish budget write pipeline
 /// (design/13): the repl layer pushes these (ikey, value) pairs into the
 /// replication ring AFTER the WAL sync. Installed next to the commit hook.
@@ -254,6 +285,8 @@ pub struct Engine {
     /// client as opaque bytes, so a single un-upgraded peer keeps the whole
     /// cluster on the old LWW behaviour. Set by the repl stats task.
     pub counter_fields: std::sync::atomic::AtomicBool,
+    /// Where consumer-group commands run (see [`GroupRouter`]).
+    pub group_router: parking_lot::RwLock<Option<Arc<dyn GroupRouter>>>,
     /// Stable per-boot run id (40 hex chars, Redis convention).
     pub run_id: String,
     /// Prometheus registry + handles (design/07 §Observability).
@@ -343,6 +376,7 @@ impl Engine {
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             compaction_stopped,
             counter_fields: std::sync::atomic::AtomicBool::new(false),
+            group_router: parking_lot::RwLock::new(None),
             tcp_port: std::sync::atomic::AtomicU16::new(6379),
             clients: std::sync::atomic::AtomicI64::new(0),
             metrics,
@@ -380,6 +414,10 @@ impl Engine {
 
     pub fn set_budget_peer(&self, p: Arc<dyn BudgetPeer>) {
         *self.budget_peer.write() = Some(p);
+    }
+
+    pub fn set_group_router(&self, r: Arc<dyn GroupRouter>) {
+        *self.group_router.write() = Some(r);
     }
 
     pub fn set_read_through(&self, rt: Arc<dyn ReadThrough>) {
@@ -535,6 +573,11 @@ impl Engine {
                 | "XDEL"
                 | "XTRIM"
                 | "XSETID"
+                | "XGROUP"
+                | "XREADGROUP"
+                | "XACK"
+                | "XCLAIM"
+                | "XAUTOCLAIM"
                 | "PFADD"
                 | "PFMERGE"
                 | "EVAL"
@@ -724,6 +767,11 @@ impl Engine {
                 | "XTRIM"
                 | "XSETID"
                 | "XINFO"
+                | "XGROUP"
+                | "XACK"
+                | "XCLAIM"
+                | "XAUTOCLAIM"
+                | "XPENDING"
                 | "BG.RESERVE"
                 | "BG.COMMIT"
                 | "BG.RELEASE"
@@ -911,6 +959,11 @@ mod write_command_tests {
             "LMPOP",
             "BLMPOP",
             "XSETID",
+            "XGROUP",
+            "XREADGROUP",
+            "XACK",
+            "XCLAIM",
+            "XAUTOCLAIM",
             "BG.CREATE",
             "BG.TOPUP",
             "BG.RESERVE",
@@ -962,6 +1015,7 @@ mod write_command_tests {
             "XRANGE",
             "XINFO",
             "OBJECT",
+            "XPENDING",
             "MEMORY",
             "PFCOUNT",
             "INFO",

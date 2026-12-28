@@ -786,12 +786,7 @@ pub async fn rename(engine: &Arc<Engine>, args: &[Vec<u8>], nx: bool) -> Reply {
         .store
         .run_key(&dst, move |ctx| {
             let clobber = del_key_hlc(ctx, &d).unwrap_or(0); // clobber whatever was there
-            for (tag, suffix, value) in records {
-                let ik = rebuild_ikey(tag, &d, &suffix);
-                if let Some(value) = restamp_record(ctx, &value, clobber) {
-                    write_merged(ctx, &ik, &value);
-                }
-            }
+            write_key_records(ctx, &d, records, clobber);
         })
         .await;
     let s2 = src.clone();
@@ -867,12 +862,7 @@ pub async fn copy(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
             } else {
                 0
             };
-            for (tag, suffix, value) in records {
-                let ik = rebuild_ikey(tag, &d, &suffix);
-                if let Some(value) = restamp_record(ctx, &value, clobber) {
-                    write_merged(ctx, &ik, &value);
-                }
-            }
+            write_key_records(ctx, &d, records, clobber);
         })
         .await;
     Reply::Int(1)
@@ -1140,6 +1130,14 @@ fn collect_key_records(ctx: &ShardCtx, key: &[u8]) -> Option<Vec<KeyRecord>> {
                 }
                 true
             });
+            if ctype == head::CTYPE_STREAM {
+                // Consumer groups travel with the stream (Redis COPY/RENAME
+                // keep them); re-keyed at the destination by
+                // `xgroup::transplant_group_records`.
+                for (suffix, value) in crate::cmd::xgroup::collect_group_records(ctx, key) {
+                    out.push((ikey::Tag::StreamGroup as u8, suffix, value));
+                }
+            }
         }
     }
     Some(out)
@@ -1169,10 +1167,31 @@ fn rebuild_ikey(tag: u8, userkey: &[u8], suffix: &[u8]) -> Vec<u8> {
         b'z' => ikey::zset_member_key(userkey, suffix),
         b'q' => ikey::prefixed(ikey::Tag::ListElem, userkey, suffix),
         b'x' => ikey::prefixed(ikey::Tag::StreamEntry, userkey, suffix),
+        b'g' => ikey::prefixed(ikey::Tag::StreamGroup, userkey, suffix),
         b'H' => ikey::prefixed(ikey::Tag::HllRegister, userkey, suffix),
         b'j' => ikey::json_node_key(userkey, suffix),
         b'p' => ikey::proto_field_key(userkey, suffix),
         _ => unreachable!("unknown tag"),
+    }
+}
+
+/// Write records collected by [`collect_key_records`] under `dst`.
+fn write_key_records(ctx: &ShardCtx, dst: &[u8], records: Vec<KeyRecord>, clobber: u64) {
+    let mut groups = Vec::new();
+    for (tag, suffix, value) in records {
+        if tag == ikey::Tag::StreamGroup as u8 {
+            // Consumer-group records are keyed by group incarnation, which
+            // must be minted fresh at the destination.
+            groups.push((suffix, value));
+            continue;
+        }
+        let ik = rebuild_ikey(tag, dst, &suffix);
+        if let Some(value) = restamp_record(ctx, &value, clobber) {
+            write_merged(ctx, &ik, &value);
+        }
+    }
+    if !groups.is_empty() {
+        crate::cmd::xgroup::transplant_group_records(ctx, dst, groups);
     }
 }
 
