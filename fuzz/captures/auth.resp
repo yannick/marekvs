@@ -1,0 +1,10 @@
+*2
+$4
+AUTH
+$6
+s3cret
+*2
+$4
+INCR
+$7
+counter
