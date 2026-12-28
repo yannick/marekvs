@@ -10,6 +10,7 @@
 //! list element    [pid:u16] [b'q'] [varint klen] [userkey] [pos:u64]
 //! list blob       [pid:u16] [b'l'] [userkey]   (RETIRED — see design/02 §Lists)
 //! stream entry    [pid:u16] [b'x'] [varint klen] [userkey] [id_ms:u64] [id_seq:u64]
+//! stream group    [pid:u16] [b'g'] [varint klen] [userkey] [kind] [varint glen] [group] …
 //! ```
 //! All integers big-endian so keys memcmp-sort correctly.
 
@@ -34,6 +35,12 @@ pub enum Tag {
     /// kept reserved so old parse paths and RENAME plumbing stay total.
     List = b'l',
     StreamEntry = b'x',
+    /// Consumer-group records of a stream: one group record per group, plus
+    /// one record per consumer and per pending entry, keyed under the group's
+    /// incarnation. The first suffix byte is the kind ([`SG_GROUP`],
+    /// [`SG_CONSUMER`], [`SG_PEL`]); merges are routed by it
+    /// (`crate::streamgroup::merge_stream_group`).
+    StreamGroup = b'g',
     /// Budget records (design/13): escrow slots, tokens, admin sub-records.
     /// Element kind is the first suffix byte (`BUDGET_SLOT`/`BUDGET_TOKEN`/…).
     Budget = b'b',
@@ -210,6 +217,119 @@ pub fn stream_entry_key(userkey: &[u8], id_ms: u64, id_seq: u64) -> Vec<u8> {
     prefixed(Tag::StreamEntry, userkey, &suffix)
 }
 
+/// Stream consumer-group record kinds — first byte of a `Tag::StreamGroup`
+/// suffix. Memcmp order groups every group record before every consumer and
+/// pending-entry record.
+pub const SG_CONSUMER: u8 = b'C';
+pub const SG_GROUP: u8 = b'G';
+pub const SG_PEL: u8 = b'P';
+
+/// Bytes of an encoded group incarnation: `[hlc u64 BE][origin u16 BE]`.
+pub const SG_INC_LEN: usize = 10;
+
+fn sg_suffix(kind: u8, group: &[u8], extra: usize) -> Vec<u8> {
+    let mut s = Vec::with_capacity(1 + 2 + group.len() + extra);
+    s.push(kind);
+    put_varint(&mut s, group.len() as u64);
+    s.extend_from_slice(group);
+    s
+}
+
+fn put_inc(s: &mut Vec<u8>, inc: (u64, u16)) {
+    s.extend_from_slice(&inc.0.to_be_bytes());
+    s.extend_from_slice(&inc.1.to_be_bytes());
+}
+
+/// Group record: `[pid][b'g'][klen][stream][b'G'][glen][group]`.
+pub fn stream_group_key(stream: &[u8], group: &[u8]) -> Vec<u8> {
+    prefixed(Tag::StreamGroup, stream, &sg_suffix(SG_GROUP, group, 0))
+}
+
+/// Scan prefix of every group record of `stream`.
+pub fn stream_groups_prefix(stream: &[u8]) -> Vec<u8> {
+    prefixed(Tag::StreamGroup, stream, &[SG_GROUP])
+}
+
+/// Scan prefix of one group's records of `kind` (`SG_CONSUMER` / `SG_PEL`):
+/// every incarnation when `inc` is None, else just that incarnation.
+pub fn stream_group_sub_prefix(
+    stream: &[u8],
+    kind: u8,
+    group: &[u8],
+    inc: Option<(u64, u16)>,
+) -> Vec<u8> {
+    let mut s = sg_suffix(kind, group, SG_INC_LEN);
+    if let Some(inc) = inc {
+        put_inc(&mut s, inc);
+    }
+    prefixed(Tag::StreamGroup, stream, &s)
+}
+
+/// Consumer record: `[b'C'][glen][group][inc 10][consumer]`.
+pub fn stream_consumer_key(
+    stream: &[u8],
+    group: &[u8],
+    inc: (u64, u16),
+    consumer: &[u8],
+) -> Vec<u8> {
+    let mut s = sg_suffix(SG_CONSUMER, group, SG_INC_LEN + consumer.len());
+    put_inc(&mut s, inc);
+    s.extend_from_slice(consumer);
+    prefixed(Tag::StreamGroup, stream, &s)
+}
+
+/// Pending-entry record: `[b'P'][glen][group][inc 10][ms u64][seq u64]`.
+pub fn stream_pel_key(stream: &[u8], group: &[u8], inc: (u64, u16), id: (u64, u64)) -> Vec<u8> {
+    let mut s = sg_suffix(SG_PEL, group, SG_INC_LEN + 16);
+    put_inc(&mut s, inc);
+    s.extend_from_slice(&id.0.to_be_bytes());
+    s.extend_from_slice(&id.1.to_be_bytes());
+    prefixed(Tag::StreamGroup, stream, &s)
+}
+
+/// Parsed `Tag::StreamGroup` suffix.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StreamGroupSuffix<'a> {
+    pub kind: u8,
+    pub group: &'a [u8],
+    /// The incarnation (absent for the group record itself).
+    pub inc: Option<(u64, u16)>,
+    /// The consumer name (`SG_CONSUMER`) or the 16-byte entry id (`SG_PEL`).
+    pub rest: &'a [u8],
+}
+
+/// Decode a `Tag::StreamGroup` element suffix; None when malformed.
+pub fn parse_stream_group_suffix(suffix: &[u8]) -> Option<StreamGroupSuffix<'_>> {
+    let (&kind, rest) = suffix.split_first()?;
+    let (glen, n) = get_varint(rest)?;
+    let glen = usize::try_from(glen).ok()?;
+    let group = rest.get(n..n.checked_add(glen)?)?;
+    let tail = &rest[n + glen..];
+    match kind {
+        SG_GROUP if tail.is_empty() => Some(StreamGroupSuffix {
+            kind,
+            group,
+            inc: None,
+            rest: tail,
+        }),
+        SG_CONSUMER | SG_PEL if tail.len() >= SG_INC_LEN => {
+            let hlc = u64::from_be_bytes(tail[..8].try_into().ok()?);
+            let origin = u16::from_be_bytes(tail[8..10].try_into().ok()?);
+            let rest = &tail[SG_INC_LEN..];
+            if kind == SG_PEL && rest.len() != 16 {
+                return None;
+            }
+            Some(StreamGroupSuffix {
+                kind,
+                group,
+                inc: Some((hlc, origin)),
+                rest,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Scan prefix covering every element of one collection under `tag`.
 pub fn collection_prefix(tag: Tag, userkey: &[u8]) -> Vec<u8> {
     prefixed(tag, userkey, &[])
@@ -219,12 +339,13 @@ pub fn collection_prefix(tag: Tag, userkey: &[u8]) -> Vec<u8> {
 /// (FetchCollection read-through, RENAME/COPY) must scan besides the
 /// string/list/head records. ADD NEW ELEMENT TAGS HERE or cluster fetches
 /// will silently miss the type's records.
-pub const ELEMENT_TAGS: [Tag; 9] = [
+pub const ELEMENT_TAGS: [Tag; 10] = [
     Tag::HashField,
     Tag::SetMember,
     Tag::ZsetMember,
     Tag::ListElem,
     Tag::StreamEntry,
+    Tag::StreamGroup,
     Tag::HllRegister,
     Tag::Budget,
     Tag::Json,
@@ -329,7 +450,7 @@ pub fn parse(ikey: &[u8]) -> Option<ParsedKey<'_>> {
             userkey: rest,
             suffix: &[],
         }),
-        b'M' | b'h' | b'S' | b'z' | b'Z' | b'q' | b'x' | b'H' | b'b' | b'j' | b'p' => {
+        b'M' | b'h' | b'S' | b'z' | b'Z' | b'q' | b'x' | b'g' | b'H' | b'b' | b'j' | b'p' => {
             let (klen, n) = get_varint(rest)?;
             let klen = klen as usize;
             if rest.len() < n + klen {
@@ -549,6 +670,39 @@ mod tests {
         let root = proto_field_key(b"user:1", &[]);
         assert_eq!(root, collection_prefix(Tag::ProtoField, b"user:1"));
         assert!(k.starts_with(&root));
+    }
+
+    #[test]
+    fn stream_group_keys_roundtrip_and_nest() {
+        let inc = (0x0102_0304_0506_0708, 9);
+        let g = stream_group_key(b"s", b"grp");
+        let c = stream_consumer_key(b"s", b"grp", inc, b"alice");
+        let p = stream_pel_key(b"s", b"grp", inc, (5, 6));
+        for (k, kind) in [(&g, SG_GROUP), (&c, SG_CONSUMER), (&p, SG_PEL)] {
+            let parsed = parse(k).unwrap();
+            assert_eq!(parsed.tag, b'g');
+            assert_eq!(parsed.userkey, b"s");
+            let sg = parse_stream_group_suffix(parsed.suffix).unwrap();
+            assert_eq!(sg.kind, kind);
+            assert_eq!(sg.group, b"grp");
+        }
+        let sg = parse_stream_group_suffix(parse(&c).unwrap().suffix).unwrap();
+        assert_eq!((sg.inc, sg.rest), (Some(inc), &b"alice"[..]));
+        let sg = parse_stream_group_suffix(parse(&p).unwrap().suffix).unwrap();
+        assert_eq!(sg.inc, Some(inc));
+        assert_eq!(sg.rest.len(), 16);
+        assert!(g.starts_with(&stream_groups_prefix(b"s")));
+        assert!(p.starts_with(&stream_group_sub_prefix(b"s", SG_PEL, b"grp", Some(inc))));
+        assert!(p.starts_with(&stream_group_sub_prefix(b"s", SG_PEL, b"grp", None)));
+        // A group whose name extends another's never falls under its prefix.
+        let longer = stream_pel_key(b"s", b"grp2", inc, (5, 6));
+        assert!(!longer.starts_with(&stream_group_sub_prefix(b"s", SG_PEL, b"grp", None)));
+        // PEL keys sort by entry id within an incarnation.
+        assert!(
+            stream_pel_key(b"s", b"grp", inc, (5, 6)) < stream_pel_key(b"s", b"grp", inc, (6, 0))
+        );
+        assert!(parse_stream_group_suffix(b"P\x03grp").is_none());
+        assert!(parse_stream_group_suffix(b"X\x01g").is_none());
     }
 
     #[test]
