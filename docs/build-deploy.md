@@ -9,7 +9,7 @@ container: no OS, no shell, no libc in the image — just the binary. This page
 covers the build (workspace, static link, release profile, Dockerfile), the CI
 image pipeline, and the full environment-variable reference.
 
-marekvs is version **0.7.0** ([release notes](../releases/0.7.0/)). It is source-available under the Elastic License 2.0.
+marekvs is version **0.7.1** ([release notes](../releases/0.7.1/)). It is source-available under the Elastic License 2.0.
 
 ## Cargo workspace
 

@@ -82,6 +82,8 @@ via the [ondaDB](https://github.com/yannick/ondadb) LSM engine — no in-memory 
   column-family settings apply to existing data directories on restart
 - **Observability**: engine metrics for caches, compaction and every setting
   in force ([metrics](docs/metrics.md)), plus on-demand read profiling
+- **Monitoring UI**: [marekvs-ui](https://github.com/yannick/marekvs-ui) shows the
+  fleet, live metrics and the partition map, and explores the keyspace by size
 - **OS-less images**: static binary in a `FROM scratch` container
 
 📖 **Documentation** lives at **[marekvs.com](https://marekvs.com)** (source in

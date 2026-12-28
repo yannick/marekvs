@@ -8,6 +8,14 @@ New entries go under **Unreleased** in the same pull request as the change.
 
 ## Unreleased
 
+## 0.7.1 — 2026-12-28
+
+Commands for monitoring tools: exact key sizes with `MEMORY USAGE`, node phases
+with `CLUSTER MEMBERS` and the partition map with `CLUSTER PARTITIONS`. They are
+what [marekvs-ui](https://github.com/yannick/marekvs-ui) uses. No storage or
+replication change.
+[Full release notes](https://marekvs.com/docs/releases/0.7.1/).
+
 ### Added
 
 - **`MEMORY USAGE key`** returns the exact bytes stored for a key (its records'
