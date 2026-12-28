@@ -101,6 +101,8 @@ impl ExpiryMetrics {
 pub struct MaintenanceState {
     generations: Vec<AtomicU64>,
     dirty: Vec<AtomicBool>,
+    /// [`super::ttl_skew_grace`] in ms, per store so tests can vary it.
+    skew_grace_ms: AtomicU64,
     pub metrics: ExpiryMetrics,
     #[cfg(debug_assertions)]
     observer_barrier: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -117,6 +119,7 @@ impl MaintenanceState {
             dirty: (0..ikey::PARTITIONS)
                 .map(|_| AtomicBool::new(true))
                 .collect(),
+            skew_grace_ms: AtomicU64::new(super::ttl_skew_grace().as_millis() as u64),
             metrics: ExpiryMetrics::new(),
             #[cfg(debug_assertions)]
             observer_barrier: parking_lot::Mutex::new(None),
@@ -134,6 +137,15 @@ impl MaintenanceState {
         if let Some(barrier) = barrier {
             barrier();
         }
+    }
+    /// How long past its deadline a record waits for its expiry tombstone.
+    pub fn ttl_skew_grace(&self) -> Duration {
+        Duration::from_millis(self.skew_grace_ms.load(Ordering::Relaxed))
+    }
+    /// Override [`Self::ttl_skew_grace`] (tests, and nothing else today).
+    pub fn set_ttl_skew_grace(&self, grace: Duration) {
+        self.skew_grace_ms
+            .store(grace.as_millis() as u64, Ordering::Relaxed);
     }
     pub fn generation(&self, pid: Pid) -> u64 {
         self.generations[pid as usize].load(Ordering::Acquire)
@@ -246,6 +258,7 @@ impl ExpiryScheduler {
     ) -> Result<ExpiryProgress, ScanIncomplete> {
         let metrics = self.shared.metrics.clone();
         metrics.polls.inc();
+        let grace_ms = self.shared.skew_grace_ms.load(Ordering::Relaxed);
         let _timer = metrics.poll_seconds.start_timer();
         let started = Instant::now();
         let mut progress = ExpiryProgress::default();
@@ -365,7 +378,12 @@ impl ExpiryScheduler {
                     if parsed.tag != ikey::Tag::Budget as u8 {
                         if let Some((env, pay)) = Envelope::decode(it.value()) {
                             if !env.is_tombstone() && env.ttl_deadline_ms > 0 {
-                                if env.is_expired(now_ms) {
+                                // Reads drop the key at its deadline; the
+                                // tombstone waits out the skew grace, so it
+                                // never reaches a replica whose clock still
+                                // shows the key live (see ttl_skew_grace).
+                                let sweep_at = env.ttl_deadline_ms.saturating_add(grace_ms);
+                                if now_ms >= sweep_at {
                                     // Commit before advancing the cursor. The
                                     // next budget check occurs after this one
                                     // non-preemptible record, never after an
@@ -384,8 +402,8 @@ impl ExpiryScheduler {
                                                 Some(super::ScanIncomplete(error.to_string()));
                                         }
                                     }
-                                } else if *deadline_ms == 0 || env.ttl_deadline_ms < *deadline_ms {
-                                    *deadline_ms = env.ttl_deadline_ms;
+                                } else if *deadline_ms == 0 || sweep_at < *deadline_ms {
+                                    *deadline_ms = sweep_at;
                                 }
                             }
                         }
