@@ -104,6 +104,7 @@ pub async fn serve_forwarded(engine: &Arc<Engine>, mut wire: Vec<Vec<u8>>) -> Re
         forwarded: true,
         poll: flags == FLAG_POLL,
     };
+    engine.metrics.stream_group_served_total.inc();
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut sess = Session::new(u64::MAX, tx);
     sess.authenticated = true;
@@ -137,7 +138,18 @@ async fn forward(
     let mut wire = Vec::with_capacity(args.len() + 1);
     wire.push(if poll { FLAG_POLL.to_vec() } else { Vec::new() });
     wire.extend(args.iter().cloned());
-    match router.forward(node, wire).await {
+    let result = router.forward(node, wire).await;
+    let label = match &result {
+        Ok(_) => "ok",
+        Err(ForwardErr::Unreachable) => "unreachable",
+        Err(ForwardErr::Timeout) => "timeout",
+    };
+    engine
+        .metrics
+        .stream_group_forwards_total
+        .with_label_values(&[label])
+        .inc();
+    match result {
         Ok(reply) => Some(reply),
         // It may have run there: answering from this node's replica could
         // hand the same entries out twice, so let the client retry instead.

@@ -277,6 +277,12 @@ pub struct Metrics {
     /// Donor side.
     pub seed_sync_scanned_bytes_total: IntCounter,
     pub seed_restore_failures_total: IntCounter,
+    // --- stream consumer groups ---
+    /// Consumer-group commands sent to the stream's primary home, by result
+    /// (ok, unreachable = ran locally instead, timeout = client told to retry).
+    pub stream_group_forwards_total: IntCounterVec, // {result}
+    /// Forwarded consumer-group commands this node ran for a peer.
+    pub stream_group_served_total: IntCounter,
 
     // --- cluster (repl stats task) ---
     pub cluster_members: IntGauge,
@@ -933,6 +939,24 @@ impl Metrics {
                 registry.register(Box::new(v.clone())).unwrap();
                 v
             },
+            stream_group_forwards_total: {
+                let v = IntCounterVec::new(
+                    Opts::new(
+                        "marekvs_stream_group_forwards_total",
+                        "Consumer-group commands forwarded to the stream's primary home, by result \
+                         (ok, unreachable, timeout)",
+                    ),
+                    &["result"],
+                )
+                .unwrap();
+                registry.register(Box::new(v.clone())).unwrap();
+                v
+            },
+            stream_group_served_total: counter!(
+                registry,
+                "marekvs_stream_group_served_total",
+                "Forwarded consumer-group commands run on this node for a peer"
+            ),
             seed_purged_unowned_pids_total: counter!(
                 registry,
                 "marekvs_seed_purged_unowned_pids_total",
