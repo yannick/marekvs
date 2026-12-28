@@ -170,8 +170,16 @@ One bounded ring per process: **128 MiB or 262,144 ops, whichever comes first**.
 Shard threads write (one producer segment per shard, sequenced by ondaDB seq);
 per-peer sender tasks hold read cursors.
 
-A `ReplBatch` carries at most **256 ops or 1 MiB**, pumped on notify or a 50 ms
-tick. Each peer has a **4 MiB unacknowledged send window**
+A `ReplBatch` carries at most **256 ops or 1 MiB**. A single sender task pumps
+every peer. After a ring notify it **lingers** up to 2 ms
+(`MAREKVS_REPL_LINGER_US`, `0` = off) so that commits arriving close together
+share a frame. It pumps as soon as every connected peer has a full batch waiting
+past its cursor, and in any case when the linger runs out. A 50 ms tick pumps
+without a notify, which retries stalled windows and deferred entries. A lone write
+therefore reaches its peers about one linger later than without it (the timer
+is armed one 1 ms tokio tick early, so the wait is the linger plus the OS timer
+wake-up: 2.5 ms p50 measured on macOS). Under load the frames fill instead of
+carrying one commit each. Each peer has a **4 MiB unacknowledged send window**
 (`MAREKVS_REPL_WINDOW_BYTES`): the receiver answers every batch with `AckSeq`,
 which drains the window. A full window stalls that peer's lane only; its
 entries stay in the ring and are re-read once acks arrive, and client writes are
@@ -215,7 +223,10 @@ uninterested nodes, and blooms can't expire entries.
 `GET k` at node `X`, with `p = pid(k)`:
 
 1. **`X ∈ owners(p)`** → serve locally (envelope decode, TTL check). May be
-   behind an in-flight push — that is AP, bounded by anti-entropy.
+   behind an in-flight push — that is AP, bounded by anti-entropy. A partition
+   `X` gained because an owner dropped out of placement is the exception until
+   it is repaired: it is read through the surviving owners as in step 4 (see
+   [crash handling](../membership/#crash-handling)).
 2. **`X` caches `k`, lease valid** → serve locally.
 3. **`X` caches `k`, lease expired/invalid** → `Check` to H1(p), merge if newer,
    serve, re-arm.

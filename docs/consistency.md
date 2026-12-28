@@ -99,7 +99,8 @@ for each owned pid this round:
         ↔ push/pull ReplOps for keys whose hlc or content differs or that are missing
 ```
 
-Runs on the `bulk` connection, lz4-framed. Steady-state cost is one 12-byte root
+Exchange messages travel on the `ctl` connection and are handled on the
+receiver's heavy lane, a task separate from replication and fetches. Steady-state cost is one 12-byte root
 per (pid, round-participation) — tens of KB/s per node even on a 50-node
 cluster. Repair cost is proportional to the actual diff, which per-element keys
 keep minimal.
@@ -132,6 +133,12 @@ own very many partitions; a rotating cursor still covers every pid. Setting it
 stretches the rotation delay to `ceil(owned_pids / cap)` rounds, so the 15 s
 bound only holds while that stays at 2 or less.
 
+A partition a node gains because an owner dropped out of placement is not
+repaired for the [repair delay](../membership/#crash-handling) (30–40 s). That
+node reads it through the surviving owners in the meantime, and its peers run
+their anti-entropy with the survivors, so the bound above still holds for what
+clients read.
+
 For interest replicas, the bound is ≤ the home bound plus push latency while
 connected; after a disconnect it is bounded by liveness detection plus
 revalidation on the next read. A wedged-open connection is closed by the mesh
@@ -161,14 +168,59 @@ lease-gated reads revalidate against homes.
 
 ## TTL convergence
 
+<a name="ttl-convergence"></a>
 - Deadlines are **absolute milliseconds**, set once at the origin, shipped in
-  the envelope, never recomputed per hop. Every replica evaluates
-  `now ≥ deadline` locally → identical convergence modulo NTP-level skew.
-- An expiry is an **implicit tombstone** with `hlc = HLC(deadline, 0)`: any
-  stale pre-expiry version loses the merge against expiry, so no expiry messages
-  are needed and replicas can't disagree for longer than skew.
+  the envelope, never recomputed per hop.
+- **Reads** evaluate `now ≥ deadline` on the local clock: from its deadline on,
+  an expired key is absent on every replica, modulo clock skew.
+- **Stored state** changes only through the expiry sweep. Each replica's sweep
+  writes the key's expiry tombstone once its own clock passes
+  `deadline + ttl_skew_grace` (5 s, `MAREKVS_TTL_SKEW_GRACE_MS`; `0` = at the
+  deadline). The tombstone is built from the record alone, with
+  `hlc = HLC(deadline, 0)` and the record's origin, so every replica writes the
+  identical bytes. It is an ordinary write: the first sweeper's copy is pushed
+  to the other homes and merged like any delete, and any pre-expiry version
+  loses against it.
 - `EXPIRE` / `PERSIST` / `EXPIREAT` are ordinary LWW envelope writes and
   replicate like any write.
+
+Merkle digests hash the stored records `(ikey, hlc, value_hash)` and never look
+at the clock. From the deadline until the first replica's sweep, every replica
+holds the same expired record, so digests agree. They differ only from the
+first tombstone commit until it arrives elsewhere, normally milliseconds by the
+push path. If anti-entropy runs in that window, the tombstone, the newer
+version, goes one way and the digests converge.
+
+The grace exists because of clock skew between replicas. As long as skew stays
+below 5 s:
+
+- A tombstone only reaches replicas whose own clock already treats the key as
+  expired. No replica sees a key vanish before its own deadline, and an expiry
+  tombstone never carries an HLC ahead of the receiver's wall clock. Without
+  the grace, the fastest clock's tombstones would arrive "from the future" and
+  pull the other HLCs forward, or trip the `max_clock_drift` clamp.
+- A write that replaces a key just before its deadline (a `SET`, or an
+  `EXPIRE` / `PERSIST` that extends it) reaches every replica before any of them
+  sweeps, provided its push takes less than the grace minus the skew. The
+  sweep then finds the new record and writes nothing. Without the grace, a
+  replica with a faster clock could tombstone the old version first. That
+  tombstone is stamped at the deadline, after the replacing write, so it would
+  win the merge everywhere and the write would be lost. A push that misses the
+  window, for example because the peer is down, can still lose that race.
+
+Digests deliberately do **not** drop expired records. A clock-based exclusion
+would make two replicas' digests differ, around every deadline, for as long as
+their clocks differ, and anti-entropy would repair the record back and forth
+in that window.
+
+The cost is that an expired record stays on disk 5 s longer. Keep the grace
+uniform across the cluster and above the worst clock skew you expect.
+
+A record whose own HLC is above its deadline is never tombstoned. This happens
+when the record is written by a node whose HLC runs ahead of its wall clock,
+with a TTL shorter than that lead. The expiry tombstone would lose the merge,
+so the sweep writes nothing. The record stays invisible to reads, and the
+storage TTL purges it at `deadline + gc_grace`.
 
 ## Idle expiry and cold data cleanup
 
@@ -178,7 +230,8 @@ or storage commit can exceed that target; the elapsed budget is checked between 
 Discovery also runs between foreground jobs, so busy clients cannot starve it.
 
 A completed partition with no TTLs parks without opening more expiry iterators.
-Partitions with future TTLs wait for their earliest deadline. Committed writes,
+Partitions with future TTLs wait until their earliest deadline plus the
+[skew grace](#ttl-convergence). Committed writes,
 replication, bootstrap and local range deletion invalidate the affected partition;
 restart requires fresh discovery. Wall-clock changes are rechecked within one
 second. This preserves expiry while eliminating repeated scans of persistent data.
@@ -273,16 +326,19 @@ config).
 | mesh ping / idle timeout | 1 s / 3 s | env `MAREKVS_MESH_PING_INTERVAL_MS` / `MAREKVS_MESH_IDLE_TIMEOUT_MS` | a connection silent for the timeout is closed and redialed; catches wedged-open connections |
 | interest_max_entries | 1,000,000 | env `MAREKVS_INTEREST_MAX_ENTRIES` | at the cap new registrations are rejected (refreshes still apply), counted in `marekvs_interest_rejected_total`; expired entries are dropped each AE round |
 | replication ring | 128 MiB / 262,144 ops | const (marekvs-repl `RING_MAX_*`) | overrun → ring gap warning + AE backstop |
-| repl batch | 256 ops or 1 MiB | const (marekvs-repl `BATCH_MAX_OPS`, `BATCH_MAX_BYTES`) | pumped on ring notify or a 50 ms tick |
+| repl batch | 256 ops or 1 MiB | const (marekvs-repl `BATCH_MAX_OPS`, `BATCH_MAX_BYTES`) | pumped after a ring notify plus the linger, or on a 50 ms tick |
+| repl linger | 2 ms | env `MAREKVS_REPL_LINGER_US` | after a ring notify the sender waits up to this long for a batch to fill; a full batch is sent at once; `0` = pump on every notify |
 | per-peer unacked window | 4 MiB | env `MAREKVS_REPL_WINDOW_BYTES` | advanced by `AckSeq`; a full window stalls that peer only, entries stay in the ring |
 | ring high-water persist | 1 s | const (marekvs-repl) | restart resumes seq space +1,000,000 above persisted HW |
 | mesh writer queue | 4096 msgs | const (marekvs-repl) | per-peer, per-lane |
 | mesh reconnect backoff | 100 ms → 5 s | const (marekvs-repl) | exponential |
+| repair_delay | 30 s + 0–10 s jitter | env `MAREKVS_REPAIR_DELAY_MS` / `MAREKVS_REPAIR_DELAY_JITTER_MS` | wait before repairing partitions gained through a lost owner; per-partition uniform jitter; `0` = repair at once; see [crash handling](../membership/#crash-handling) |
+| ttl_skew_grace | 5 s | env `MAREKVS_TTL_SKEW_GRACE_MS` | the expiry sweep writes tombstones at deadline + grace (reads expire at the deadline); uniform cluster-wide, above clock skew; see [TTL convergence](#ttl-convergence) |
 | gc_grace | 1 h | const (marekvs-engine `GC_GRACE`) | tombstone TTL; rejoin stays Joining until synchronization with pre-outage co-owners |
 | expiry sweep budget | 128 records / 8 partitions / 2 ms target | const (marekvs-engine) | fair partition discovery and deadline scheduling between shard jobs |
 | max_clock_drift | 5 s | const (marekvs-core `MAX_CLOCK_DRIFT_MS`) | remote HLC clamp + loud log |
-| bootstrap chunk | 256 records or 1 MiB | const (marekvs-repl `BOOTSTRAP_CHUNK_OPS`) | lz4 bulk lane |
-| bootstrap streams | 4 | env `MAREKVS_BOOTSTRAP_MAX_STREAMS` | partitions served concurrently; the rest wait for a slot |
+| bootstrap chunk | 256 records or 1 MiB | const (marekvs-repl `BOOTSTRAP_CHUNK_OPS`) | bulk lane |
+| bootstrap streams | 8 | env `MAREKVS_BOOTSTRAP_MAX_STREAMS` | partitions (and seed-sync serves) a donor streams concurrently; the rest wait for a slot; streams read on the shard and pin no read view |
 | bootstrap rate | 64 MiB/s per stream | env `MAREKVS_BOOTSTRAP_RATE_MB` | `0` = unlimited |
 | cold_purge_delay | 15 m | env `MAREKVS_COLD_PURGE_SECS` | generation/epoch-fenced local cleanup after fresh clean proofs; see above |
 | terminationGracePeriodSeconds | 60 | manifest (k8s/statefulset.yaml) | drain typically completes in ~3 s |

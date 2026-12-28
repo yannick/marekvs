@@ -260,7 +260,7 @@ them: [backup](../backup/), [disk reclaim](../disk-reclaim/) and read views in
 | `marekvs_repl_batches_sent_total` | counter | Replication batches pushed to peers |
 | `marekvs_repl_inflight_bytes` | gauge | Largest per-peer unacked replication window (bytes) |
 | `marekvs_repl_ops_applied_total` | counter | Remote ops merged into local storage |
-| `marekvs_repl_ops_sent_total` | counter | Replication ops pushed to peers |
+| `marekvs_repl_ops_sent_total` | counter | Replication ops pushed to peers; `ops_sent / batches_sent` is the mean batch fill the linger buys |
 | `marekvs_repl_send_failures_total` | counter | Replication batches dropped because the peer's writer queue was full or the peer was absent |
 | `marekvs_repl_window_stalls_total` | counter | Pump passes that skipped a peer because its unacked replication window was full |
 | `marekvs_ring_bytes` | gauge | Replication ring occupancy (bytes) |
@@ -308,6 +308,9 @@ them: [backup](../backup/), [disk reclaim](../disk-reclaim/) and read views in
 | `marekvs_join_gate_timeouts_total` | counter | Times the join gate was overridden by MAREKVS_JOIN_TIMEOUT_SECS |
 | `marekvs_rejoin_active` | gauge | 1 while the gc_grace pull-only rejoin is syncing home partitions |
 | `marekvs_rejoin_dropped_records_total` | counter | Stale extra records shed during a gc_grace rejoin instead of being served |
+| `marekvs_repair_delay_partitions_total` | counter | Gained partitions by repair-delay event, label `event`: `delayed` (gained through a lost owner), `released` (delay over, repair started), `cancelled` (left our ownership first, typically because the owner came back) |
+| `marekvs_repair_delayed_partitions` | gauge | Partitions gained through a lost owner whose repair is still delayed |
+| `marekvs_repair_streaming_partitions` | gauge | Gained partitions being repaired by a bootstrap stream; their reads stay read-through until it completes |
 
 ### Disk
 

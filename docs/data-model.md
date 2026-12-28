@@ -352,9 +352,13 @@ remains future work.
 
 A Redis TTL is stored as the envelope's absolute `ttl_deadline_ms`, set once at
 the origin and shipped verbatim. It is evaluated locally at read time: once
-`now >= deadline`, the record is treated as a tombstone whose clock is the
-deadline, so a stale pre-expiry value loses the merge against expiry and **TTL
-converges cluster-wide without any expiry message**. The record also gets an
+`now >= deadline`, reads treat the record as absent. Each replica's expiry
+sweep then writes an expiry tombstone whose clock is the deadline, once
+`deadline + ttl_skew_grace` (5 s) has passed on its own clock. The tombstone is
+derived from the record alone, so every replica writes the same bytes. It
+replicates like a delete, and a stale pre-expiry value loses the merge against
+it, so TTL converges cluster-wide. See
+[TTL convergence](../consistency/#ttl-convergence). The record also gets an
 ondaDB per-key TTL of `deadline + gc_grace` as a compaction backstop.
 
 Because hash fields, set members, and zset members are separate records with

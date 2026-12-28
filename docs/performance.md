@@ -47,7 +47,8 @@ caller-buffer read used above.
 ### Replication
 
 - The commit hook does **one ring append** (a per-shard producer segment, no CAS
-  contention); sender tasks batch (256 ops or 1 MiB per `ReplBatch`) and write postcard
+  contention); the sender batches (256 ops or 1 MiB per `ReplBatch`, after a
+  2 ms linger that a full batch cuts short) and writes postcard
   frames with the envelope+payload bytes **verbatim** — zero re-serialization.
 - The apply path groups a `ReplBatch` into one ondaDB `Txn` per shard, so
   group-commit WAL amortizes fsync.
