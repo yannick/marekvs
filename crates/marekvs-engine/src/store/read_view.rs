@@ -892,6 +892,11 @@ pub async fn retain_existing(
     Ok(keys)
 }
 
+/// How long [`key_usage`] may run on a key's shard before it moves to a view.
+/// The clock is read every [`WALK_CLOCK_EVERY`] records, so a key smaller than
+/// that never looks at it.
+const USAGE_ON_SHARD: Duration = Duration::from_millis(1);
+
 /// Where [`key_usage`] stands between chunks.
 #[derive(Default)]
 struct Usage {
@@ -971,10 +976,11 @@ fn usage_chunk(
 /// exist. Element records that a later delete hides but compaction has not
 /// yet removed are counted: they take the space too.
 ///
-/// Reads run under keyspace views on the blocking pool, so a large collection
-/// does not stall its shard; a key that outlasts one view resumes in the next
-/// at the first record not yet counted. Without views it runs on the key's
-/// shard.
+/// Most keys are small: the first chunk runs on the key's shard with a
+/// budget of [`USAGE_ON_SHARD`]. A key that needs longer continues under
+/// keyspace views on the blocking pool, so a large collection does not stall
+/// its shard; one that outlasts a view resumes in the next at the first
+/// record not yet counted. Without views it continues on the shard.
 pub async fn key_usage(
     store: &Arc<Store>,
     userkey: Vec<u8>,
@@ -982,8 +988,25 @@ pub async fn key_usage(
     let prefixes = Arc::new(usage_prefixes(&userkey));
     let userkey = Arc::new(userkey);
     let limit = store.views.config().deadline(ViewPurpose::Keyspace) / 2;
-    let mut u = Usage::default();
+    let mut u = {
+        let (key, prefixes) = (userkey.clone(), prefixes.clone());
+        let (u, r) = store
+            .run_key(&userkey, move |ctx| {
+                let mut u = Usage::default();
+                let r = usage_chunk(ctx, &key, &prefixes, &mut u, Instant::now(), USAGE_ON_SHARD);
+                (u, r)
+            })
+            .await;
+        r?;
+        u
+    };
     loop {
+        if u.exists == Some(false) {
+            return Ok(None);
+        }
+        if u.prefix >= prefixes.len() {
+            return Ok(Some(u.bytes));
+        }
         let result;
         (u, result) = match ReadView::pin_unaligned(store, ViewPurpose::Keyspace) {
             Ok(view) => {
@@ -1007,12 +1030,6 @@ pub async fn key_usage(
             }
         };
         result?;
-        if u.exists == Some(false) {
-            return Ok(None);
-        }
-        if u.prefix >= prefixes.len() {
-            return Ok(Some(u.bytes));
-        }
     }
 }
 

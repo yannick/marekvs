@@ -105,7 +105,8 @@ async fn a_key_larger_than_one_view_resumes_in_the_next() {
         run(&e, &["SADD", "big", &format!("member:{i:06}")]).await;
     }
     let whole = usage(&e, "big").await.unwrap();
-    // A 5 ms chunk budget forces several chunks, each resuming where the last stopped.
+    // 20k members outlast the 1 ms on-shard budget, and a 5 ms chunk budget
+    // forces several view chunks, each resuming where the last stopped.
     e.store.views.set_config(ViewConfig {
         keyspace_hold: std::time::Duration::from_millis(10),
         ..ViewConfig::default()
