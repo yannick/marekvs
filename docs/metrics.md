@@ -7,7 +7,8 @@ status: implemented
 Every node serves Prometheus text format on `MAREKVS_METRICS_ADDR` (default
 `0.0.0.0:9121`) at `/metrics`. All series are per node; aggregate in
 Prometheus. Help strings in the scrape say the same as the "Meaning" column
-below.
+below. The [monitoring UI](../ui/) charts the most useful of them live, without
+Prometheus.
 
 ## Conventions
 

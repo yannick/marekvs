@@ -12,7 +12,8 @@ New entries go under **Unreleased** in the same pull request as the change.
 
 Commands for monitoring tools: exact key sizes with `MEMORY USAGE`, node phases
 with `CLUSTER MEMBERS` and the partition map with `CLUSTER PARTITIONS`. They are
-what [marekvs-ui](https://github.com/yannick/marekvs-ui) uses. No storage or
+what [marekvs-ui](https://github.com/yannick/marekvs-ui) uses, now described in
+the new [Monitoring UI](https://marekvs.com/docs/ui/) page. No storage or
 replication change.
 [Full release notes](https://marekvs.com/docs/releases/0.7.1/).
 

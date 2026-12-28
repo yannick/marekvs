@@ -109,6 +109,7 @@ img { max-width: 100%; }
   border-top: 1px solid var(--mk-border);
 }
 .doc h2:first-of-type { border-top: 0; }
+.doc img { display: block; margin: var(--mk-space-6) 0; border: 1px solid var(--mk-border); border-radius: var(--mk-radius-md); }
 .doc h3 { font-size: var(--mk-text-lg); font-weight: var(--mk-weight-bold); margin: var(--mk-space-8) 0 var(--mk-space-3); }
 .doc h4 { font-size: var(--mk-text-base); font-weight: var(--mk-weight-bold); margin: var(--mk-space-6) 0 var(--mk-space-2); }
 .doc p, .doc li { color: var(--mk-text-muted); }

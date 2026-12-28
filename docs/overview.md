@@ -43,8 +43,7 @@ during network partitions and provides eventual consistency.
   settings apply to existing data directories on restart.
 - **Observability:** Prometheus metrics for the storage engine, backups and
   reclaim, plus on-demand read profiling. See the [Metrics reference](../metrics/).
-  [marekvs-ui](https://github.com/yannick/marekvs-ui) shows them live, with a
-  keyspace explorer.
+  The [monitoring UI](../ui/) shows them live, with a keyspace explorer.
 - **Kubernetes deployment:** gossip membership, StatefulSets, and a cluster
   operator support discovery and scaling.
 - **Container packaging:** a static binary in a `FROM scratch` image.
