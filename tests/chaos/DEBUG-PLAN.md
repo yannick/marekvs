@@ -65,7 +65,13 @@ mesh-disconnect already gives, now with arbitrary topologies).
     (Jepsen `bridge`): the classic "does the bridge node cause split-brain
     divergence that later converges" test.
   - `grudge_ring N` — majorities-ring: every node sees a majority but no two
-    see the *same* majority (exact ring for N≤5, the case we run).
+    see the *same* majority.
+  - **Done:** all three are exact for every N ≥ 3 (`grudge.py`, self-tested
+    for N = 3..64, optionally label-shuffled with `CHAOS_GRUDGE_SEED`);
+    bridge is Jepsen's (first node of the second half), the ring is minimal
+    (one node sees one extra peer only when N·(majority−1) is odd). The
+    scenarios run at max(N, 5) and `grudge_verify` checks every node's rules
+    and reachability before the fault window.
 - **Scenarios:** `bridge_partition` and `majority_ring` — run
   counter+set+register workloads across the grudge for ~15 s, heal, assert
   the existing counter/set checkers + total convergence +
@@ -93,6 +99,11 @@ Jepsen's `packet-package`: delay, loss, corruption, duplication, reorder via
   - `lossy_writes` — 20–30 % `net_loss` during counter+set load; retries
     make ops indeterminate, the checker's acked/indeterminate envelope
     absorbs that, but nothing acked may be lost.
+  - **Done:** `reorder_mesh` (`delay 50ms 10ms reorder 20% 75%` on every
+    node, Jepsen's reorder behaviour) and `duplicate_mesh` (`duplicate 20%
+    75%` on every node), each 20 s under counter+set+register load, with
+    `net_verify` asserting the qdisc is installed and the usual checkers +
+    convergence + replication-heal afterwards.
 - **Exit criterion:** ring-overrun repair verified; loss/corruption never
   loses an acked write.
 
@@ -123,6 +134,17 @@ meaningful. Port Jepsen's bump / strobe / reset (`nemesis/time.clj`).
 - **Offset check:** before asserting, verify the skew actually took effect
   (compare `redis-cli … TIME` across nodes) — a no-op skew would make the
   test silently vacuous (Jepsen's `check-offsets`).
+- **Done — Jepsen distributions:** the fixed ±10/±100 s bumps and ±4 s
+  strobe were replaced by `clockdist.py` draws matching `time.clj`: bumps
+  ±1.5^(6+U[0,25)) ms (11 ms..288 s) on random non-empty subsets, strobes
+  with delta 2^(2+U[0,16)) ms, period 2^U[0,10) ms, duration U[0,32) s
+  (capped at 30). Bumps are millisecond-exact; the strobe loop runs in-node
+  and steers from `/proc/uptime`. `assert_skewed <i> <expected_ms>` measures
+  against the host clock with a bracketing uncertainty; each scenario's
+  first bump is drawn ≥ 2 s and `assert_clock_verified` fails a scenario in
+  which no bump was measured. `CHAOS_SEED` replays the draws.
+  `budget_clock_skew` keeps its fixed ±10 s (it targets deadline
+  boundaries).
 
 ## Phase 4 — wiring, docs, CI
 
