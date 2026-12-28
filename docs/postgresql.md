@@ -1,7 +1,6 @@
 ---
 title: PostgreSQL replication
 description: Stream chosen PostgreSQL tables, columns and rows into marekvs as read-only hashes or JSON documents.
-status: implemented
 ---
 
 marekvs can follow a PostgreSQL database: it copies the tables you choose, then

@@ -1,7 +1,6 @@
 ---
 title: Cluster membership
 description: Gossip, failure detection, the node state machine, join/leave/crash handling, the minimum-node floor, and the AP fine print of a divergent membership view.
-status: mixed
 ---
 
 Membership is the source of truth for [placement](../replication/#topology):
@@ -87,8 +86,8 @@ usually costs only a catch-up, not a re-replication.
 
 If `now − last_alive > gc_grace`, the node must instead come back **pull-only
 until synced** — see the [tombstone GC safe
-point](../consistency/#tombstone-lifecycle--gc-safe-point) (that rejoin rule is
-itself a planned enforcement, flagged there).
+point](../consistency/#tombstone-lifecycle--gc-safe-point). The node stays Joining, serving nothing it holds, until its partitions have
+synchronized with their pre-outage co-owners.
 
 ## Join / bootstrap
 
@@ -98,8 +97,8 @@ itself included), then per partition:
 ```text
 NeedPid ── BootstrapReq{pid} ──► source picks MVCC snapshot at seq S
                                  (ondaDB checkpoint / snapshot iterator)
-Streaming: BootstrapChunk × n    4 MiB chunks, lz4, ≤ 64 MiB/s per node,
-                                 ≤ 8 concurrent partition streams each way
+Streaming: BootstrapChunk × n    256-record / 1 MiB chunks, lz4, ≤ 64 MiB/s per stream,
+                                 ≤ MAREKVS_BOOTSTRAP_MAX_STREAMS concurrent streams
 Streaming ── BootstrapDone{S} ──► Tailing: ReplOps with seq > S from
                                   the source's ring (standard cursor)
 Tailing ── lag < 1000 ops ──► Synced
@@ -121,10 +120,7 @@ never occupies the anti-entropy lane. A stream is pinned to one bulk connection
 and ends in `BootstrapDone` only if every chunk was queued on it; any failure or
 reconnect abandons it without `Done` and the joiner re-requests.
 
-```note
-The `64 MiB/s` rate cap is applied per stream (`MAREKVS_BOOTSTRAP_RATE_MB`); the
-`8`-stream figure above is the design target, the default limit is 4.
-```
+Each stream is paced to `MAREKVS_BOOTSTRAP_RATE_MB` (64 MiB/s; `0` = unlimited).
 
 ### Joining from a backup (seed mode)
 
@@ -165,13 +161,11 @@ A preStop hook (a `/drain` call) sets the node to `Leaving`:
 4. HRW scatters a dead node's ~`P/n` partitions evenly across survivors, so
    repair fan-in is inherently balanced.
 
-```planned
-**Peer heartbeat / timeout (1 s / 3 s) is designed but unimplemented.** There is
-no dedicated mesh liveness probe today. Peer liveness = **TCP disconnect** on the
-ctl/bulk connections **plus gossip phi-accrual failure detection**. The designed
-1 s heartbeat with a 3 s dead threshold would tighten interest-lease invalidation
-and give faster mesh-level failure signals than the ~5 s gossip detector.
-```
+Gossip detects dead *nodes*; the mesh detects dead *connections*. Every ctl and
+bulk connection pings its peer each second (`MAREKVS_MESH_PING_INTERVAL_MS`) and
+is closed after 3 s without inbound bytes (`MAREKVS_MESH_IDLE_TIMEOUT_MS`), then
+redialed with `ResumeFrom`. That catches a wedged-open connection TCP alone never
+reports; closures count in `marekvs_mesh_conn_timeouts_total`.
 
 ## Minimum node floor
 

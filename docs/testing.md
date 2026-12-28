@@ -1,15 +1,12 @@
 ---
 title: Testing
 description: The tiered test strategy — merge-law property tests, storage integration against real ondaDB, and an implemented Jepsen-style chaos harness — plus the bugs it caught.
-status: mixed
 ---
 
 marekvs earns its guarantees with tests, ordered by cost, each tier gating the
 next. The cluster tiers exist mainly to attack the
 [riskiest assumptions](../architecture/) behind the AP design. This page covers
-what is implemented today — including a real Jepsen-style chaos suite and the six
-production bugs it caught — and, clearly marked, the privileged fault injection
-that is still a forward plan.
+the tiers, the Jepsen-style chaos suite and the six production bugs it caught.
 
 ## Merge-law property tests
 
@@ -215,29 +212,11 @@ so the marekvs binary is byte-identical to production. These run now:
   so the test can never pass vacuously.
 ```
 
-```planned Not yet ported
-A few Jepsen refinements remain future work: exact bridge/ring solutions for
-N > 5 nodes, netem reorder/duplicate scenarios, and Jepsen's exponential
-bump/strobe offset distributions (the suite uses fixed ±10 / ±100 s offsets and a
-±4 s strobe). The phased roadmap lives in `tests/chaos/DEBUG-PLAN.md`.
-```
-
 ```note Docker cannot skew a single clock, by construction
 Every Docker container shares the host VM's wall clock, and time namespaces
 virtualize only `CLOCK_MONOTONIC`, not the `CLOCK_REALTIME` the HLC reads. So
 clock faults are Apple-only — this is stated, not worked around.
 ```
-
-## Kubernetes chaos & continuous verification
-
-Beyond the local harness, the plan runs Chaos Mesh (or Litmus) on a kind/k3s
-cluster nightly: pod-kill under load, rolling restart with zero client errors on
-the Service, a 3→9→3 scale soak, a wedged-connection pathology (iptables DROP on
-an established ctl connection, asserting the 60 s lease timer as the staleness
-ceiling), apiserver-outage survival, and disk-pressure backpressure. A per-node
-staleness gauge (worst AE round age) turns the headline guarantee into a
-monitored SLO, alerting at 2× the bound, and `cargo fuzz` targets the RESP parser
-and peer-frame decoder — both consume untrusted bytes.
 
 ## Where to go next
 

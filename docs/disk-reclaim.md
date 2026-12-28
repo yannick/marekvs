@@ -1,7 +1,6 @@
 ---
 title: Disk reclaim after a rebalance
 description: How a node gives back the disk of partitions it no longer owns, the reclaim worker and its modes, DEBUG RECLAIM, and a runbook for a disk that stays full after a scale event.
-status: implemented
 ---
 
 When a partition moves to other nodes, the node that gave it up keeps its copy

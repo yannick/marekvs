@@ -1,7 +1,6 @@
 ---
 title: Overview
 description: SSD-backed storage with JSON and Protobuf CRDTs, distributed budgets, Redis compatibility, convergent replication, and online backups.
-status: mixed
 ---
 
 **MareKVS** is a distributed key-value database written in Rust with a

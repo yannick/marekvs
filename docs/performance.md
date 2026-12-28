@@ -1,7 +1,6 @@
 ---
 title: Performance
-description: Latency and throughput targets, storage costs, and benchmark results against KeyDB.
-status: mixed
+description: Request processing, storage costs, and benchmark results against KeyDB.
 ---
 
 MareKVS persists writes through the [ondaDB](https://github.com/yannick/ondadb)
@@ -9,29 +8,14 @@ LSM engine and can store datasets larger than RAM. SSD storage reduces the need
 to provision expensive memory for the full dataset. Caches and write buffers
 still need RAM; their size affects latency and throughput.
 
-This page separates design targets from measured results and describes the
-storage and replication work performed on each request.
+This page describes the storage and replication work performed on each request
+and the measured results.
 
 ```note
 The comparison results are a snapshot from the KeyDB benchmark harness
 (`just bench` → `bench/report.md`). Each configuration was run once in Docker
 on macOS. See [Benchmark methodology](#benchmark-methodology) for limitations.
 ```
-
-## Targets
-
-Single node, 16-byte keys / 100-byte values, local NVMe. These are design
-targets, verified per release by the [benchmark plan](#benchmark-methodology);
-regressions over 10 % fail CI.
-
-| Metric | Target | Rationale |
-|---|---|---|
-| GET (hot, cached) p50 / p99 | ≤ 100 µs / ≤ 1 ms | memtable/block-cache hit + one shard hop |
-| SET p50 / p99 | ≤ 150 µs / ≤ 2 ms | ondaDB put is ~µs; budget is queueing + RESP |
-| Throughput, pipelined GET/SET mix | ≥ 500 k ops/s/node | ondaDB raw does 2.7–3.6 M ops/s single-process; server-stack overhead budget ≈ 5–7× |
-| Replication propagation (push) | ≤ 5 ms intra-cluster p99 | 2 ms linger + RTT |
-| Remote first-read (fetch + subscribe) | ≤ 2 ms p99 | one ctl RTT + local commit |
-| Bootstrap streaming | ≥ 64 MiB/s/stream sustained | matches the cap in the defaults table |
 
 ## Request processing
 
@@ -63,12 +47,11 @@ caller-buffer read used above.
 ### Replication
 
 - The commit hook does **one ring append** (a per-shard producer segment, no CAS
-  contention); sender tasks batch (256 ops / 256 KiB / 2 ms) and write postcard
+  contention); sender tasks batch (256 ops or 1 MiB per `ReplBatch`) and write postcard
   frames with the envelope+payload bytes **verbatim** — zero re-serialization.
 - The apply path groups a `ReplBatch` into one ondaDB `Txn` per shard, so
   group-commit WAL amortizes fsync.
-- Merkle bucket scans run on shard threads at anti-entropy pace (≤ 512 partitions
-  / 5 s), bounded by dirty-marking to buckets that actually changed.
+- Merkle bucket scans run at anti-entropy pace (one round every 5–7 s), bounded by dirty-marking to buckets that actually changed.
 
 ### ondaDB tuning (per column-family config)
 
@@ -253,10 +236,7 @@ laptop numbers; repeat on Linux with NVMe before quoting them for production.
 
 - Interest replication moves reads next to readers after one fetch, so the
   steady-state remote-read ratio approaches zero for skewed workloads.
-- Fan-out writes cost `(N-1) + subscribers` frames per write, batched; the 2 ms
-  linger keeps frame counts low under load.
-- Known v1 gaps (documented, future work): zone-aware HRW scoring, hot-key H1
-  offload, read-only iterator offload of large SCANs to a dedicated thread.
+- Fan-out writes cost `(N-1) + subscribers` frames per write, batched.
 
 ## Measured findings vs KeyDB
 
@@ -359,13 +339,6 @@ bare-metal Linux; only the *relative* comparison is meaningful here. There is on
 run per config and no confidence intervals. For deployment sizing, run on Linux
 bare metal, repeat ≥ 5×, and alternate engine order.
 ```
-
-Beyond this comparison harness, the full plan (see design/09) adds: a `criterion`
-micro-suite for parser/envelope/merge code; a storage-floor comparison against
-ondaDB's own `onda_bench` (the gap to engine ops/s is the number to optimize,
-target ≤ 7×); 3/5/9-node cluster runs measuring replication-propagation latency,
-fetch latency, and the staleness gauge under AE-only repair; and a 24 h
-sustained-write soak watching compaction debt, ring occupancy, and p99 drift.
 
 ## Where to go next
 

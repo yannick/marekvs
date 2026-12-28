@@ -1,7 +1,6 @@
 ---
 title: Metrics reference
 description: Every Prometheus series marekvs exports on :9121/metrics, what it means, which engine statistics stand behind the marekvs_db_* family, and suggested alert rules.
-status: implemented
 ---
 
 Every node serves Prometheus text format on `MAREKVS_METRICS_ADDR` (default

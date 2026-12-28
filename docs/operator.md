@@ -1,7 +1,6 @@
 ---
 title: Operator
 description: The marekvs-operator and the MarekvsCluster CRD — reconcile loop, safe one-at-a-time scaling, and ops/s-based autoscaling.
-status: implemented
 ---
 
 marekvs ships a Kubernetes operator (`crates/marekvs-operator`, manifests in
@@ -258,12 +257,6 @@ follower considers the lease stale only after it has seen the holder's
 `renewTime` unchanged for a full lease duration on its **own** monotonic clock,
 so clock skew between nodes cannot make it steal a live lease. A fresh process
 therefore waits one lease duration (15 s) before taking over from a dead leader.
-
-```planned title="Future work"
-- Disk-fill as a second autoscale signal (needs a data-size gauge in the server
-  metrics first).
-- `kubectl scale` subresource support.
-```
 
 Image changes are rolled out pod by pod through `rollingUpdate.partition`,
 advancing only while every partition is fully replicated and every pod is

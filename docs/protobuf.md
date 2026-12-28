@@ -1,7 +1,6 @@
 ---
 title: Protobuf values
 description: PROTO.* — a server-side protobuf schema registry with prefix bindings, validated typed values, field access and JSON projection.
-status: stable
 ---
 
 The `PROTO.*` family turns marekvs into a **schema-aware store**: upload a

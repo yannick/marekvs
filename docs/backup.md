@@ -1,7 +1,6 @@
 ---
 title: Backup & restore
 description: Online per-node backups to S3 or a filesystem, incremental within generations, and restore for one node or the whole cluster.
-status: implemented
 ---
 
 marekvs can copy each node's database to an object store (S3 or anything that

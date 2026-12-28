@@ -1,7 +1,6 @@
 ---
 title: Lua scripting
 description: EVAL/EVALSHA on marekvs — Redis-grade atomicity per node, and the distributed caveats that come with an AP store.
-status: mixed
 ---
 
 marekvs runs Lua scripts with `EVAL`, `EVALSHA`, and `SCRIPT`, backed by
@@ -78,15 +77,6 @@ executing.
 Inside a script, `redis.call(...)` dispatches back through the same command
 engine, executing against the owning shard thread. Only co-located keys are
 reachable, so every bridged call stays within the script's partition.
-
-## Roadmap
-
-```planned
-Scripting shipped in phases. Phases 0 and 1 (the EVAL/EVALSHA/SCRIPT bridge,
-hash-tag co-location, effects-only replication, and script distribution) are
-implemented. Later-phase work — broader script-management surface and additional
-guardrails — is designed but not yet wired.
-```
 
 ## Where to go next
 

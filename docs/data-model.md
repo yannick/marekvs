@@ -1,7 +1,6 @@
 ---
 title: Data model
 description: How keys, envelopes, hybrid logical clocks, and convergent merges give marekvs its eventual consistency.
-status: implemented
 ---
 
 Everything marekvs stores lives in the ondaDB `data` column family as

@@ -1,7 +1,6 @@
 ---
 title: Document comparison
 description: DIFF.* — immutable document snapshots, independent edit suggestions, replicated review decisions, and two- or three-way application.
-status: experimental
 ---
 
 `DIFF.*` compares structured documents stored with `JSON.*`. A comparison

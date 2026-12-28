@@ -1,7 +1,6 @@
 ---
 title: Set up PostgreSQL replication
 description: Step-by-step guide — try it locally with Docker, then prepare your PostgreSQL, configure marekvs, check it, monitor it and turn it off again.
-status: implemented
 ---
 
 This guide takes you from an existing PostgreSQL table to rows you can read with

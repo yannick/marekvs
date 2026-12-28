@@ -57,7 +57,6 @@ struct Section {
 struct Page {
     title: String,
     description: String,
-    status: String, // "", "implemented", "mixed", "planned"
     body: String,
     toc: Vec<Toc>,
 }
@@ -144,7 +143,6 @@ fn main() {
     for slug in &order {
         let p = &pages[slug];
         let toc_html = render_toc(&p.toc);
-        let status = status_badge(&p.status);
         let html = fill(
             &page_tpl,
             &[
@@ -152,7 +150,6 @@ fn main() {
                 ("title", &format!("{} · {}", p.title, nav.site.title)),
                 ("page_title", &p.title),
                 ("description", &p.description),
-                ("status", &status),
                 ("sidebar", &sidebar_for(slug)),
                 ("toc", &toc_html),
                 ("content", &p.body),
@@ -204,7 +201,6 @@ fn main() {
                 ("title", &format!("Not found · {}", nav.site.title)),
                 ("page_title", &"Page not found".to_string()),
                 ("description", &"That page doesn't exist.".to_string()),
-                ("status", &String::new()),
                 ("sidebar", &sidebar_for("")),
                 ("toc", &String::new()),
                 (
@@ -259,13 +255,11 @@ fn render_page(slug: &str, md: &str, ctx: &Ctx) -> Page {
         .cloned()
         .unwrap_or_else(|| slug.replace('-', " "));
     let description = front.get("description").cloned().unwrap_or_default();
-    let status = front.get("status").cloned().unwrap_or_default();
     let mut toc = Vec::new();
     let body = render_markdown(body_md, ctx, &mut toc);
     Page {
         title,
         description,
-        status,
         body,
         toc,
     }
@@ -437,16 +431,6 @@ fn render_toc(toc: &[Toc]) -> String {
     s
 }
 
-fn status_badge(status: &str) -> String {
-    let (cls, label) = match status {
-        "implemented" => ("ok", "Implemented"),
-        "planned" => ("planned", "Planned"),
-        "mixed" => ("mixed", "Implemented · some Planned"),
-        _ => return String::new(),
-    };
-    format!("<span class=\"status status-{cls}\">{label}</span>")
-}
-
 // ── small helpers ──────────────────────────────────────────────────────────
 
 fn split_frontmatter(src: &str) -> (HashMap<String, String>, &str) {
@@ -500,7 +484,6 @@ fn admonition_class(kw: &str) -> Option<&'static str> {
         "warning" | "caution" => Some("warning"),
         "success" | "done" => Some("success"),
         "danger" | "error" => Some("error"),
-        "planned" => Some("planned"),
         _ => None,
     }
 }
@@ -514,7 +497,6 @@ fn admonition_title(kw: &str) -> String {
         "caution" => "Caution",
         "success" | "done" => "Done",
         "danger" | "error" => "Careful",
-        "planned" => "Planned",
         _ => "Note",
     };
     s.to_string()

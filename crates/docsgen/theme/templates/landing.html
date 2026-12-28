@@ -229,7 +229,7 @@ key = "customer:{id}"</code></pre>
       </div>
       <div class="feat card">
         <div class="feat-ico" aria-hidden="true">≋</div>
-        <h3>Live engine tuning</h3>
+        <h3>Storage engine tuning</h3>
         <p>Change compression (LZ4, Zstd or a per-level layout), periodic
         compaction and other storage settings with a restart. They apply to
         existing data directories, and every change is logged.</p>
@@ -342,17 +342,16 @@ key = "customer:{id}"</code></pre>
   <!-- PERFORMANCE -->
   <section class="band">
     <div class="section-head">
-      <span class="sec-num">07</span><h2>Performance targets and measurements</h2><div class="rule"></div>
+      <span class="sec-num">07</span><h2>Performance measurements</h2><div class="rule"></div>
     </div>
     <div class="stat-row">
-      <div class="stat card"><div class="stat-num">~100µs</div><div class="stat-lbl">GET p50 target</div></div>
-      <div class="stat card"><div class="stat-num">500k+</div><div class="stat-lbl">ops/s/node target</div></div>
+      <div class="stat card"><div class="stat-num">0.38–0.59×</div><div class="stat-lbl">KeyDB throughput, writes persisted</div></div>
+      <div class="stat card"><div class="stat-num">15 s</div><div class="stat-lbl">worst-case cross-node staleness</div></div>
       <div class="stat card"><div class="stat-num">8–15 MiB</div><div class="stat-lbl">container image</div></div>
       <div class="stat card"><div class="stat-num">4096</div><div class="stat-lbl">fixed partitions</div></div>
     </div>
     <p class="fineprint">
-      The latency and throughput figures above are design targets. In the
-      documented single-node benchmark, MareKVS reached 0.38–0.59× KeyDB’s
+      In the documented single-node benchmark, MareKVS reached 0.38–0.59× KeyDB’s
       throughput while persisting writes; KeyDB ran with persistence disabled.
       These results come from single runs on Docker for macOS. See the
       <a href="{{base}}/docs/performance/">measurements and methodology</a>.

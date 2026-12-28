@@ -1,7 +1,6 @@
 ---
 title: JSON documents
 description: JSON.* — RedisJSON-compatible documents stored as per-path CRDTs, so concurrent editors on different nodes merge instead of clobbering each other.
-status: stable
 ---
 
 The `JSON.*` family stores JSON documents with the full RedisJSON v2 command

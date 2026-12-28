@@ -1,7 +1,6 @@
 ---
 title: Redis API reference
 description: The Redis command surface marekvs actually implements — taken from the dispatch table, not a wish list.
-status: mixed
 ---
 
 marekvs speaks RESP2 and RESP3. The tables below list the commands that are

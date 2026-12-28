@@ -1,7 +1,6 @@
 ---
 title: Cluster protocol
 description: CRC16 slot mapping and the read-only CLUSTER command family — client-side routing without adopting Redis Cluster's failure model.
-status: implemented
 ---
 
 marekvs speaks enough of the Redis Cluster wire protocol for cluster-aware

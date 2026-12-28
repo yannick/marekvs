@@ -1,7 +1,6 @@
 ---
 title: Build & deploy
 description: How the marekvs image is built — static musl binary, FROM scratch, multi-arch CI — plus the complete MAREKVS_* configuration reference.
-status: implemented
 ---
 
 marekvs builds to a single static binary and ships in a `FROM scratch`

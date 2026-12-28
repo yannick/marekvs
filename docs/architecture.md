@@ -1,7 +1,6 @@
 ---
 title: Architecture
 description: The five subsystems inside one marekvs node, the shard-thread storage model, and how the crates fit together.
-status: mixed
 ---
 
 Every marekvs node is a single Rust process, built from a small cargo workspace.

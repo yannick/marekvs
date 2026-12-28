@@ -1,7 +1,6 @@
 ---
 title: Consistency & anti-entropy
 description: The two-layer anti-entropy model, the derived 15 s staleness bound, tombstone GC, TTL convergence, HLC discipline — and the canonical defaults table.
-status: mixed
 ---
 
 marekvs is eventually consistent, but *bounded*-eventually: the requirement is
@@ -120,25 +119,23 @@ Owned pids shrink with cluster size (≈ `4096 × N / n`), so the bound is sized
 for the worst supported small cluster:
 
 - **n ≥ 24**: all owned pids fit in one round → bound ≈ `2 × ae_round + 1 s ≈ 11 s`.
-- **n = 3** (floor): with a per-round cap the design restores ≤ 2 rounds for any
-  cluster size, holding the bound.
+- **n = 3** (floor): by default every round walks every owned pid
+  (`MAREKVS_AE_PARTITIONS_PER_ROUND=0`), so the rotation delay is one round at
+  any cluster size.
 
 **Published bound: 15 s worst case** (2 rounds + exchange + margin);
 **typical: replication-push latency, single-digit milliseconds.** The single
 knob to tighten it is `ae_round`, and cost scales linearly.
 
-```planned
-The `ae_partitions_per_round` **per-round cap / auto-scale**
-(`max(512, ceil(owned_pids / 2))`) is a design target and is **not implemented**.
-Today every round walks *all* owned pids, so the ≤ 2-round rotation bound holds
-trivially and the published 15 s figure stands — the cap only matters as an
-optimization at large partition counts per node.
-```
+`MAREKVS_AE_PARTITIONS_PER_ROUND` caps the pids probed per round, for nodes that
+own very many partitions; a rotating cursor still covers every pid. Setting it
+stretches the rotation delay to `ceil(owned_pids / cap)` rounds, so the 15 s
+bound only holds while that stays at 2 or less.
 
 For interest replicas, the bound is ≤ the home bound plus push latency while
 connected; after a disconnect it is bounded by liveness detection plus
-revalidation on the next read. The pathological ceiling (a wedged-open
-connection) is the 60 s lease timer.
+revalidation on the next read. A wedged-open connection is closed by the mesh
+idle timeout (3 s without inbound bytes); the 60 s lease timer stays the ceiling.
 
 ## Tombstone lifecycle & GC safe point
 
@@ -172,13 +169,6 @@ lease-gated reads revalidate against homes.
   are needed and replicas can't disagree for longer than skew.
 - `EXPIRE` / `PERSIST` / `EXPIREAT` are ordinary LWW envelope writes and
   replicate like any write.
-
-```planned
-`ttl_skew_grace` (design 5 s) — excluding expired records from Merkle digests
-only after `deadline + ttl_skew_grace`, so skewed replicas don't ping-pong
-repairs around the deadline — is **unimplemented**. Today expiry is materialized
-by the sweep as an ordinary tombstone write, with no digest-exclusion grace.
-```
 
 ## Idle expiry and cold data cleanup
 
@@ -248,14 +238,11 @@ also the clock-skew regression test.
 This is the **single source of truth** for every tunable — other pages reference
 it and never restate values.
 
-The **Where set** column is the current-vs-planned oracle:
+The **Where set** column says how a value is changed:
 
-- `env VAR` — startup environment variable (restart to change) → **implemented**.
-- `const (crate)` — compile-time constant (rebuild to change) → **implemented**.
-- `manifest` — the k8s pod spec → **implemented**.
-- `design` — a design target **not yet implemented**; the Notes column says what
-  the code does instead. These rows are marked _Planned_ and collected in the
-  callout below the table.
+- `env VAR` — startup environment variable (restart to change).
+- `const (crate)` — compile-time constant (rebuild to change).
+- `manifest` — the k8s pod spec.
 
 **Runtime** = adjustable on a live node without a restart. `CONFIG SET` applies
 three live keys — `requirepass`, `lua-time-limit` (alias
@@ -273,7 +260,7 @@ config).
 | failure detection | ~5 s | chitchat defaults | phi-accrual |
 | gossip dead-node grace | 1 h | const (marekvs-cluster) | chitchat `marked_for_deletion_grace_period` |
 | ae_round | 5 s + 0–2 s jitter | const (marekvs-repl `AE_ROUND`) | jitter is uniform 0–2 s |
-| ae_partitions_per_round | all owned pids | design | _Planned_ — per-round cap `max(512, owned/2)` unimplemented; every round walks all owned pids, so the ≤ 2-round rotation bound holds trivially |
+| ae_partitions_per_round | 0 (all owned pids) | env `MAREKVS_AE_PARTITIONS_PER_ROUND` | cap on pids probed per round; a rotating cursor covers the rest in later rounds |
 | stranded-record AE | every 3rd round | const (marekvs-repl) | push-only roots for non-owned pids with local data (chaos finding, design/10) |
 | **published staleness bound** | **15 s worst / ms typical** | derived | derivation above |
 | merkle buckets / partition | 256 | const (marekvs-repl `BUCKETS`) | content-aware digests: (ikey, hlc, value_hash) |
@@ -281,24 +268,22 @@ config).
 | AE read views | off | env `MAREKVS_READ_VIEW_AE` | `on` = anti-entropy scans run off the shard under views |
 | read view limit | 4 | env `MAREKVS_READ_VIEW_MAX_LIVE` | over it a pin is refused and the caller reads on the shard |
 | read view hold ceiling | 30 s | env `MAREKVS_READ_VIEW_MAX_HOLD_MS` | watchdog revocation; per purpose `MAREKVS_READ_VIEW_{AE,BOOTSTRAP,KEYSPACE}_HOLD_MS` (10 s / 15 s / 30 s); metrics `marekvs_read_view_*` |
-| interest_lease | 60 s | const (marekvs-repl `INTEREST_LEASE`) | connection-scoped |
-| interest renew interval | — | design (15 s) | _Planned_ — `InterestRenew` msg exists and is handled but never sent; leases refresh by re-fetch on expiry |
+| interest_lease | 60 s | const (marekvs-repl `INTEREST_LEASE`) | connection-scoped; a lease is refreshed by the next read-through fetch after it expires |
 | read-through fetch timeout | 300 ms | const (marekvs-repl `FETCH_TIMEOUT`) | miss → serve local/empty, AE reconciles |
-| peer heartbeat / timeout | — | design (1 s / 3 s) | _Planned_ — not implemented; peer liveness = TCP disconnect + gossip failure detection |
-| interest_escalate | — | design (4096 keys/pid) | _Planned_ — whole-partition escalation unimplemented |
-| interest_max_entries | — | design (1,000,000) | _Planned_ — no cap/LRU on the interest map; expired entries GC'd each AE round |
+| mesh ping / idle timeout | 1 s / 3 s | env `MAREKVS_MESH_PING_INTERVAL_MS` / `MAREKVS_MESH_IDLE_TIMEOUT_MS` | a connection silent for the timeout is closed and redialed; catches wedged-open connections |
+| interest_max_entries | 1,000,000 | env `MAREKVS_INTEREST_MAX_ENTRIES` | at the cap new registrations are rejected (refreshes still apply), counted in `marekvs_interest_rejected_total`; expired entries are dropped each AE round |
 | replication ring | 128 MiB / 262,144 ops | const (marekvs-repl `RING_MAX_*`) | overrun → ring gap warning + AE backstop |
-| repl batch | 256 ops / pump on notify or 50 ms tick | const (marekvs-repl `BATCH_MAX_OPS`) | _Planned_ — design byte cap (256 KiB) + 2 ms linger unimplemented |
-| per-peer unacked window | — | design (4 MiB) | _Planned_ — `AckSeq` is received and ignored; no send-window flow control |
+| repl batch | 256 ops or 1 MiB | const (marekvs-repl `BATCH_MAX_OPS`, `BATCH_MAX_BYTES`) | pumped on ring notify or a 50 ms tick |
+| per-peer unacked window | 4 MiB | env `MAREKVS_REPL_WINDOW_BYTES` | advanced by `AckSeq`; a full window stalls that peer only, entries stay in the ring |
 | ring high-water persist | 1 s | const (marekvs-repl) | restart resumes seq space +1,000,000 above persisted HW |
 | mesh writer queue | 4096 msgs | const (marekvs-repl) | per-peer, per-lane |
 | mesh reconnect backoff | 100 ms → 5 s | const (marekvs-repl) | exponential |
 | gc_grace | 1 h | const (marekvs-engine `GC_GRACE`) | tombstone TTL; rejoin stays Joining until synchronization with pre-outage co-owners |
-| ttl_skew_grace | — | design (5 s) | _Planned_ — expiry is materialized by the sweep as an ordinary tombstone write; digest-exclusion grace unimplemented |
 | expiry sweep budget | 128 records / 8 partitions / 2 ms target | const (marekvs-engine) | fair partition discovery and deadline scheduling between shard jobs |
 | max_clock_drift | 5 s | const (marekvs-core `MAX_CLOCK_DRIFT_MS`) | remote HLC clamp + loud log |
-| repair_delay | — | design (30 s + jitter) | _Planned_ — unimplemented; AE repairs fire on the next round |
-| bootstrap chunking | 256 ops/chunk, sequential | const (marekvs-repl) | lz4 bulk lane; _Planned_ — design 8 streams / 64 MiB/s rate cap unimplemented |
+| bootstrap chunk | 256 records or 1 MiB | const (marekvs-repl `BOOTSTRAP_CHUNK_OPS`) | lz4 bulk lane |
+| bootstrap streams | 4 | env `MAREKVS_BOOTSTRAP_MAX_STREAMS` | partitions served concurrently; the rest wait for a slot |
+| bootstrap rate | 64 MiB/s per stream | env `MAREKVS_BOOTSTRAP_RATE_MB` | `0` = unlimited |
 | cold_purge_delay | 15 m | env `MAREKVS_COLD_PURGE_SECS` | generation/epoch-fenced local cleanup after fresh clean proofs; see above |
 | terminationGracePeriodSeconds | 60 | manifest (k8s/statefulset.yaml) | drain typically completes in ~3 s |
 | listen addresses | :6379 / :7373 / :7946 / :9121 | env `MAREKVS_{RESP,MESH,GOSSIP,METRICS}_ADDR` | RESP / mesh / gossip(UDP) / metrics+probes |
@@ -314,29 +299,6 @@ config).
 | blocking-list poll | 50 ms | const (marekvs-engine `POLL_MS`) | BLPOP/BRPOP wakeup granularity |
 | ondaDB sync_mode | Interval, 128 ms | ondadb default | durability window per node |
 | log level | `info,chitchat=warn` | env `RUST_LOG` | runtime via `CONFIG SET loglevel`; Redis levels map to tracing, any other value is a raw filter spec |
-
-```planned
-**Planned parameters — designed, not yet in code.** Collected here so the table
-above can stay factual. Each does something specific *today* (see the row's
-Notes); the design target is what is missing.
-
-- **`ae_partitions_per_round`** — per-round cap / auto-scale. Every round walks
-  all owned pids instead.
-- **interest renew interval** (15 s) — `InterestRenew` is handled but never
-  sent; leases refresh by re-fetch on expiry.
-- **peer heartbeat / timeout** (1 s / 3 s) — liveness is TCP disconnect + gossip
-  failure detection.
-- **`interest_escalate`** (4096 keys/pid) — no whole-partition escalation.
-- **`interest_max_entries`** (1,000,000) — no cap/LRU on the interest map.
-- **per-peer unacked window / `AckSeq` flow control** (4 MiB) — `AckSeq` is
-  received and ignored; no send-window backpressure.
-- **repl batch byte cap (256 KiB) + 2 ms linger** — batching is by op count
-  (256) and a 50 ms tick.
-- **`ttl_skew_grace`** (5 s) — no digest-exclusion grace around deadlines.
-- **`repair_delay`** (30 s + jitter) — repairs fire on the next AE round.
-- **bootstrap 8 streams / 64 MiB/s rate cap** — chunking is 256 ops/chunk,
-  sequential.
-```
 
 ## Where to go next
 
