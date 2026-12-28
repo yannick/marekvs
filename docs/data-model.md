@@ -448,8 +448,8 @@ records then merge LWW and **one push is lost — but only that one colliding
 element**, not the whole push set. This is a bounded, per-collision loss, and
 strictly better than the retired whole-list blob (which dropped an entire
 concurrent push set). Single-node order is exact (shard serialization); ordering
-across concurrent cross-node writers is best-effort. A true sequence CRDT (RGA)
-remains future work.
+across concurrent cross-node writers is best-effort. Lists are not a
+sequence CRDT (such as RGA).
 ```
 
 ## TTL representation

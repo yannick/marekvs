@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-cluster"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chitchat",
@@ -1813,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-core"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "proptest",
  "serde_json",
@@ -1821,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-diff"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "marekvs-core",
  "proptest",
@@ -1833,7 +1833,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-engine"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1864,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-operator"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-pg"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "marekvs-cluster",
@@ -1904,7 +1904,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-proto"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "arbitrary",
  "postcard",
@@ -1914,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-repl"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "getrandom 0.3.4",
@@ -1937,11 +1937,11 @@ dependencies = [
 
 [[package]]
 name = "marekvs-resp"
-version = "0.7.1"
+version = "0.8.0"
 
 [[package]]
 name = "marekvs-server"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "marekvs-cluster",

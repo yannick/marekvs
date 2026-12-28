@@ -8,6 +8,94 @@ New entries go under **Unreleased** in the same pull request as the change.
 
 ## Unreleased
 
+## 0.8.0 — 2026-12-28
+
+Redis stream consumer groups, `MOVED` redirects for Redis Cluster clients, a
+delay before crash repair, a TTL skew grace, a 2 ms replication linger, and
+disk-based autoscaling and `kubectl scale` in the operator. Fuzz targets and
+sharper Jepsen-style chaos tests come with two parser fixes they led to. The
+website no longer shows "planned" badges: every page describes what the code
+does. [Full release notes](https://marekvs.com/docs/releases/0.8.0/).
+
+### Added
+
+- **Stream consumer groups:** `XGROUP` (CREATE [MKSTREAM] [ENTRIESREAD], SETID,
+  DESTROY, CREATECONSUMER, DELCONSUMER, HELP), `XREADGROUP` (COUNT, BLOCK,
+  NOACK; `>` and pending-history reads), `XACK`, `XPENDING`, `XCLAIM`,
+  `XAUTOCLAIM`, `XINFO GROUPS`, `XINFO CONSUMERS` and `XINFO STREAM FULL`, with
+  Redis 7.4 replies in RESP2 and RESP3. Group commands run on the stream's
+  primary home, so consumers on different nodes share one cursor; when that node
+  is unreachable delivery is at-least-once. Group state replicates as
+  convergent records: an ack beats a concurrent claim, `DESTROY` beats
+  concurrent work. Metrics `marekvs_stream_group_forwards_total{result}` and
+  `marekvs_stream_group_served_total`.
+- **`MOVED` redirects for Redis Cluster clients.** A connection that sent
+  `CLUSTER SLOTS`, `SHARDS` or `NODES`, `READONLY`, `READWRITE` or `ASKING` gets
+  `-MOVED <slot> <ip>:<port>` for a keyed command whose keys share one slot when
+  the node owns none of that slot's partition. Owners always serve; other
+  connections, `MULTI`/`EXEC`, Lua calls and cross-slot commands are served
+  where they land. No redirects while a node joins or within
+  `MAREKVS_CLUSTER_REDIRECT_SETTLE_MS` (5 s) of a membership change.
+  `MAREKVS_CLUSTER_REDIRECTS=off` or `CONFIG SET cluster-redirects no` turns
+  them off; `marekvs_cluster_redirects_total` counts them. `READONLY`,
+  `READWRITE` and `ASKING` are accepted.
+- **Crash-repair delay:** a node that gains partitions because an owner dropped
+  out of placement waits 30 s plus up to 10 s of jitter before repairing them
+  (`MAREKVS_REPAIR_DELAY_MS`, `MAREKVS_REPAIR_DELAY_JITTER_MS`; 0 disables),
+  and reads them through the surviving owners meanwhile. A node that returns
+  within the delay only catches up. Metrics `marekvs_repair_delayed_partitions`,
+  `marekvs_repair_streaming_partitions` and
+  `marekvs_repair_delay_partitions_total{event}`.
+- **TTL skew grace:** the expiry sweep writes tombstones at deadline + 5 s
+  (`MAREKVS_TTL_SKEW_GRACE_MS`); reads still expire at the deadline. With clock
+  skew below the grace, a write that replaces a key just before its deadline is
+  no longer lost to a faster replica's expiry.
+- **Replication linger:** the sender waits up to 2 ms for a batch to fill
+  (`MAREKVS_REPL_LINGER_US`, 0 = off); full batches go at once.
+- **Operator:** disk fill as a second autoscale signal
+  (`spec.autoscale.targetDiskUsedPercent`, `diskScaleUpCooldownSeconds`). The
+  disk signal never removes a node on its own and vetoes a removal unless the
+  remaining nodes would stay under 90 % of the target. Every scale-down step now
+  checks that the remaining nodes stay under the target, or under the nodes'
+  write-stop mark (`MAREKVS_DISK_HIGH_WATER_PCT`, default 90) on fixed-size
+  clusters. New `status.diskUsedPercent` and `Disk%` column.
+- **Operator scale subresource:** `kubectl scale mkv/<name> --replicas=N` and
+  HPAs set `spec.nodes`; new `status.currentNodes` and `status.selector`. The
+  API server rejects a change to `spec.nodes` while `spec.autoscale` is set, and
+  a changed `spec.nodes` below `replicationFactor + 1`.
+- **Testing:** cargo-fuzz targets `resp_parse`, `resp_parse_incremental`,
+  `peer_frame_decode` and `peer_frame_roundtrip` (`just fuzz <target>`), run for
+  60 s each in CI. The chaos suite gains exact bridge and majorities-ring
+  partitions for any number of nodes, `reorder_mesh` and `duplicate_mesh`
+  scenarios, and clock bumps and strobes drawn from Jepsen's distributions.
+  `just cluster-protocol-test` checks redirects with `redis-cli -c` and a
+  go-redis cluster client.
+
+### Changed
+
+- `MAREKVS_BOOTSTRAP_MAX_STREAMS` defaults to 8 (was 4).
+- `XREAD BLOCK` now blocks (it was accepted and ignored). `XREAD` accepts `+`;
+  `XREAD` and `XINFO STREAM` reply with maps in RESP3, and `XINFO STREAM`
+  reports `groups` and `recorded-first-entry-id`.
+- A stream emptied with `XDEL` or `XTRIM` still exists, as in Redis.
+- `COPY` and `RENAME` carry a stream's consumer groups.
+
+### Fixed
+
+- The replication sender could miss a write that landed while it was pumping
+  until the next write or its 50 ms tick.
+- The mesh reader moved its buffer after every frame, quadratic in the frames
+  per read; the RESP parser's buffer compaction was quadratic in the size of one
+  large feed.
+- Operator: an autoscaled cluster started at `minNodes` instead of `spec.nodes`.
+
+### Upgrade
+
+- New mesh capability `STREAM_GROUPS`: until every node runs 0.8.0, commands
+  that write consumer-group state fail with
+  `ERR consumer groups are unavailable …`.
+- Re-apply `k8s/operator/crd.yaml` before upgrading the operator.
+
 ## 0.7.1 — 2026-12-28
 
 Commands for monitoring tools: exact key sizes with `MEMORY USAGE`, node phases
