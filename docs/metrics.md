@@ -265,6 +265,8 @@ them: [backup](../backup/), [disk reclaim](../disk-reclaim/) and read views in
 | `marekvs_repl_window_stalls_total` | counter | Pump passes that skipped a peer because its unacked replication window was full |
 | `marekvs_ring_bytes` | gauge | Replication ring occupancy (bytes) |
 | `marekvs_ring_ops` | gauge | Replication ring occupancy (ops) |
+| `marekvs_stream_group_forwards_total{result}` | counter | Consumer-group commands forwarded to the stream's primary home: `ok`, `unreachable` (ran on this node's replica instead — delivery may duplicate), `timeout` (client told `TRYAGAIN`) |
+| `marekvs_stream_group_served_total` | counter | Forwarded consumer-group commands run on this node for a peer |
 
 ### Anti-entropy, purge and expiry
 

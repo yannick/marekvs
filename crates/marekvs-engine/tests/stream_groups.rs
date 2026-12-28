@@ -453,7 +453,7 @@ async fn xinfo_groups_consumers_and_lag() {
         "*1 %6 $4 name $1 g $9 consumers :0 $7 pending :0 $17 last-delivered-id $3 0-0 \
          $12 entries-read _ $3 lag :5"
     );
-    // The same sequence as the Redis capture in docs/data-model.md: deleting
+    // The same sequence as a capture from redis-server 8: deleting
     // an entry ahead of the group makes its lag unknown.
     reply(&e, "XREADGROUP GROUP g c COUNT 1 STREAMS s >").await;
     let g = items(reply(&e, "XINFO GROUPS s").await).remove(0);

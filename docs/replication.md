@@ -235,6 +235,28 @@ uninterested nodes, and blooms can't expire entries.
 (local-commit-first plus HLC max-wins merges). Nothing is promised across
 connections.
 
+## Consumer-group commands
+
+Writes normally commit on whichever node receives them. Stream consumer-group
+commands (`XGROUP`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`,
+`XINFO`) are the exception: the receiving node forwards them to `H1` of the
+stream's partition as a `StreamGroupCmd` on the ctl connection and relays the
+`StreamGroupResp`, so one node per stream hands out new entries. `H1` runs the
+command off its incoming-message loop and replicates the resulting records like
+any local write. A blocked `XREADGROUP` keeps its poll on the client's node and
+forwards each attempt.
+
+| Case | Behaviour |
+|---|---|
+| This node is `H1` | Runs locally. |
+| `H1` not connected, or not announcing `features::STREAM_GROUPS` | Runs on this node's replica (at-least-once across nodes; counted as `unreachable` in `marekvs_stream_group_forwards_total`). |
+| No answer within 2 s | `TRYAGAIN` to the client; the command may have run on `H1`. |
+| Inside a Lua script | Runs locally (a script cannot wait for the network). |
+
+The forwarded request is never forwarded again, so views that disagree about
+`H1` cannot make it loop. See [Consumer groups](../data-model/#consumer-groups)
+for the records and their merges.
+
 ## Pub/Sub
 
 <a name="pubsub"></a>
