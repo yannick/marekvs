@@ -636,6 +636,9 @@ static TABLE: &[CommandDoc] = &[
         &[arg("subcommand", "string")]),
     with_args(cmd("cluster", -2, &["loading", "stale"], 0, 0, 0, "Topology introspection for cluster-aware clients (read-only; design/15).", "3.0.0", "server"),
         &[arg("subcommand", "string")]),
+    cmd("readonly", 1, &["fast", "loading", "stale"], 0, 0, 0, "Marks the connection a cluster client that may read from replicas (marekvs: any owner serves reads and writes).", "3.0.0", "cluster"),
+    cmd("readwrite", 1, &["fast", "loading", "stale"], 0, 0, 0, "Marks the connection a cluster client that reads from masters (marekvs: any owner serves reads and writes).", "3.0.0", "cluster"),
+    cmd("asking", 1, &["fast"], 0, 0, 0, "Accepted for Redis Cluster clients; a no-op (marekvs never sends ASK).", "3.0.0", "cluster"),
     with_args(cmd("info", -1, &["loading", "stale"], 0, 0, 0, "Returns information and statistics about the server.", "1.0.0", "server"),
         &[Arg { optional: true, multiple: true, ..arg("section", "string") }]),
     cmd("dbsize", 1, &["readonly", "fast"], 0, 0, 0, "Returns the number of keys in the database.", "1.0.0", "server"),
@@ -1115,6 +1118,23 @@ pub fn all() -> &'static [CommandDoc] {
 /// Look up a command by name, case-insensitively.
 pub fn find(name: &str) -> Option<&'static CommandDoc> {
     TABLE.iter().find(|d| d.name.eq_ignore_ascii_case(name))
+}
+
+/// [`find`] for an already upper-cased name (what the dispatcher holds),
+/// through a hash index instead of a scan of the table: the MOVED check
+/// runs it for every command of a cluster client.
+pub fn find_upper(name: &str) -> Option<&'static CommandDoc> {
+    static INDEX: std::sync::OnceLock<std::collections::HashMap<String, &'static CommandDoc>> =
+        std::sync::OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            TABLE
+                .iter()
+                .map(|d| (d.name.to_ascii_uppercase(), d))
+                .collect()
+        })
+        .get(name)
+        .copied()
 }
 
 /// Classic `COMMAND INFO` 6-tuple: `[name, arity, [flags], first, last, step]`.

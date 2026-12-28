@@ -389,11 +389,16 @@ async fn serve_client(
                                 continue;
                             }
                             let resp3 = sess.resp3;
+                            // Batched commands run on throwaway sessions;
+                            // carry the flag so they get MOVED like the rest.
+                            let cluster_client = sess.cluster_client;
                             let eng = engine.clone();
                             let replies =
                                 run_batch(batch, move |cmd| {
                                     let eng = eng.clone();
-                                    async move { eng.dispatch_data(resp3, cmd).await }
+                                    async move {
+                                        eng.dispatch_data_as(resp3, cluster_client, cmd).await
+                                    }
                                 })
                                 .await;
                             for r in replies {
@@ -641,6 +646,52 @@ mod tests {
         engine.pubsub.publish(b"c", b"hello");
         let msg = read_some(&mut sub).await;
         assert!(msg.contains("message") && msg.contains("hello"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn pipelined_commands_of_a_cluster_client_are_redirected() {
+        let (engine, _d) = test_engine("moved");
+        engine.set_cluster_topology(Arc::new(|| marekvs_engine::Topology {
+            self_id: 7,
+            epoch: 1,
+            nodes: Vec::new(),
+            pid_owners: Vec::new(),
+        }));
+        // This node owns nothing: every key belongs to 10.0.0.9:7000.
+        let target: SocketAddr = "10.0.0.9:7000".parse().unwrap();
+        engine.set_cluster_route(Arc::new(move |_| Some(target)));
+        let addr = start(engine, ClientLimits::default()).await;
+
+        // Batchable GETs on distinct keys fan out across shards on throwaway
+        // sessions: each must still get MOVED, in order.
+        let keys = ["a", "b", "c", "d"];
+        let mut pipeline = String::new();
+        for k in keys {
+            pipeline.push_str(&format!("GET {k}\r\n"));
+        }
+        let mut want = String::new();
+        for k in keys {
+            let slot = marekvs_core::slot_of(k.as_bytes());
+            want.push_str(&format!("-MOVED {slot} 10.0.0.9:7000\r\n"));
+        }
+
+        let mut plain = TcpStream::connect(addr).await.unwrap();
+        plain.write_all(pipeline.as_bytes()).await.unwrap();
+        let mut got = String::new();
+        while got.matches("\r\n").count() < keys.len() {
+            got.push_str(&read_some(&mut plain).await);
+        }
+        assert_eq!(got, "$-1\r\n".repeat(keys.len()), "plain client");
+
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"READONLY\r\n").await.unwrap();
+        assert_eq!(read_some(&mut c).await, "+OK\r\n");
+        c.write_all(pipeline.as_bytes()).await.unwrap();
+        let mut got = String::new();
+        while got.len() < want.len() {
+            got.push_str(&read_some(&mut c).await);
+        }
+        assert_eq!(got, want, "cluster client");
     }
 
     #[tokio::test]

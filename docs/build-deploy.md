@@ -160,6 +160,8 @@ default:
 | `MAREKVS_REQUIREPASS` | *(empty — auth off)* | `AUTH` password. Live-settable via `CONFIG SET requirepass`. |
 | `MAREKVS_SHARDS` | auto (`available_parallelism`) | Shard-thread count; defaults to the number of CPU cores. |
 | `MAREKVS_SCRIPT_TIME_LIMIT_MS` | `20` | `EVAL`/`EVALSHA` wall-clock budget in ms. Live-settable via `CONFIG SET lua-time-limit`. |
+| `MAREKVS_CLUSTER_REDIRECTS` | `on` | `off` stops `MOVED` redirects for every connection; then every node serves every key to every client. Redirects only ever go to connections that identified as Redis Cluster clients — see [Cluster protocol](../cluster-protocol/#moved-redirects). Live-settable via `CONFIG SET cluster-redirects`. |
+| `MAREKVS_CLUSTER_REDIRECT_SETTLE_MS` | `5000` | How long the membership view must be unchanged before this node sends `MOVED` again, so views that briefly disagree do not bounce clients between nodes. |
 | `MAREKVS_REPLICAOF` | *(unset)* | `host:port` of an upstream Redis to replicate from at boot (the `REPLICAOF` live-migration path). |
 | `MAREKVS_PG_CONFIG` | *(unset)* | Path of the TOML file with the [PostgreSQL sources](../postgresql/) to replicate from; the same on every node. A mistake in it stops the start. |
 | `MAREKVS_MAXCLIENTS` | `10000` | Redis `maxclients`. Connections beyond it get `-ERR max number of clients reached` and are closed. |
@@ -173,8 +175,9 @@ default:
 ```note
 A few settings are **live-reconfigurable** at runtime via `CONFIG SET`, without
 a restart: `requirepass`, `lua-time-limit` (alias `busy-reply-threshold`,
-backing `MAREKVS_SCRIPT_TIME_LIMIT_MS`), and `loglevel` (which reloads the
-`RUST_LOG` filter). The environment values are re-applied on the next restart.
+backing `MAREKVS_SCRIPT_TIME_LIMIT_MS`), `loglevel` (which reloads the
+`RUST_LOG` filter), and `cluster-redirects` (backing
+`MAREKVS_CLUSTER_REDIRECTS`). The environment values are re-applied on the next restart.
 ```
 
 ```note title="Data directory layout (0.3.5)"

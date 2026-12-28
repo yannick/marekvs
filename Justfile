@@ -139,6 +139,13 @@ run-cluster: build
 backup-cluster-test *SCENARIOS: build
     ./tests/backup_cluster.sh "${CARGO_TARGET_DIR:-target}/debug/marekvs-server" {{SCENARIOS}}
 
+# Redis Cluster protocol on a local 3-node cluster (ports 16379-16381,
+# 17373-17375, 17946-17948, 19121-19123): slot map, MOVED for cluster
+# clients, redis-cli -c, and a go-redis ClusterClient when Go is installed
+[group('run')]
+cluster-protocol-test: build
+    ./tests/cluster_protocol.sh "${CARGO_TARGET_DIR:-target}/debug/marekvs-server"
+
 # joining a node from a checkpoint (plan 02) on a local cluster (ports
 # 17500-17534): no resurrection past gc_grace, scale-up, seed.adopt, writes
 # during the join, donor crash, join timeout; OLD_BIN=<binary> adds the

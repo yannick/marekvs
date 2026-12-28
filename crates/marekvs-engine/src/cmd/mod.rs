@@ -188,6 +188,7 @@ async fn dispatch_inner(
 
         // --- cluster topology, read-only (design/15) ---
         "CLUSTER" => cluster::cluster(engine, sess, &args),
+        "READONLY" | "READWRITE" | "ASKING" => cluster::mark_cluster_client(engine, sess),
 
         // --- budgets (BG.*, design/13) ---
         "BG.CREATE" => budget::create(engine, &args).await,

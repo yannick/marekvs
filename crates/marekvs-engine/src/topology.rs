@@ -31,3 +31,11 @@ pub struct Topology {
 }
 
 pub type TopologyFn = Arc<dyn Fn() -> Topology + Send + Sync>;
+
+/// Per-partition redirect lookup for MOVED (design/15), installed by the
+/// server next to the [`TopologyFn`]: `Some(addr)` = a cluster client asking
+/// this node for a key of `pid` should be sent to `addr` (the master
+/// `CLUSTER SLOTS` reports); `None` = serve it here. Called once per keyed
+/// command of a cluster client, so it must be cheap (a table lookup, not a
+/// topology snapshot).
+pub type RouteFn = Arc<dyn Fn(u16) -> Option<SocketAddr> + Send + Sync>;

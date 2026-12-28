@@ -204,7 +204,66 @@ fn partitions_reply(t: &Topology) -> Reply {
     )
 }
 
-pub fn cluster(engine: &Arc<Engine>, _sess: &mut Session, args: &[Vec<u8>]) -> Reply {
+/// `READONLY` / `READWRITE` / `ASKING`: only Redis Cluster clients send
+/// these, so they mark the connection as one (like asking for the slot map
+/// does). Otherwise no-ops: every owner of a partition serves its reads and
+/// writes, so "may read from replicas" changes nothing about where a key is
+/// served, and marekvs never sends `-ASK`. Without a topology provider they
+/// answer like a Redis started without cluster support.
+pub fn mark_cluster_client(engine: &Arc<Engine>, sess: &mut Session) -> Reply {
+    if engine.cluster_topology.read().is_none() {
+        return Reply::err("ERR This instance has cluster support disabled");
+    }
+    sess.cluster_client = true;
+    Reply::ok()
+}
+
+/// The `-MOVED slot host:port` reply a cluster client gets for this command,
+/// or `None` to serve it here (design/15).
+///
+/// Only keyed commands are redirected, and only when every key hashes to one
+/// slot: marekvs keeps serving cross-slot commands (no `CROSSSLOT`), so a
+/// command whose keys span slots runs here through read-through like for any
+/// other client. The slot's partition must be one this node does not own
+/// (any owner serves locally), and the [`RouteFn`](crate::RouteFn) must name
+/// an addressable master.
+///
+/// The caller decides which commands may be redirected at all: it is called
+/// for top-level commands of cluster-client connections, never for commands
+/// queued in MULTI or called from Lua.
+pub fn moved(engine: &Engine, name: &str, args: &[Vec<u8>]) -> Option<Reply> {
+    if !engine
+        .cluster_redirects
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    let doc = crate::cmd::command_docs::find_upper(name)?;
+    // A malformed command gets its arity error here, as in Redis, not a
+    // redirect to a node that would answer the same error.
+    let argc = args.len() as i64;
+    if (doc.arity >= 0 && argc != doc.arity) || argc < -doc.arity {
+        return None;
+    }
+    let keys = crate::cmd::command_docs::extract_keys(doc, args);
+    let (first, rest) = keys.split_first()?;
+    let slot = marekvs_core::slot_of(first);
+    if rest.iter().any(|k| marekvs_core::slot_of(k) != slot) {
+        return None;
+    }
+    let route = engine.cluster_route.read().clone()?;
+    let addr = route(slot / SLOTS_PER_PID)?;
+    engine.metrics.cluster_redirects_total.inc();
+    // Redis' format: `MOVED <slot> <endpoint>:<port>`, the bare IP even for
+    // IPv6 (clients split host and port at the last colon).
+    Some(Reply::err(format!(
+        "MOVED {slot} {}:{}",
+        addr.ip(),
+        addr.port()
+    )))
+}
+
+pub fn cluster(engine: &Arc<Engine>, sess: &mut Session, args: &[Vec<u8>]) -> Reply {
     let Some(sub) = args.get(1) else {
         return Reply::wrong_args("cluster");
     };
@@ -223,9 +282,21 @@ pub fn cluster(engine: &Arc<Engine>, _sess: &mut Session, args: &[Vec<u8>]) -> R
     match sub.as_str() {
         "MYID" => Reply::Bulk(node_hex_id(t.self_id).into_bytes()),
         "INFO" => Reply::Bulk(info_text(&t).into_bytes()),
-        "SLOTS" => slots_reply(&t),
-        "SHARDS" => shards_reply(&t),
-        "NODES" => Reply::Bulk(nodes_text(&t).into_bytes()),
+        // How Redis Cluster clients learn the slot map: from here on this
+        // connection gets MOVED for keys this node does not own. MEMBERS and
+        // PARTITIONS (marekvs monitoring) deliberately do not mark it.
+        "SLOTS" => {
+            sess.cluster_client = true;
+            slots_reply(&t)
+        }
+        "SHARDS" => {
+            sess.cluster_client = true;
+            shards_reply(&t)
+        }
+        "NODES" => {
+            sess.cluster_client = true;
+            Reply::Bulk(nodes_text(&t).into_bytes())
+        }
         "MEMBERS" => members_reply(&t),
         "PARTITIONS" => partitions_reply(&t),
         _ => Reply::err(format!(

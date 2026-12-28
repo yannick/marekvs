@@ -74,7 +74,9 @@ Use it for version review or reconciling edited branches. Start with the
 
 - **Consistency:** reads and writes do not use quorums. Two clients on different
   nodes may observe different values until replicas converge.
-- **Redis Cluster:** `MOVED` / `ASK` redirects and client-side slot routing are unsupported.
+- **Redis Cluster:** client-side slot routing and `MOVED` redirects (for connections
+  that identify as cluster clients) are supported; `ASK` and slot migration
+  commands are not — see [Cluster protocol](../cluster-protocol/).
 - **Access control:** authentication uses a single password. TLS and ACLs are unsupported.
 - **Persistence format:** Redis RDB/AOF files are unsupported. Recovery uses
   ondaDB storage, replication, and anti-entropy.

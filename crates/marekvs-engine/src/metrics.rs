@@ -25,6 +25,8 @@ pub struct Metrics {
     pub commands_total: IntCounterVec,          // {cmd}
     pub command_errors_total: IntCounterVec,    // {cmd}
     pub command_duration_seconds: HistogramVec, // {cmd}
+    /// `-MOVED` replies sent to cluster clients (design/15).
+    pub cluster_redirects_total: IntCounter,
 
     // --- client connections / RESP traffic (server) ---
     pub connections_accepted_total: IntCounter,
@@ -430,6 +432,11 @@ impl Metrics {
             db_cf_config_create_only_drift,
             command_errors_total,
             command_duration_seconds,
+            cluster_redirects_total: counter!(
+                registry,
+                "marekvs_cluster_redirects_total",
+                "MOVED redirects sent to cluster clients for keys this node does not own"
+            ),
 
             connections_accepted_total: counter!(
                 registry,
