@@ -262,6 +262,10 @@ pub struct Metrics {
     pub interest_rejected_total: IntCounter,
     pub bootstraps_completed_total: IntCounter,
     pub join_gate_timeouts_total: IntCounter,
+    /// Crash-repair delay (docs/membership.md "Crash handling").
+    pub repair_delayed_partitions: IntGauge,
+    pub repair_streaming_partitions: IntGauge,
+    pub repair_delay_partitions_total: IntCounterVec, // {event}
 
     // --- seed mode (plan 02; joiner unless noted) ---
     pub seed_active: IntGauge,
@@ -874,6 +878,28 @@ impl Metrics {
                 "marekvs_join_gate_timeouts_total",
                 "Times the join gate was overridden by MAREKVS_JOIN_TIMEOUT_SECS"
             ),
+            repair_delayed_partitions: gauge!(
+                registry,
+                "marekvs_repair_delayed_partitions",
+                "Partitions gained through a lost owner whose repair is still delayed"
+            ),
+            repair_streaming_partitions: gauge!(
+                registry,
+                "marekvs_repair_streaming_partitions",
+                "Gained partitions being repaired by a bootstrap stream (reads stay read-through)"
+            ),
+            repair_delay_partitions_total: {
+                let v = IntCounterVec::new(
+                    Opts::new(
+                        "marekvs_repair_delay_partitions_total",
+                        "Gained partitions by repair-delay event (delayed, released, cancelled)",
+                    ),
+                    &["event"],
+                )
+                .unwrap();
+                registry.register(Box::new(v.clone())).unwrap();
+                v
+            },
             seed_active: gauge!(
                 registry,
                 "marekvs_seed_active",
