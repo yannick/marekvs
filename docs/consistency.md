@@ -245,8 +245,9 @@ The **Where set** column says how a value is changed:
 - `manifest` — the k8s pod spec.
 
 **Runtime** = adjustable on a live node without a restart. `CONFIG SET` applies
-three live keys — `requirepass`, `lua-time-limit` (alias
-`busy-reply-threshold`), and `loglevel` — and accepts-but-ignores everything
+these live keys — `requirepass`, `lua-time-limit` (alias
+`busy-reply-threshold`), `loglevel`, `read-profiling`, `cluster-redirects` and
+the `budget-*-ms` timings — and accepts-but-ignores everything
 else. All runtime changes are ephemeral: the env is the source of truth again
 after a restart (`CONFIG REWRITE` is a no-op; the k8s manifest is the durable
 config).
@@ -294,6 +295,8 @@ config).
 | cluster name | `marekvs` | env `MAREKVS_CLUSTER` | gossip cluster isolation |
 | requirepass | off | env `MAREKVS_REQUIREPASS` | runtime via `CONFIG SET requirepass`; new connections need the new password, authenticated sessions stay |
 | upstream Redis master | none | env `MAREKVS_REPLICAOF` | runtime via `REPLICAOF`/`SLAVEOF`; live-migration ingest, node stays writable |
+| cluster redirects | on | env `MAREKVS_CLUSTER_REDIRECTS` | `MOVED` for self-identified cluster clients only; runtime via `CONFIG SET cluster-redirects yes\|no`; see [Cluster protocol](../cluster-protocol/#moved-redirects) |
+| redirect settle window | 5000 ms | env `MAREKVS_CLUSTER_REDIRECT_SETTLE_MS` | no `MOVED` until the membership view has been unchanged this long, nor while the node is Joining |
 | script time limit | 20 ms | env `MAREKVS_SCRIPT_TIME_LIMIT_MS` | runtime via `CONFIG SET lua-time-limit` (alias `busy-reply-threshold`); applies from the next EVAL |
 | Lua allocator limit | 16 MiB | const (marekvs-engine) | per script VM |
 | blocking-list poll | 50 ms | const (marekvs-engine `POLL_MS`) | BLPOP/BRPOP wakeup granularity |

@@ -432,6 +432,53 @@ async fn run(scratch: Option<std::path::PathBuf>) -> anyhow::Result<()> {
         }));
     }
 
+    // MOVED lookup for cluster clients (design/15): the same view, H1 and
+    // resp_addr CLUSTER SLOTS reports. Redirects pause while this node is
+    // Joining (its view is the youngest in the cluster) and for a settle
+    // window after every membership change: two nodes whose views briefly
+    // disagree about a pid's owners would otherwise bounce a client between
+    // them. Serving locally is always correct (read-through), so "not sure"
+    // means "serve here".
+    {
+        let cluster = cluster.clone();
+        let settle_ms: u64 = std::env::var("MAREKVS_CLUSTER_REDIRECT_SETTLE_MS")
+            .map(|v| {
+                v.trim()
+                    .parse()
+                    .expect("MAREKVS_CLUSTER_REDIRECT_SETTLE_MS must be a number of milliseconds")
+            })
+            .unwrap_or(5_000);
+        let base = std::time::Instant::now();
+        // ms since `base` of the last view change; 0 = boot, so the window
+        // also covers the first gossip rounds.
+        let changed_at = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        {
+            let changed_at = changed_at.clone();
+            let mut views = cluster.watch();
+            tokio::spawn(async move {
+                while views.changed().await.is_ok() {
+                    changed_at.store(
+                        base.elapsed().as_millis() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+            });
+        }
+        engine.set_cluster_route(Arc::new(move |pid| {
+            if cluster.phase() == NodePhase::Joining {
+                return None;
+            }
+            let since = (base.elapsed().as_millis() as u64)
+                .saturating_sub(changed_at.load(std::sync::atomic::Ordering::Relaxed));
+            if since < settle_ms {
+                return None;
+            }
+            cluster
+                .view()
+                .redirect_target(pid, cluster.replicas_n, node_id)
+        }));
+    }
+
     // Upstream-Redis replication (REPLICAOF live-migration path). Install the
     // control hook, then bootstrap from MAREKVS_REPLICAOF="host:port" if set.
     {

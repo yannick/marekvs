@@ -214,6 +214,28 @@ impl View {
     pub fn contains(&self, node: NodeId) -> bool {
         self.members.iter().any(|m| m.node == node)
     }
+
+    /// Where a Redis Cluster client should send commands for `pid` instead
+    /// of `self_id` (design/15, MOVED redirects): the client address of the
+    /// partition's master (H1) — the same node and address `CLUSTER SLOTS`
+    /// reports as the range master.
+    ///
+    /// `None` means "serve it here": `self_id` is one of the N owners (any
+    /// owner accepts reads and writes), or there is no master worth sending
+    /// a client to — none at all, one that is not Active (H1 falls back to a
+    /// Leaving owner when no owner is Active), or one that gossips no client
+    /// address (`CLUSTER SLOTS` omits that range too).
+    pub fn redirect_target(&self, pid: Pid, n: usize, self_id: NodeId) -> Option<SocketAddr> {
+        if self.is_owner(pid, n, self_id) {
+            return None;
+        }
+        let h1 = self.h1(pid, n)?;
+        let m = self.members.iter().find(|m| m.node == h1)?;
+        if m.phase != NodePhase::Active {
+            return None;
+        }
+        m.resp_addr
+    }
 }
 
 pub struct ClusterConfig {
@@ -540,5 +562,74 @@ mod member_tests {
             .collect();
         assert_eq!(got, vec![(1, 100, 1100), (2, 200, 2200), (3, 5, 3000)]);
         assert_eq!(out[1].phase, NodePhase::Active);
+    }
+
+    fn addressed(node: NodeId, phase: NodePhase) -> Member {
+        Member {
+            resp_addr: Some(SocketAddr::from(([10, 0, 0, node as u8], 6379))),
+            ..member(node, 1, 7000 + node * 10, phase)
+        }
+    }
+
+    #[test]
+    fn redirect_target_is_the_master_of_a_partition_we_do_not_own() {
+        // 3 nodes, N=1: every pid has exactly one owner, its H1.
+        let view = View::with_tables(
+            (0..3).map(|i| addressed(i, NodePhase::Active)).collect(),
+            1,
+            1,
+        );
+        let mut redirected = 0;
+        for pid in 0..PARTITIONS {
+            let h1 = view.h1(pid, 1).unwrap();
+            for me in 0..3 {
+                let got = view.redirect_target(pid, 1, me);
+                if me == h1 {
+                    assert_eq!(got, None, "the owner serves its own pid");
+                } else {
+                    let want = view.members.iter().find(|m| m.node == h1).unwrap();
+                    assert_eq!(got, want.resp_addr, "pid {pid}: MOVED to H1");
+                    redirected += 1;
+                }
+            }
+        }
+        assert_eq!(redirected, 2 * PARTITIONS as usize);
+    }
+
+    #[test]
+    fn every_owner_serves_locally() {
+        // N=2 over 3 nodes: the non-H1 owner must not redirect to H1.
+        let view = View::with_tables(
+            (0..3).map(|i| addressed(i, NodePhase::Active)).collect(),
+            1,
+            2,
+        );
+        for pid in 0..PARTITIONS {
+            for o in view.owners(pid, 2) {
+                assert_eq!(view.redirect_target(pid, 2, o), None);
+            }
+        }
+    }
+
+    #[test]
+    fn no_redirect_to_an_unaddressed_or_inactive_master() {
+        let mut members: Vec<Member> = (0..2).map(|i| addressed(i, NodePhase::Active)).collect();
+        members[1].resp_addr = None;
+        let view = View::with_tables(members, 1, 1);
+        let pid = (0..PARTITIONS).find(|p| view.h1(*p, 1) == Some(1)).unwrap();
+        assert_eq!(view.redirect_target(pid, 1, 0), None, "no client address");
+
+        // The only owner is Leaving: H1 falls back to it, but a client sent
+        // there would be sent away again once it is gone.
+        let view = View::with_tables(
+            vec![
+                addressed(0, NodePhase::Joining),
+                addressed(1, NodePhase::Leaving),
+            ],
+            1,
+            1,
+        );
+        assert_eq!(view.h1(pid, 1), Some(1));
+        assert_eq!(view.redirect_target(pid, 1, 0), None, "master not Active");
     }
 }

@@ -310,8 +310,10 @@ key = "customer:{id}"</code></pre>
     <p class="fineprint">
       Guarantees depend on the operating conditions described in the
       documentation. Cross-node transactions, linearizable reads, and Redis Cluster
-      <code>MOVED</code>/<code>ASK</code> redirects are unsupported. See
-      <a href="{{base}}/docs/consistency/">Consistency</a>.
+      <code>ASK</code> redirects are unsupported; <code>MOVED</code> is sent only to
+      connections that identify as cluster clients. See
+      <a href="{{base}}/docs/consistency/">Consistency</a> and
+      <a href="{{base}}/docs/cluster-protocol/">Cluster protocol</a>.
     </p>
   </section>
 

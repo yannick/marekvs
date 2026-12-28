@@ -31,9 +31,10 @@ nodes can briefly observe different values. See [Consistency](../consistency/).
 | `SHUTDOWN` `DEBUG` | Lifecycle / debug helpers. `DEBUG RECLAIM STATUS\|RUN\|RANGE lo hi\|ALL [FORCE]` drives this node's disk-reclaim worker — see [Disk reclaim](../disk-reclaim/). `DEBUG PERFCTX key [key ...]` reads the named string keys once on their shard and replies with ondaDB's read-path counters for that one read. `DEBUG READPROFILE [GET\|RESET\|ON\|OFF\|SAMPLE seconds]` reads or controls node-wide read profiling — see [Performance](../performance/#read-profiling). |
 | `PG.STATUS` `PG.PLAN` `PG.RESYNC` `PG.DROP` | marekvs extension: follow a PostgreSQL database — see [PostgreSQL replication](../postgresql/). |
 | `BACKUP` | marekvs extension: start (`BACKUP [FULL]`), inspect (`STATUS`, `LIST`) or `ABORT` this node's online backup — see [Backup & restore](../backup/). |
-| `CLUSTER INFO/MYID/KEYSLOT/SLOTS/SHARDS/NODES` | Read-only topology for cluster-aware client routing. See [Cluster protocol](../cluster-protocol/). |
+| `CLUSTER INFO/MYID/KEYSLOT/SLOTS/SHARDS/NODES` | Read-only topology for cluster-aware client routing. `SLOTS`, `SHARDS` and `NODES` mark the connection a cluster client, which then gets `MOVED` for keys this node does not own. See [Cluster protocol](../cluster-protocol/#moved-redirects). |
 | `CLUSTER MEMBERS` | marekvs extension: every member with `node`, `id`, `resp-addr` (nil if none), `gossip-port`, `generation`, `phase` (`joining`, `active` or `leaving`) and `myself`. |
 | `CLUSTER PARTITIONS` | marekvs extension: the owners of each of the 4096 partitions, indexed by partition id, primary first. A key's partition is `CLUSTER KEYSLOT` divided by 4. |
+| `READONLY` `READWRITE` `ASKING` | `OK`; mark the connection a cluster client. No other effect: any owner serves reads and writes, and marekvs never sends `ASK`. Error without cluster support. |
 
 A few settings are live-reconfigurable via `CONFIG SET`: `requirepass`,
 `lua-time-limit`, `loglevel`, and `read-profiling` (`yes`/`no`; per node,
@@ -271,8 +272,8 @@ notes assume them. Calling one returns an error:
   `XCLAIM`, `XAUTOCLAIM`, `XPENDING`, `XINFO GROUPS`, `XINFO CONSUMERS`)
 - **Cluster / HA:** `WAIT`, `FAILOVER`, `FUNCTION`. `CLUSTER SETSLOT`/`FORGET`/
   `MEET` are also absent — topology is gossip+HRW managed, not client-mutated.
-  (Read-only `CLUSTER` topology commands *are* implemented — see
-  [Cluster protocol](../cluster-protocol/).)
+  (Read-only `CLUSTER` topology commands and `MOVED` redirects *are*
+  implemented — see [Cluster protocol](../cluster-protocol/).)
 - **Modules / extras:** `GEO*`, bitfield/bit ops, `CLIENT TRACKING`
   (client-side caching)
 - **Transport:** no TLS.
@@ -288,9 +289,13 @@ notes assume them. Calling one returns an error:
 - **Counters:** exact under concurrency (PN-counters).
 - **Blocking commands:** implemented via ~50 ms polling that also wakes on a
   replicated push.
-- **Cluster routing:** no `MOVED`/`ASK` redirects, no `CROSSSLOT` errors — any
-  node serves any key, cluster-aware clients just get to skip the extra hop.
-  See [Cluster protocol](../cluster-protocol/).
+- **Cluster routing:** any node serves any key. A connection that identified
+  itself as a cluster client (`CLUSTER SLOTS`/`SHARDS`/`NODES`, `READONLY`,
+  `READWRITE`, `ASKING`) gets `-MOVED slot ip:port` for a keyed command whose
+  keys share one slot that this node does not own; every other command and
+  connection is served where it lands. No `ASK`; no `CROSSSLOT` outside Lua
+  scripts. `MAREKVS_CLUSTER_REDIRECTS=off` disables redirects. See
+  [Cluster protocol](../cluster-protocol/#moved-redirects).
 
 ## Where to go next
 
