@@ -9,3 +9,9 @@ license-file.workspace = true
 serde.workspace = true
 postcard.workspace = true
 thiserror.workspace = true
+# Derives `arbitrary::Arbitrary` for every wire type (the fuzz/ crate's
+# round-trip target). Never enabled by a production build.
+arbitrary = { version = "1", features = ["derive"], optional = true }
+
+[features]
+arbitrary = ["dep:arbitrary"]
