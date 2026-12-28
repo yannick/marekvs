@@ -4,7 +4,7 @@
 //! payload is the entry's field/value pairs. Entry ids are `ms-seq`; auto ids
 //! embed the origin node in the sequence half so they are cluster-unique
 //! without coordination. XDEL/XTRIM write per-entry LWW tombstones. Consumer
-//! groups are v1.1 — only the raw entry ops live here.
+//! groups (XGROUP, XREADGROUP, XACK, …) and XINFO live in `cmd::xgroup`.
 
 use std::sync::Arc;
 
@@ -21,10 +21,10 @@ use marekvs_core::ikey::{self, Tag};
 const STREAM_META_MAGIC: &[u8; 4] = b"MVS1";
 
 #[derive(Clone, Copy, Debug, Default)]
-struct StreamMeta {
-    last_id: (u64, u64),
-    entries_added: u64,
-    max_deleted_id: (u64, u64),
+pub(crate) struct StreamMeta {
+    pub(crate) last_id: (u64, u64),
+    pub(crate) entries_added: u64,
+    pub(crate) max_deleted_id: (u64, u64),
 }
 
 fn encode_stream_head(del_hlc: u64, meta: StreamMeta) -> Vec<u8> {
@@ -61,7 +61,7 @@ fn decode_stream_meta(payload: &[u8]) -> StreamMeta {
     }
 }
 
-fn stream_head(ctx: &ShardCtx, key: &[u8]) -> Option<(Envelope, u64, StreamMeta)> {
+pub(crate) fn stream_head(ctx: &ShardCtx, key: &[u8]) -> Option<(Envelope, u64, StreamMeta)> {
     let raw = get_raw(ctx, &ikey::head_key(key))?;
     let (env, pay) = Envelope::decode(&raw)?;
     let (ctype, del) = head::decode(pay)?;
@@ -76,7 +76,7 @@ fn stream_head(ctx: &ShardCtx, key: &[u8]) -> Option<(Envelope, u64, StreamMeta)
 /// TTL-expired stream; the mutating ops (XADD/XDEL/XTRIM) keep using
 /// `stream_head` because they need the tombstone's delete clock to recreate
 /// or merge.
-fn live_stream_head(ctx: &ShardCtx, key: &[u8]) -> Option<(Envelope, u64, StreamMeta)> {
+pub(crate) fn live_stream_head(ctx: &ShardCtx, key: &[u8]) -> Option<(Envelope, u64, StreamMeta)> {
     let (env, del, meta) = stream_head(ctx, key)?;
     if env.is_tombstone() || env.is_expired(now_ms()) {
         return None;
@@ -88,14 +88,14 @@ fn live_stream_head(ctx: &ShardCtx, key: &[u8]) -> Option<(Envelope, u64, Stream
 /// key` when the key is absent or a dead/empty stream, WRONGTYPE when a live
 /// key of another type occupies it. (`key_type` already returns None for a
 /// tombstoned/expired/empty collection, so a dead stream maps to no-such-key.)
-fn no_live_stream_err(ctx: &ShardCtx, key: &[u8]) -> Reply {
+pub(crate) fn no_live_stream_err(ctx: &ShardCtx, key: &[u8]) -> Reply {
     match key_type(ctx, key) {
         None => Reply::err("ERR no such key"),
         Some(_) => Reply::wrongtype(),
     }
 }
 
-fn write_stream_head(ctx: &ShardCtx, key: &[u8], ttl: u64, del: u64, meta: StreamMeta) {
+pub(crate) fn write_stream_head(ctx: &ShardCtx, key: &[u8], ttl: u64, del: u64, meta: StreamMeta) {
     let env = Envelope::head(ctx.hlc.now(), ctx.node_id).with_ttl(ttl);
     write_merged(
         ctx,
@@ -104,7 +104,7 @@ fn write_stream_head(ctx: &ShardCtx, key: &[u8], ttl: u64, del: u64, meta: Strea
     );
 }
 
-fn max_id(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+pub(crate) fn max_id(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
     if a >= b {
         a
     } else {
@@ -156,7 +156,7 @@ fn encode_fields(pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-fn decode_fields(buf: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+pub(crate) fn decode_fields(buf: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     let (count, mut pos) = get_varint(buf)?;
     let mut pairs = Vec::with_capacity(count.min(1024) as usize);
     for _ in 0..count {
@@ -184,7 +184,7 @@ fn decode_fields(buf: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
 // id helpers
 // ---------------------------------------------------------------------------
 
-fn fmt_id(ms: u64, seq: u64) -> Vec<u8> {
+pub(crate) fn fmt_id(ms: u64, seq: u64) -> Vec<u8> {
     format!("{ms}-{seq}").into_bytes()
 }
 
@@ -201,7 +201,7 @@ enum IdSpec {
 
 /// The id after `(ms, seq)`: `seq + 1`, or `(ms + 1, 0)` once `seq` is
 /// exhausted; `None` for the last possible id (Redis `streamIncrID`).
-fn next_id((ms, seq): (u64, u64)) -> Option<(u64, u64)> {
+pub(crate) fn next_id((ms, seq): (u64, u64)) -> Option<(u64, u64)> {
     match seq.checked_add(1) {
         Some(seq) => Some((ms, seq)),
         None => ms.checked_add(1).map(|ms| (ms, 0)),
@@ -222,7 +222,7 @@ fn parse_id_spec(b: &[u8]) -> Option<IdSpec> {
 
 /// Parse an XRANGE bound. `-`/`+` are the open ends; a bare `ms` gets seq 0
 /// as a start bound or `u64::MAX` as an end bound.
-fn parse_range_id(b: &[u8], is_start: bool) -> Option<(u64, u64)> {
+pub(crate) fn parse_range_id(b: &[u8], is_start: bool) -> Option<(u64, u64)> {
     if b == b"-" {
         return Some((0, 0));
     }
@@ -241,7 +241,7 @@ fn parse_range_id(b: &[u8], is_start: bool) -> Option<(u64, u64)> {
 // ---------------------------------------------------------------------------
 
 /// Visible entries in ascending id order: `(ms, seq, payload)`.
-fn collect_entries(ctx: &ShardCtx, key: &[u8], del: u64) -> Vec<(u64, u64, Vec<u8>)> {
+pub(crate) fn collect_entries(ctx: &ShardCtx, key: &[u8], del: u64) -> Vec<(u64, u64, Vec<u8>)> {
     let now = now_ms();
     let mut out = Vec::new();
     scan_prefix_cmd(
@@ -263,7 +263,7 @@ fn collect_entries(ctx: &ShardCtx, key: &[u8], del: u64) -> Vec<(u64, u64, Vec<u
 
 /// The greatest id ever written (including tombstoned entries), for
 /// monotonic-id enforcement and `$`.
-fn stream_last_id(ctx: &ShardCtx, key: &[u8]) -> Option<(u64, u64)> {
+pub(crate) fn stream_last_id(ctx: &ShardCtx, key: &[u8]) -> Option<(u64, u64)> {
     let mut last = None;
     scan_prefix_cmd(
         ctx,
@@ -282,7 +282,11 @@ fn stream_last_id(ctx: &ShardCtx, key: &[u8]) -> Option<(u64, u64)> {
     last
 }
 
-fn effective_last_id(ctx: &ShardCtx, key: &[u8], meta: StreamMeta) -> Option<(u64, u64)> {
+pub(crate) fn effective_last_id(
+    ctx: &ShardCtx,
+    key: &[u8],
+    meta: StreamMeta,
+) -> Option<(u64, u64)> {
     match stream_last_id(ctx, key) {
         Some(scan) => Some(max_id(meta.last_id, scan)),
         None if meta.last_id != (0, 0) => Some(meta.last_id),
@@ -290,7 +294,7 @@ fn effective_last_id(ctx: &ShardCtx, key: &[u8], meta: StreamMeta) -> Option<(u6
     }
 }
 
-fn entry_visible(ctx: &ShardCtx, key: &[u8], ms: u64, seq: u64, del: u64) -> bool {
+pub(crate) fn entry_visible(ctx: &ShardCtx, key: &[u8], ms: u64, seq: u64, del: u64) -> bool {
     let Some(v) = get_raw(ctx, &ikey::stream_entry_key(key, ms, seq)) else {
         return false;
     };
@@ -300,7 +304,7 @@ fn entry_visible(ctx: &ShardCtx, key: &[u8], ms: u64, seq: u64, del: u64) -> boo
     visible(&env, pay, del, now_ms()).is_some()
 }
 
-fn entry_reply(ms: u64, seq: u64, payload: &[u8]) -> Reply {
+pub(crate) fn entry_reply(ms: u64, seq: u64, payload: &[u8]) -> Reply {
     let fields = decode_fields(payload).unwrap_or_default();
     let mut fv = Vec::with_capacity(fields.len() * 2);
     for (f, v) in fields {
@@ -537,27 +541,71 @@ pub async fn xrange(engine: &Arc<Engine>, args: &[Vec<u8>], rev: bool) -> Reply 
         .await
 }
 
+/// Parse a stream BLOCK timeout in milliseconds (`getTimeoutFromObjectOrReply`
+/// with `UNIT_MILLISECONDS`): `0` blocks forever (`None`).
+pub(crate) fn parse_block_ms(b: &[u8]) -> Result<Option<std::time::Duration>, Reply> {
+    let Some(ms) = crate::cmd::parse_i64(b) else {
+        return Err(Reply::err("ERR timeout is not an integer or out of range"));
+    };
+    if ms < 0 {
+        return Err(Reply::err("ERR timeout is negative"));
+    }
+    // Same century cap as the list commands: `Instant + timeout` must not
+    // overflow.
+    let ms = (ms as u64).min(100 * 365 * 86_400 * 1000);
+    Ok((ms != 0).then(|| std::time::Duration::from_millis(ms)))
+}
+
+/// Interval of the blocking stream commands' poll (the list commands use the
+/// same): a blocked reader re-checks its streams this often, which is also
+/// how it notices entries that arrived by replication.
+pub(crate) const BLOCK_POLL_MS: u64 = 50;
+
+/// Where one XREAD stream starts: after an id, or only its last entry (`+`).
+#[derive(Clone, Copy)]
+enum ReadFrom {
+    After((u64, u64)),
+    Last,
+}
+
 pub async fn xread(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     // XREAD [COUNT n] [BLOCK ms] STREAMS key [key ...] id [id ...]
     let mut i = 1;
     let mut count: Option<usize> = None;
+    let mut block: Option<Option<std::time::Duration>> = None;
     let mut streams_at: Option<usize> = None;
     while i < args.len() {
-        if eq_ignore_case(&args[i], "COUNT") {
-            match args.get(i + 1).and_then(|b| parse_u64(b)) {
-                Some(n) => count = Some(n as usize),
+        let moreargs = i + 1 < args.len();
+        if eq_ignore_case(&args[i], "COUNT") && moreargs {
+            match crate::cmd::parse_i64(&args[i + 1]) {
+                // Redis: a negative COUNT means no limit, like 0.
+                Some(n) => count = (n > 0).then_some(n as usize),
                 None => return Reply::not_int(),
             }
             i += 2;
-        } else if eq_ignore_case(&args[i], "BLOCK") {
-            // Non-blocking engine: accept and ignore the timeout.
-            if args.get(i + 1).and_then(|b| parse_u64(b)).is_none() {
-                return Reply::not_int();
+        } else if eq_ignore_case(&args[i], "BLOCK") && moreargs {
+            if crate::store::suspend_forbidden() {
+                return Reply::err(format!(
+                    "ERR {} command is not allowed with BLOCK option from scripts",
+                    String::from_utf8_lossy(&args[0])
+                ));
+            }
+            match parse_block_ms(&args[i + 1]) {
+                Ok(t) => block = Some(t),
+                Err(r) => return r,
             }
             i += 2;
-        } else if eq_ignore_case(&args[i], "STREAMS") {
+        } else if eq_ignore_case(&args[i], "STREAMS") && moreargs {
             streams_at = Some(i + 1);
             break;
+        } else if eq_ignore_case(&args[i], "GROUP") {
+            return Reply::err(
+                "ERR The GROUP option is only supported by XREADGROUP. You called XREAD instead.",
+            );
+        } else if eq_ignore_case(&args[i], "NOACK") {
+            return Reply::err(
+                "ERR The NOACK option is only supported by XREADGROUP. You called XREAD instead.",
+            );
         } else {
             return Reply::syntax();
         }
@@ -568,7 +616,7 @@ pub async fn xread(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     let tail = &args[streams_at..];
     if tail.is_empty() || !tail.len().is_multiple_of(2) {
         return Reply::err(
-            "ERR Unbalanced XREAD list of streams: for each stream key an ID or '$' must be specified.",
+            "ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified.",
         );
     }
     let n = tail.len() / 2;
@@ -576,54 +624,141 @@ pub async fn xread(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
     let ids = tail[n..].to_vec();
     // Every ID is validated before any stream is read, as Redis does.
     for id in &ids {
-        if id != b"$" && parse_range_id(id, true).is_none() {
+        if id == b">" {
+            return Reply::err(
+                "ERR The > ID can be specified only when calling XREADGROUP using the GROUP \
+                 <group> <consumer> option.",
+            );
+        }
+        if id != b"$" && id != b"+" && parse_range_id(id, true).is_none() {
             return Reply::err("ERR Invalid stream ID specified as stream command argument");
         }
     }
 
-    let mut out = Vec::new();
-    for (key, id_arg) in keys.into_iter().zip(ids) {
-        engine.ensure_local(&key).await;
-        let k = key.clone();
-        let entries = engine
-            .store
-            .run_key(&key, move |ctx| {
-                let Ok(del) = check_type(ctx, &k, head::CTYPE_STREAM) else {
-                    return Err(());
-                };
-                // `$` = only entries newer than the current last id.
-                let from = if id_arg == b"$" {
-                    stream_last_id(ctx, &k).unwrap_or((0, 0))
-                } else {
-                    match parse_range_id(&id_arg, true) {
-                        Some(f) => f,
-                        None => return Ok(Vec::new()),
+    // Resolve `$` once: a blocked reader waits for entries newer than the
+    // last id at the time of the call, not at each poll.
+    let mut from = Vec::with_capacity(n);
+    for (key, id_arg) in keys.iter().zip(&ids) {
+        from.push(if id_arg == b"$" {
+            engine.ensure_local(key).await;
+            let k = key.clone();
+            let last = engine
+                .store
+                .run_key(key, move |ctx| {
+                    match check_type(ctx, &k, head::CTYPE_STREAM) {
+                        Err(()) => Err(()),
+                        Ok(_) => Ok(stream_head(ctx, &k)
+                            .and_then(|(_, _, meta)| effective_last_id(ctx, &k, meta))
+                            .unwrap_or((0, 0))),
                     }
-                };
-                let mut es: Vec<Reply> = collect_entries(ctx, &k, del)
-                    .into_iter()
-                    .filter(|(ms, seq, _)| (*ms, *seq) > from)
-                    .map(|(ms, seq, pay)| entry_reply(ms, seq, &pay))
-                    .collect();
-                if let Some(c) = count {
-                    es.truncate(c);
-                }
-                Ok(es)
-            })
-            .await;
-        match entries {
-            Err(()) => return Reply::wrongtype(),
-            Ok(es) if !es.is_empty() => {
-                out.push(Reply::Array(vec![Reply::Bulk(key), Reply::Array(es)]));
+                })
+                .await;
+            match last {
+                Ok(l) => ReadFrom::After(l),
+                Err(()) => return Reply::wrongtype(),
             }
-            Ok(_) => {}
+        } else if id_arg == b"+" {
+            ReadFrom::Last
+        } else {
+            ReadFrom::After(parse_range_id(id_arg, true).unwrap_or((0, 0)))
+        });
+    }
+
+    let deadline = block.flatten().map(|d| std::time::Instant::now() + d);
+    loop {
+        let mut out = Vec::new();
+        for (key, start) in keys.iter().zip(&from) {
+            engine.ensure_local(key).await;
+            let (k, start) = (key.clone(), *start);
+            let entries = engine
+                .store
+                .run_key(key, move |ctx| {
+                    let Ok(del) = check_type(ctx, &k, head::CTYPE_STREAM) else {
+                        return Err(());
+                    };
+                    let es: Vec<Reply> = match start {
+                        ReadFrom::Last => collect_entries(ctx, &k, del)
+                            .pop()
+                            .into_iter()
+                            .map(|(ms, seq, pay)| entry_reply(ms, seq, &pay))
+                            .collect(),
+                        ReadFrom::After(after) => {
+                            entries_after(ctx, &k, del, after, count.unwrap_or(usize::MAX))
+                                .into_iter()
+                                .map(|(ms, seq, pay)| entry_reply(ms, seq, &pay))
+                                .collect()
+                        }
+                    };
+                    Ok(es)
+                })
+                .await;
+            match entries {
+                Err(()) => return Reply::wrongtype(),
+                Ok(es) if !es.is_empty() => {
+                    out.push((Reply::Bulk(key.clone()), Reply::Array(es)));
+                }
+                Ok(_) => {}
+            }
         }
+        if !out.is_empty() {
+            return Reply::PairMap(out);
+        }
+        // No BLOCK, a storage fault, or the timeout: reply as Redis does.
+        if block.is_none()
+            || crate::store::fault::command_failed()
+            || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            return Reply::NullArray;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(BLOCK_POLL_MS)).await;
     }
-    if out.is_empty() {
-        Reply::NullArray
-    } else {
-        Reply::Array(out)
+}
+
+/// Up to `count` visible entries with ids strictly greater than `after`, in
+/// id order. Seeks to the first candidate instead of scanning the stream.
+pub(crate) fn entries_after(
+    ctx: &ShardCtx,
+    key: &[u8],
+    del: u64,
+    after: (u64, u64),
+    count: usize,
+) -> Vec<(u64, u64, Vec<u8>)> {
+    let mut out = Vec::new();
+    let Some((ms, seq)) = next_id(after) else {
+        return out;
+    };
+    if count == 0 {
+        return out;
     }
+    let now = now_ms();
+    crate::store::scan_from_cmd(
+        ctx,
+        &ikey::stream_entry_key(key, ms, seq),
+        &ikey::collection_prefix(Tag::StreamEntry, key),
+        |k, v| {
+            if let (Some(p), Some((env, pay))) = (ikey::parse(k), Envelope::decode(v)) {
+                if p.suffix.len() == 16 && visible(&env, pay, del, now).is_some() {
+                    let ms = u64::from_be_bytes(p.suffix[..8].try_into().unwrap());
+                    let seq = u64::from_be_bytes(p.suffix[8..16].try_into().unwrap());
+                    out.push((ms, seq, pay.to_vec()));
+                }
+            }
+            out.len() < count
+        },
+    );
+    out
+}
+
+/// The payload of the visible entry `id`, if there is one.
+pub(crate) fn entry_payload(
+    ctx: &ShardCtx,
+    key: &[u8],
+    del: u64,
+    id: (u64, u64),
+) -> Option<Vec<u8>> {
+    let v = get_raw(ctx, &ikey::stream_entry_key(key, id.0, id.1))?;
+    let (env, pay) = Envelope::decode(&v)?;
+    visible(&env, pay, del, now_ms()).map(<[u8]>::to_vec)
 }
 
 pub async fn xdel(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
@@ -762,60 +897,10 @@ pub async fn xsetid(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
         .await
 }
 
+/// `XINFO STREAM|GROUPS|CONSUMERS|HELP` — consumer-group aware, so it lives
+/// with the consumer groups (`cmd::xgroup`).
 pub async fn xinfo(engine: &Arc<Engine>, args: &[Vec<u8>]) -> Reply {
-    if args.len() < 2 {
-        return Reply::wrong_args("xinfo");
-    }
-    if !eq_ignore_case(&args[1], "STREAM") {
-        if eq_ignore_case(&args[1], "HELP") {
-            return Reply::Array(vec![
-                Reply::bulk_str("XINFO STREAM <key>"),
-                Reply::bulk_str("XINFO HELP"),
-            ]);
-        }
-        return Reply::err("ERR unknown subcommand");
-    }
-    if args.len() != 3 {
-        return Reply::wrong_args("xinfo stream");
-    }
-    let key = args[2].clone();
-    engine.ensure_local(&key).await;
-    engine
-        .store
-        .run_key(&args[2], move |ctx| {
-            let Some((_head_env, del, meta)) = live_stream_head(ctx, &key) else {
-                return no_live_stream_err(ctx, &key);
-            };
-            let entries = collect_entries(ctx, &key, del);
-            let last_id = effective_last_id(ctx, &key, meta).unwrap_or((0, 0));
-            let first = entries
-                .first()
-                .map_or(Reply::Null, |(ms, seq, pay)| entry_reply(*ms, *seq, pay));
-            let last = entries
-                .last()
-                .map_or(Reply::Null, |(ms, seq, pay)| entry_reply(*ms, *seq, pay));
-            Reply::Array(vec![
-                Reply::bulk_str("length"),
-                Reply::Int(entries.len() as i64),
-                Reply::bulk_str("radix-tree-keys"),
-                Reply::Int(1),
-                Reply::bulk_str("radix-tree-nodes"),
-                Reply::Int(2),
-                Reply::bulk_str("last-generated-id"),
-                Reply::Bulk(fmt_id(last_id.0, last_id.1)),
-                Reply::bulk_str("max-deleted-entry-id"),
-                Reply::Bulk(fmt_id(meta.max_deleted_id.0, meta.max_deleted_id.1)),
-                Reply::bulk_str("entries-added"),
-                Reply::Int(meta.entries_added as i64),
-                Reply::bulk_str("groups"),
-                Reply::Int(0),
-                Reply::bulk_str("first-entry"),
-                first,
-                Reply::bulk_str("last-entry"),
-                last,
-            ])
-        })
-        .await
+    crate::cmd::xgroup::xinfo(engine, args).await
 }
 
 #[cfg(test)]

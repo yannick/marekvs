@@ -22,7 +22,9 @@ use marekvs_core::envelope::Envelope;
 use marekvs_core::ikey::{self, Pid};
 use marekvs_core::NodeId;
 use marekvs_engine::store::{self, disk_min_avail_bytes, disk_water_marks, Store};
-use marekvs_engine::{BudgetErr, BudgetGrant, BudgetPeer, Engine, ReadThrough};
+use marekvs_engine::{
+    BudgetErr, BudgetGrant, BudgetPeer, Engine, ForwardErr, GroupRouter, ReadThrough,
+};
 use marekvs_proto::{BudgetErrKind, BudgetGrantWire, BudgetTokenId, PeerMsg, ReplBatch, ReplOp};
 use mesh::Mesh;
 use parking_lot::Mutex;
@@ -835,6 +837,10 @@ pub struct ReplEngine {
     /// In-flight fetch/check requests.
     pending: Mutex<HashMap<u64, oneshot::Sender<PeerMsg>>>,
     next_req: AtomicU64,
+    /// Every cluster member has been seen announcing
+    /// `features::STREAM_GROUPS` (see [`GroupRouter::writable`]). Sticky: a
+    /// member that later becomes unreachable was already upgraded.
+    groups_proven: std::sync::atomic::AtomicBool,
     /// Per-peer flow state into OUR ring (cursor + unacked send window;
     /// reset by ResumeFrom).
     flows: Mutex<HashMap<NodeId, PeerFlow>>,
@@ -1090,6 +1096,7 @@ impl ReplEngine {
             interest: Mutex::new(Interest::new(interest_max_entries())),
             leases: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            groups_proven: std::sync::atomic::AtomicBool::new(false),
             next_req: AtomicU64::new(1),
             flows: Mutex::new(HashMap::new()),
             last_ring_gap: Mutex::new(None),
@@ -1240,6 +1247,8 @@ impl ReplEngine {
         //     always run at or ahead of ring-local seqs, so ordering never
         //     inverts for resuming cursors.
         engine.set_budget_peer(repl.clone());
+        // 8c. Consumer-group commands run on the stream's primary home.
+        engine.set_group_router(repl.clone());
         {
             let ring = ring.clone();
             let self_node = store.node_id;
@@ -3170,10 +3179,27 @@ impl ReplEngine {
             | PeerMsg::FetchCollectionResp { id, .. }
             | PeerMsg::CheckResp { id, .. }
             | PeerMsg::BudgetReserveResp { id, .. }
-            | PeerMsg::BudgetCloseResp { id, .. } => {
+            | PeerMsg::BudgetCloseResp { id, .. }
+            | PeerMsg::StreamGroupResp { id, .. } => {
                 if let Some(tx) = self.pending.lock().remove(&id) {
                     let _ = tx.send(msg);
                 }
+            }
+            PeerMsg::StreamGroupCmd { id, args } => {
+                // Off the incoming loop: one slow command must not hold up
+                // every other message from every peer.
+                let me = self.clone();
+                tokio::spawn(async move {
+                    let reply =
+                        marekvs_engine::cmd::xgroup::serve_forwarded(&me.engine, args).await;
+                    me.mesh.send_ctl(
+                        peer,
+                        PeerMsg::StreamGroupResp {
+                            id,
+                            reply: reply.encode_wire(),
+                        },
+                    );
+                });
             }
             PeerMsg::BudgetReserve {
                 id,
@@ -4115,6 +4141,85 @@ impl BudgetPeer for ReplEngine {
     fn owners_for(&self, key: &[u8]) -> Vec<u16> {
         let pid = marekvs_core::pid_of(key);
         self.cluster.view().owners(pid, self.cluster.replicas_n)
+    }
+}
+
+/// How long a node waits for the stream owner to answer a forwarded
+/// consumer-group command before telling the client to retry.
+const GROUP_FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn announces_stream_groups(features: Option<u32>) -> bool {
+    features.is_some_and(|f| f & marekvs_proto::features::STREAM_GROUPS != 0)
+}
+
+impl GroupRouter for ReplEngine {
+    /// The partition's primary home `H1`, when that is another node that is
+    /// connected and serves forwarded group commands. `None` (run locally)
+    /// when this node is `H1`, or `H1` cannot take the command — then this
+    /// node's replica answers, and concurrent consumers elsewhere may be
+    /// handed the same new entries until the records converge.
+    fn route(&self, key: &[u8]) -> Option<u16> {
+        let h1 = self.cluster.h1(marekvs_core::pid_of(key))?;
+        if h1 == self.store.node_id || !announces_stream_groups(self.mesh.peer_features(h1)) {
+            return None;
+        }
+        Some(h1)
+    }
+
+    /// No connected member may lack the feature, and every member of the
+    /// view must have announced it at least once. The second half is sticky
+    /// so a partition does not switch consumer groups off; the first half
+    /// catches an un-upgraded node joining (or a node rolled back).
+    fn writable(&self) -> bool {
+        let view = self.cluster.view();
+        let connected: HashSet<NodeId> = self.mesh.connected_peers().into_iter().collect();
+        let others = view.members.iter().filter(|m| m.node != self.store.node_id);
+        let mut all_announced = true;
+        for m in others {
+            let announced = announces_stream_groups(self.mesh.peer_features(m.node));
+            if connected.contains(&m.node) && !announced {
+                return false;
+            }
+            all_announced &= connected.contains(&m.node) && announced;
+        }
+        if all_announced {
+            self.groups_proven.store(true, Ordering::Relaxed);
+            return true;
+        }
+        self.groups_proven.load(Ordering::Relaxed)
+    }
+
+    fn forward<'a>(
+        &'a self,
+        node: u16,
+        args: Vec<Vec<u8>>,
+    ) -> Pin<Box<dyn Future<Output = Result<marekvs_engine::reply::Reply, ForwardErr>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let id = self.req_id();
+            let (tx, rx) = oneshot::channel();
+            self.pending.lock().insert(id, tx);
+            if !self
+                .mesh
+                .send_ctl(node, PeerMsg::StreamGroupCmd { id, args })
+            {
+                self.pending.lock().remove(&id);
+                return Err(ForwardErr::Unreachable);
+            }
+            match tokio::time::timeout(GROUP_FORWARD_TIMEOUT, rx).await {
+                Ok(Ok(PeerMsg::StreamGroupResp { reply, .. })) => Ok(
+                    marekvs_engine::reply::Reply::decode_wire(&reply).unwrap_or_else(|| {
+                        marekvs_engine::reply::Reply::err(
+                            "ERR malformed reply from the stream's consumer-group owner",
+                        )
+                    }),
+                ),
+                _ => {
+                    self.pending.lock().remove(&id);
+                    Err(ForwardErr::Timeout)
+                }
+            }
+        })
     }
 }
 

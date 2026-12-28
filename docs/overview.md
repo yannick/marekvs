@@ -23,7 +23,8 @@ during network partitions and provides eventual consistency.
 - **Distributed budgets:** reserve capacity from any node with escrow accounting
   that prevents overspending during partitions and crashes.
 - **Redis protocol support:** RESP2 and RESP3 on port `6379`, with strings,
-  hashes, sets, sorted sets, lists, streams, pub/sub, and HyperLogLog.
+  hashes, sets, sorted sets, lists, streams with consumer groups, pub/sub, and
+  HyperLogLog.
 - **Convergent replication:** deterministic merge rules reconcile concurrent
   writes according to each data type’s semantics.
 - **Demand-driven replication:** a node that reads a remote key caches it and

@@ -93,7 +93,13 @@ pub mod features {
     /// but only for a peer announcing this bit; an older peer would drop the
     /// connection on the unknown variant.
     pub const FRAGMENT: u32 = 1 << 3;
-    pub const ALL: u32 = COUNTER_FIELD | COLD_PROOF | SEED_SYNC | FRAGMENT;
+    /// The peer understands stream consumer-group records (`Tag::StreamGroup`,
+    /// merged by `marekvs_core::streamgroup::merge_stream_group`) and serves
+    /// forwarded consumer-group commands ([`PeerMsg::StreamGroupCmd`]). An
+    /// older peer would merge those records as plain LWW and diverge, so no
+    /// node writes one until every member of the view announces this bit.
+    pub const STREAM_GROUPS: u32 = 1 << 4;
+    pub const ALL: u32 = COUNTER_FIELD | COLD_PROOF | SEED_SYNC | FRAGMENT | STREAM_GROUPS;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -339,6 +345,20 @@ pub enum PeerMsg {
     /// keyed by the cluster secret and bound to the sender's role.
     AuthProof {
         mac: [u8; 32],
+    },
+    // APPEND ONLY. Send only to a peer that advertises features::STREAM_GROUPS.
+    /// Run one consumer-group command (`XREADGROUP`, `XACK`, `XGROUP` …) on
+    /// the receiver, which is the primary home of the stream's partition:
+    /// the per-stream serialization point that keeps concurrent consumers on
+    /// different nodes from being handed the same new entries.
+    StreamGroupCmd {
+        id: u64,
+        args: Vec<Vec<u8>>,
+    },
+    /// The reply, encoded with `marekvs_engine::reply::Reply::encode_wire`.
+    StreamGroupResp {
+        id: u64,
+        reply: Vec<u8>,
     },
 }
 
@@ -629,6 +649,25 @@ mod tests {
     }
 
     #[test]
+    fn stream_group_forwarding_roundtrips() {
+        for msg in [
+            PeerMsg::StreamGroupCmd {
+                id: 11,
+                args: vec![b"".to_vec(), b"XACK".to_vec(), b"s".to_vec(), b"g".to_vec()],
+            },
+            PeerMsg::StreamGroupResp {
+                id: 11,
+                reply: vec![3, 0, 0, 0, 0, 0, 0, 0, 1],
+            },
+        ] {
+            let frame = encode(&msg).unwrap();
+            let (decoded, consumed) = decode(&frame).unwrap().unwrap();
+            assert_eq!(consumed, frame.len());
+            assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
     fn budget_roundtrips() {
         for msg in [
             PeerMsg::BudgetReserve {
@@ -731,7 +770,8 @@ mod proto_tests {
             features::COUNTER_FIELD
                 | features::COLD_PROOF
                 | features::SEED_SYNC
-                | features::FRAGMENT,
+                | features::FRAGMENT
+                | features::STREAM_GROUPS,
             "a capability bit was added to ALL — confirm the code that honours \
              it landed in the same change"
         );

@@ -89,10 +89,9 @@ implicit (design-promised but absent, or stub/no-op in code).
 - [ ] **ORSWOT-lite add-wins races** "believed acceptable" but unproven
       (risky assumption 3, `design/00:136`); >255-way concurrent remove
       history can resurrect a stale add (`design/02:144`).
-- [ ] **Stream consumer-group state is LWW by design and the commands are
-      absent**: XGROUP/XREADGROUP/XACK/XPENDING/XCLAIM not in dispatch
-      (`crates/marekvs-engine/src/cmd/mod.rs:180-186` has only raw entry
-      ops; `crates/marekvs-engine/src/cmd/stream.rs:7`).
+- [x] **Stream consumer groups**: implemented (`cmd/xgroup.rs`, records and
+      merges in `marekvs-core/src/streamgroup.rs`, docs/data-model.md
+      §Consumer groups); commands run on the stream's primary home.
 
 ## Redis compat (stubs / explicit unsupported)
 

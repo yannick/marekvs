@@ -1218,6 +1218,13 @@ pub fn forbid_suspend() -> NoSuspend {
     NoSuspend(())
 }
 
+/// Whether this thread is inside a [`forbid_suspend`] scope (a Lua script
+/// driving a command handler). Handlers that would otherwise await the
+/// network or a timer use this to stay synchronous.
+pub fn suspend_forbidden() -> bool {
+    NO_SUSPEND.with(|n| n.get() > 0)
+}
+
 /// Run `f` with the current thread's ShardCtx if this thread is the shard
 /// that owns `shard_idx`.
 pub fn with_inline_ctx<T>(shard_idx: usize, f: impl FnOnce(&ShardCtx) -> T) -> Option<T> {
@@ -1565,7 +1572,7 @@ pub fn write_merged_batch(ctx: &ShardCtx, items: &[(Vec<u8>, Vec<u8>)]) -> usize
             let winner = match local {
                 None => &incoming[..],
                 Some(local) => {
-                    outcome = merge_values(local, incoming);
+                    outcome = merge_for_key(ikey, local, incoming);
                     if matches!(outcome, MergeOutcome::KeepLocal) {
                         return Ok(false);
                     }
@@ -1681,16 +1688,10 @@ fn merge_put(
             true
         }
         Some(local) => {
-            // Budget elements (tag 'b') have their own merges — slot
-            // pointwise-max, token rank lattice — routed by the element kind
-            // byte; heads (which carry no element suffix) stay on the
-            // ordinary LWW path in merge_values (design/13).
-            let outcome = match ikey::parse(ikey) {
-                Some(p) if p.tag == Tag::Budget as u8 && !p.suffix.is_empty() => {
-                    marekvs_core::budget::merge_budget(p.suffix[0], local, incoming)
-                }
-                _ => merge_values(local, incoming),
-            };
+            // Budget elements (tag 'b') and consumer-group records (tag 'g')
+            // have their own merges, routed by the element kind byte; heads
+            // stay on the ordinary LWW path (see merge_for_key).
+            let outcome = merge_for_key(ikey, local, incoming);
             match &outcome {
                 MergeOutcome::KeepLocal => false,
                 _ => {
@@ -1701,6 +1702,22 @@ fn merge_put(
             }
         }
     })
+}
+
+/// The merge for one stored record, chosen by its internal key: budget
+/// elements (tag `b`) and stream consumer-group records (tag `g`) have their
+/// own merges, routed by the element kind byte; everything else — heads
+/// included, which carry no element suffix — goes through [`merge_values`].
+pub fn merge_for_key(ikey: &[u8], local: &[u8], incoming: &[u8]) -> MergeOutcome {
+    match ikey::parse(ikey) {
+        Some(p) if p.tag == Tag::Budget as u8 && !p.suffix.is_empty() => {
+            marekvs_core::budget::merge_budget(p.suffix[0], local, incoming)
+        }
+        Some(p) if p.tag == Tag::StreamGroup as u8 && !p.suffix.is_empty() => {
+            marekvs_core::streamgroup::merge_stream_group(p.suffix[0], local, incoming)
+        }
+        _ => merge_values(local, incoming),
+    }
 }
 
 /// Collection head lookup: (envelope, ctype, del_hlc).
@@ -1920,7 +1937,10 @@ fn existence(ctype: u8) -> Existence {
         head::CTYPE_HASH => Tag::HashField,
         head::CTYPE_SET => Tag::SetMember,
         head::CTYPE_ZSET => Tag::ZsetMember,
-        head::CTYPE_STREAM => Tag::StreamEntry,
+        // A stream exists while its head is live, as in Redis: emptying it
+        // (XDEL/XTRIM) or creating it with XGROUP CREATE MKSTREAM leaves an
+        // existing, empty stream that still carries its consumer groups.
+        head::CTYPE_STREAM => return Existence::Head,
         head::CTYPE_HLL => Tag::HllRegister,
         head::CTYPE_LIST => Tag::ListElem,
         // A live JSON doc always has a visible root record (design/16).

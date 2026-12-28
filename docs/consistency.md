@@ -166,6 +166,27 @@ only after synchronization does the node regain normal push eligibility.
 Interest replicas cannot resurrect by construction: they never push AE, and
 lease-gated reads revalidate against homes.
 
+Consumer groups follow the same lifecycle: an acknowledged pending entry, a
+deleted consumer and a destroyed group are tombstones, purged after
+`gc_grace`. A replica back after a longer absence could otherwise re-deliver an
+old pending entry as unacknowledged, which is the at-least-once direction.
+
+## Consumer groups
+
+Group state converges like every other record, but one property is not a
+merge property: two consumers must not both receive a new entry. A merge can
+only decide afterwards which of two deliveries owns the entry. marekvs avoids
+the double delivery instead of repairing it: every consumer-group command runs
+on the stream partition's primary home, which serializes the stream's
+deliveries in one shard job per command
+([details](../data-model/#where-group-commands-run)). The guarantee therefore
+holds exactly while the nodes agree on that home and can reach it; a node cut
+off from it serves group commands from its own replica (AP), and a membership
+change can briefly give a stream two homes. Delivery across nodes is
+at-least-once, never at-most-once: the records always converge to one owner
+per pending entry and the furthest cursor, and no entry is dropped from the
+pending list except by an acknowledgement or `DELCONSUMER`.
+
 ## TTL convergence
 
 <a name="ttl-convergence"></a>
@@ -356,6 +377,8 @@ config).
 | script time limit | 20 ms | env `MAREKVS_SCRIPT_TIME_LIMIT_MS` | runtime via `CONFIG SET lua-time-limit` (alias `busy-reply-threshold`); applies from the next EVAL |
 | Lua allocator limit | 16 MiB | const (marekvs-engine) | per script VM |
 | blocking-list poll | 50 ms | const (marekvs-engine `POLL_MS`) | BLPOP/BRPOP wakeup granularity |
+| blocking-stream poll | 50 ms | const (marekvs-engine `BLOCK_POLL_MS`) | XREAD / XREADGROUP wakeup granularity |
+| consumer-group forward timeout | 2 s | const (marekvs-repl `GROUP_FORWARD_TIMEOUT`) | a forwarded group command with no answer replies `TRYAGAIN` |
 | ondaDB sync_mode | Interval, 128 ms | ondadb default | durability window per node |
 | log level | `info,chitchat=warn` | env `RUST_LOG` | runtime via `CONFIG SET loglevel`; Redis levels map to tracing, any other value is a raw filter spec |
 

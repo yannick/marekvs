@@ -613,6 +613,137 @@ const XINFO_ARGS: &[Arg] = &[
     },
 ];
 
+const XGROUP_ARGS: &[Arg] = &[
+    arg("subcommand", "string"),
+    Arg {
+        optional: true,
+        ..A_KEY
+    },
+    Arg {
+        optional: true,
+        ..arg("group", "string")
+    },
+];
+
+const XREADGROUP_ARGS: &[Arg] = &[
+    Arg {
+        token: Some("GROUP"),
+        args: &[arg("group", "string"), arg("consumer", "string")],
+        ..arg("group-block", "block")
+    },
+    Arg {
+        token: Some("COUNT"),
+        optional: true,
+        ..arg("count", "integer")
+    },
+    Arg {
+        token: Some("BLOCK"),
+        optional: true,
+        ..arg("milliseconds", "integer")
+    },
+    Arg {
+        token: Some("NOACK"),
+        optional: true,
+        ..arg("noack", "pure-token")
+    },
+    Arg {
+        token: Some("STREAMS"),
+        args: &[
+            Arg {
+                multiple: true,
+                ..A_KEY
+            },
+            Arg {
+                multiple: true,
+                ..arg("id", "string")
+            },
+        ],
+        ..arg("streams", "block")
+    },
+];
+
+const XPENDING_ARGS: &[Arg] = &[
+    A_KEY,
+    arg("group", "string"),
+    Arg {
+        optional: true,
+        args: &[
+            Arg {
+                token: Some("IDLE"),
+                optional: true,
+                ..arg("min-idle-time", "integer")
+            },
+            arg("start", "string"),
+            arg("end", "string"),
+            arg("count", "integer"),
+            Arg {
+                optional: true,
+                ..arg("consumer", "string")
+            },
+        ],
+        ..arg("filters", "block")
+    },
+];
+
+const XCLAIM_ARGS: &[Arg] = &[
+    A_KEY,
+    arg("group", "string"),
+    arg("consumer", "string"),
+    arg("min-idle-time", "string"),
+    Arg {
+        multiple: true,
+        ..arg("id", "string")
+    },
+    Arg {
+        token: Some("IDLE"),
+        optional: true,
+        ..arg("ms", "integer")
+    },
+    Arg {
+        token: Some("TIME"),
+        optional: true,
+        ..arg("unix-time-milliseconds", "unix-time")
+    },
+    Arg {
+        token: Some("RETRYCOUNT"),
+        optional: true,
+        ..arg("count", "integer")
+    },
+    Arg {
+        token: Some("FORCE"),
+        optional: true,
+        ..arg("force", "pure-token")
+    },
+    Arg {
+        token: Some("JUSTID"),
+        optional: true,
+        ..arg("justid", "pure-token")
+    },
+    Arg {
+        token: Some("LASTID"),
+        optional: true,
+        ..arg("lastid", "string")
+    },
+];
+
+const XAUTOCLAIM_ARGS: &[Arg] = &[
+    A_KEY,
+    arg("group", "string"),
+    arg("consumer", "string"),
+    arg("min-idle-time", "string"),
+    arg("start", "string"),
+    Arg {
+        token: Some("COUNT"),
+        optional: true,
+        ..arg("count", "integer")
+    },
+    Arg {
+        token: Some("JUSTID"),
+        optional: true,
+        ..arg("justid", "pure-token")
+    },
+];
+
 #[rustfmt::skip]
 static TABLE: &[CommandDoc] = &[
     // --- connection / server ---
@@ -942,7 +1073,14 @@ static TABLE: &[CommandDoc] = &[
     with_complexity(with_args(cmd("xtrim", -4, &["write"], 1, 1, 1, "Deletes messages from the beginning of a stream.", "5.0.0", "stream"),
         &[A_KEY, arg("strategy", "oneof"), arg("threshold", "string")]), "O(N)"),
     with_args(cmd("xsetid", -3, CWF, 1, 1, 1, "Sets a stream's last-generated id metadata.", "5.0.0", "stream"), XSETID_ARGS),
-    with_args(cmd("xinfo", -2, CRO, 0, 0, 0, "Returns stream introspection information.", "5.0.0", "stream"), XINFO_ARGS),
+    with_args(cmd("xinfo", -2, CROM, 0, 0, 0, "Returns information about a stream, its consumer groups, or a group's consumers.", "5.0.0", "stream"), XINFO_ARGS),
+    with_args(cmd("xgroup", -2, CWM, 0, 0, 0, "A container for consumer groups commands: CREATE, SETID, DESTROY, CREATECONSUMER, DELCONSUMER, HELP.", "5.0.0", "stream"), XGROUP_ARGS),
+    with_complexity(with_args(cmd("xreadgroup", -7, CBM, 0, 0, 0, "Returns new or historical messages from a stream for a consumer in a group. Blocks until a message is available otherwise.", "5.0.0", "stream"), XREADGROUP_ARGS), "For each stream mentioned: O(M) with M being the number of elements returned."),
+    with_complexity(with_args(cmd("xack", -4, &["write", "fast"], 1, 1, 1, "Returns the number of messages that were successfully acknowledged by the consumer group member of a stream.", "5.0.0", "stream"),
+        &[A_KEY, arg("group", "string"), Arg { multiple: true, ..arg("id", "string") }]), "O(1) for each message ID processed."),
+    with_complexity(with_args(cmd("xpending", -3, CRO, 1, 1, 1, "Returns the information and entries from a stream consumer group's pending entries list.", "5.0.0", "stream"), XPENDING_ARGS), "O(N) with N the number of elements returned"),
+    with_complexity(with_args(cmd("xclaim", -6, &["write", "fast"], 1, 1, 1, "Changes, or acquires, ownership of a message in a consumer group, as if the message was delivered a consumer group member.", "5.0.0", "stream"), XCLAIM_ARGS), "O(log N) with N being the number of messages in the PEL of the consumer group."),
+    with_complexity(with_args(cmd("xautoclaim", -6, &["write", "fast"], 1, 1, 1, "Changes, or acquires, ownership of messages in a consumer group, as if the messages were delivered to as consumer group member.", "6.2.0", "stream"), XAUTOCLAIM_ARGS), "O(1) if COUNT is small."),
 
     // --- pub/sub ---
     with_args(cmd("subscribe", -2, &["pubsub", "loading", "stale", "fast"], 0, 0, 0, "Listens for messages published to channels.", "2.0.0", "pubsub"),
@@ -1223,6 +1361,10 @@ fn movable_keys<'a>(d: &CommandDoc, argv: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
         "zunionstore" | "zinterstore" | "zdiffstore" => (2, Some(1)),
         "blmpop" | "bzmpop" | "eval" | "evalsha" => (2, None),
         "xread" => return xread_keys(argv),
+        "xreadgroup" => return xread_keys(argv),
+        // Container commands: the key is the second argument after the
+        // subcommand (`XGROUP CREATE key ...`, `XINFO STREAM key`).
+        "xgroup" | "xinfo" => return argv.get(2).map(|k| vec![k.as_slice()]).unwrap_or_default(),
         _ => return Vec::new(),
     };
     let mut keys: Vec<&[u8]> = dest
@@ -1244,15 +1386,20 @@ fn movable_keys<'a>(d: &CommandDoc, argv: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
     keys
 }
 
-/// XREAD [COUNT n] [BLOCK ms] STREAMS key... id...: the first half of what
-/// follows STREAMS. Options are walked exactly like the command does, so a
-/// stream that happens to be named "STREAMS" is not mistaken for the keyword.
+/// XREAD [COUNT n] [BLOCK ms] STREAMS key... id... (and XREADGROUP, which adds
+/// `GROUP g c` and `NOACK`): the first half of what follows STREAMS. Options
+/// are walked exactly like the command does, so a stream that happens to be
+/// named "STREAMS" is not mistaken for the keyword.
 fn xread_keys(argv: &[Vec<u8>]) -> Vec<&[u8]> {
     let mut i = 1;
     while i < argv.len() {
         let a = &argv[i];
         if a.eq_ignore_ascii_case(b"COUNT") || a.eq_ignore_ascii_case(b"BLOCK") {
             i += 2;
+        } else if a.eq_ignore_ascii_case(b"GROUP") {
+            i += 3;
+        } else if a.eq_ignore_ascii_case(b"NOACK") {
+            i += 1;
         } else if a.eq_ignore_ascii_case(b"STREAMS") {
             let tail = &argv[i + 1..];
             return tail[..tail.len() / 2].iter().map(Vec::as_slice).collect();
@@ -1388,6 +1535,12 @@ mod tests {
             "blmpop",
             "xsetid",
             "xinfo",
+            "xgroup",
+            "xreadgroup",
+            "xack",
+            "xpending",
+            "xclaim",
+            "xautoclaim",
             "bg.create",
             "bg.topup",
             "bg.reserve",

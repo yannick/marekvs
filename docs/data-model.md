@@ -51,6 +51,7 @@ zset score idx  [pid:u16] [b'Z'] [klen] [userkey] [score_be:u64] [member]
 list element    [pid:u16] [b'q'] [klen] [userkey] [pos:u64]
 hll register    [pid:u16] [b'H'] [klen] [userkey] [bucket:u16]
 stream entry    [pid:u16] [b'x'] [klen] [userkey] [id_ms:u64] [id_seq:u64]
+stream group    [pid:u16] [b'g'] [klen] [userkey] [kind] [glen] [group] [incarnation] …
 ```
 
 Per-element keys (hash fields, set/zset members, list elements, HLL registers,
@@ -136,6 +137,7 @@ The merge is chosen by the record's type, never by the command that wrote it.
 | Sorted-set member | `ZADD` / `ZREM` | one record per member | **Observed-remove element**; the score rides the value |
 | List element | `LPUSH` / `RPUSH` / `LSET` | one record per position | LWW per position; positions carry the writing node's id so concurrent pushes on different nodes cannot collide |
 | Stream entry | `XADD` | one record per entry | LWW (ids are unique in practice) |
+| Stream consumer group | `XGROUP` / `XREADGROUP` / `XACK` / `XCLAIM` | one group record, plus one record per consumer and per pending entry | Lifecycle register with grow-only cursor advances; pending entries are registers where an ack beats a concurrent delivery — see [Consumer groups](#consumer-groups) |
 | HyperLogLog register | `PFADD` / `PFMERGE` | one record per touched register | **Max lattice** over a one-byte payload |
 | JSON node | `JSON.*` | one record per path | **Per-path CRDT** — see [JSON](../json/) |
 | Protobuf field | `PROTO.*` | one record per field number | **Per-field CRDT** — see [Protobuf](../protobuf/) |
@@ -307,12 +309,114 @@ physical clock, and the sequence embeds the origin node id
 coordination. Merge is a union by id (entries are immutable — a duplicate id is
 the same entry). `XDEL` / `XTRIM` write per-entry LWW tombstones.
 
-```planned Consumer groups
-`XGROUP` / `XREADGROUP` / `XACK` and the rest of the consumer-group surface are
-**not implemented**. Streams currently expose only the raw entry operations:
-`XADD`, `XLEN`, `XRANGE`, `XREVRANGE`, `XREAD`, `XDEL`, `XTRIM`, plus basic
-metadata operations `XSETID` and `XINFO STREAM`.
+A stream exists while its head is live, as in Redis: deleting or trimming every
+entry, or creating the stream with `XGROUP CREATE … MKSTREAM`, leaves an
+existing, empty stream (`EXISTS` 1, `XLEN` 0) that keeps its consumer groups.
+`DEL` and expiry write the head's delete clock as for any collection.
+
+### Consumer groups
+
+A consumer group is three kinds of record under tag `b'g'`, in the stream's
+partition. The first suffix byte is the kind, and the merge is routed by it
+(`marekvs_core::streamgroup::merge_stream_group`):
+
+```text
+group     … [b'g'] [klen] [stream] [b'G'] [glen] [group]
+consumer  … [b'g'] [klen] [stream] [b'C'] [glen] [group] [inc: hlc u64 · origin u16] [consumer]
+pending   … [b'g'] [klen] [stream] [b'P'] [glen] [group] [inc: hlc u64 · origin u16] [ms u64] [seq u64]
 ```
+
+`inc` is the group's **incarnation**: the dot `(hlc, origin)` of the
+`XGROUP CREATE` that made it. Consumer and pending-entry records are keyed by
+it, so after `DESTROY` and a new `CREATE`, records of the old incarnation that
+still arrive from a lagging replica sit under different keys and are never read
+as part of the new group. A group is visible while the stream head is live and
+`inc.hlc` is newer than the head's delete clock, so `DEL` or expiry of the
+stream ends every group in one write, like any other element. Pending-entry keys
+sort by entry id, so `XPENDING` ranges and `XAUTOCLAIM` cursors are seeks.
+
+Every envelope carries record type 5 (stream entry); the tombstone flag marks a
+destroyed group, a deleted consumer and an acknowledged entry, so those records
+get the `gc_grace` storage TTL like every other tombstone.
+
+**Group record.** Payload `[1][inc][set_v][set cursor][has_adv][adv cursor]`
+while live, `[2][inc][life]` once destroyed; a cursor is
+`[last id ms u64][seq u64][entries-read i64]` (−1 = unknown).
+
+- *Lifecycle* is a last-writer-wins register ordered by
+  `(life, destroyed, inc)`, where a live group's `life` is its incarnation and a
+  destroyed group's is the dot of the `DESTROY` (always above the incarnation).
+  So a `DESTROY` beats every concurrent operation on the incarnation it ended,
+  a `CREATE` made after observing the destroy beats the destroy, and two
+  concurrent `CREATE`s of one name resolve to the higher incarnation.
+- *Cursor*, within one live incarnation, is a lexicographic pair. `set` is an
+  LWW register (version `set_v`) written by `CREATE` and `SETID`, which may move
+  the cursor anywhere. `adv` is the furthest cursor any `XREADGROUP` (or
+  `XCLAIM LASTID`) reached **since that `set`**: advances join by maximum, and an
+  advance made against an older `set` is dropped when a newer `set` wins. A
+  `SETID` backwards is therefore not undone by a read that ran concurrently on
+  another node, and concurrent reads never move the cursor backwards. The
+  effective cursor is `adv` when present, else `set`.
+
+**Consumer record.** `[1][epoch u32][seen ms][active ms]` live, `[2][epoch]`
+deleted. An existence register ordered by `(epoch, deleted)`; within one live
+epoch the two times join by maximum. `DELCONSUMER` writes `deleted` at the
+epoch it saw, beating concurrent touches of that epoch; a consumer created
+*after* observing the delete takes the next epoch and beats it. The owner of a
+pending entry always counts as a consumer when read, even if its record lost to
+a concurrent `DELCONSUMER` on another node, so no pending entry has an
+invisible owner.
+
+**Pending-entry (PEL) record.** `[1][epoch u32][delivery ms][delivery count][owner]`
+live, `[2][epoch]` acknowledged. The whole record is a register ordered by
+`(epoch, acked, version)`. An acknowledgement beats every delivery or claim of
+the same epoch, whatever its HLC — an acknowledged entry is never brought back
+as pending by a claim that ran concurrently elsewhere. A delivery made after
+the node *observed* an acknowledgement (a re-read after `SETID` backwards, an
+`XCLAIM … FORCE`) starts the next epoch and so beats that acknowledgement, as
+re-delivering does in Redis. Between live states of one epoch the later write
+wins: concurrent claims on two nodes leave one owner, and concurrent
+re-deliveries count once.
+
+All three merges are joins of a total order with at most a small lattice, so
+they are commutative, associative and idempotent, and the merged bytes are a
+pure function of the inputs: group and consumer records carry the symmetric
+maximum envelope version, and a pending-entry merge returns one input verbatim.
+`tests/merge_laws.rs` checks those laws plus the dominance rules above;
+`crates/marekvs-engine/tests/stream_groups_converge.rs` runs concurrent
+commands on two replicas and exchanges their records in both orders.
+
+#### Where group commands run
+
+All the commands that read or write group state (`XGROUP`, `XREADGROUP`,
+`XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`, `XINFO`) run on the stream
+partition's **primary home** `H1`: the node a client talks to forwards the
+command over the mesh and relays the reply, and a blocked `XREADGROUP` keeps
+its 50 ms poll on the client's node, forwarding each attempt. Each command's
+work on one stream is one shard job on `H1`, so while the cluster agrees on
+`H1`, every consumer of a group — whichever node it is connected to — reads one
+cursor and one pending list, and no new entry is handed out twice.
+
+Delivery is still **at-least-once**, and the exceptions are bounded to these
+cases:
+
+- `H1` is unreachable from the client's node: that node runs the command on
+  its own replica. Two nodes can then deliver the same new entries before their
+  records converge; the merge keeps one owner per entry and the furthest cursor.
+- A membership change: until every node has the same view, two nodes can
+  each believe they are `H1` (or forward to different nodes).
+- A forwarded command that times out (2 s) replies `TRYAGAIN`; it may have run,
+  in which case its entries are pending for that consumer, not lost.
+- Inside a Lua script, which cannot wait for the network, group commands run
+  on the script's node.
+
+Entries written on another node reach `H1` by replication, so a group read
+sees an entry once it has replicated there — typically milliseconds after
+`XADD`.
+
+A node writes consumer-group records only once every member of the cluster has
+announced that it understands them (`features::STREAM_GROUPS`); until then the
+commands that write them fail with `ERR consumer groups are unavailable …`.
 
 ### Lists
 

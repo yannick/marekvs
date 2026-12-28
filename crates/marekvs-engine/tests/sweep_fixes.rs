@@ -50,6 +50,8 @@ fn int(r: Reply) -> i64 {
 fn arr_len(r: Reply) -> usize {
     match r {
         Reply::Array(v) => v.len(),
+        // XREAD: a map in RESP3, `[key, entries]` pairs in RESP2.
+        Reply::PairMap(v) => v.len(),
         other => panic!("expected Array, got {other:?}"),
     }
 }

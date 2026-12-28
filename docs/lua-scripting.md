@@ -61,6 +61,19 @@ sha=$(redis-cli SCRIPT LOAD "return redis.call('GET', KEYS[1])")
 redis-cli EVALSHA "$sha" 1 '{cache}:user:7'
 ```
 
+## Consumer groups in scripts
+
+`XGROUP`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM` and `XINFO`
+are callable from scripts. Outside a script they run on the stream's primary
+home (see [Consumer groups](../data-model/#where-group-commands-run)); a script
+cannot wait for the network, so inside one they run on **the script's node**,
+against its replica of the group. Two scripts on different nodes can then hand
+the same new entry to two consumers before the records converge — run
+consumer-group scripts on the stream's home node — the node `CLUSTER SLOTS`
+reports as the slot's master, where cluster-aware clients already send them —
+or treat delivery as at-least-once. `XREADGROUP` and `XREAD` refuse `BLOCK` inside a script, as in
+Redis (`… command is not allowed with BLOCK option from scripts`).
+
 ## Budgets
 
 | Limit | Default | Controls |

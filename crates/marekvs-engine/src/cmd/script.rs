@@ -75,7 +75,9 @@ fn script_safe(name: &str) -> bool {
     if name.starts_with("PROTO.") || name.starts_with("DIFF.") {
         return false;
     }
-    Engine::parallel_safe(name) || matches!(name, "PING" | "ECHO" | "TIME")
+    // XREAD and XREADGROUP may block, so they are not parallel-safe; inside a
+    // script they refuse BLOCK (as Redis does) and run once.
+    Engine::parallel_safe(name) || matches!(name, "PING" | "ECHO" | "TIME" | "XREAD" | "XREADGROUP")
 }
 
 /// Poll a future exactly once. `Ready` = completed synchronously (the
@@ -129,6 +131,17 @@ fn reply_to_lua(lua: &Lua, reply: Reply) -> mlua::Result<LuaValue> {
                 t.set(idx, reply_to_lua(lua, k)?)?;
                 t.set(idx + 1, reply_to_lua(lua, v)?)?;
                 idx += 2;
+            }
+            LuaValue::Table(t)
+        }
+        Reply::PairMap(pairs) => {
+            // RESP2 conversion: [[k1, v1], [k2, v2], ...] (XREAD's shape).
+            let t = lua.create_table()?;
+            for (i, (k, v)) in pairs.into_iter().enumerate() {
+                let pair = lua.create_table()?;
+                pair.set(1, reply_to_lua(lua, k)?)?;
+                pair.set(2, reply_to_lua(lua, v)?)?;
+                t.set(i + 1, pair)?;
             }
             LuaValue::Table(t)
         }

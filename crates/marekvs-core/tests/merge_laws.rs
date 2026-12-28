@@ -579,3 +579,260 @@ mod budget_records {
         assert!(!env.is_tombstone());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Stream consumer groups (docs/data-model.md §Consumer groups)
+// ---------------------------------------------------------------------------
+
+mod stream_groups {
+    use super::*;
+    use marekvs_core::ikey::{SG_CONSUMER, SG_GROUP, SG_PEL};
+    use marekvs_core::streamgroup::{
+        decode_group_record, decode_pel_record, encode_consumer_record, encode_group_record,
+        encode_pel_record, merge_stream_group, ConsumerState, Cursor, GroupState, PelState,
+    };
+
+    fn sg2(kind: u8, a: &[u8], b: &[u8]) -> Vec<u8> {
+        resolve(a, b, &merge_stream_group(kind, a, b)).to_vec()
+    }
+
+    fn fold(kind: u8, recs: &[Vec<u8>], order: &[usize]) -> Vec<u8> {
+        let mut acc = recs[order[0]].clone();
+        for &i in &order[1..] {
+            acc = sg2(kind, &acc, &recs[i]);
+        }
+        acc
+    }
+
+    fn dot(hlc: u64, origin: u16) -> Dot {
+        Dot { hlc, origin }
+    }
+
+    /// Envelope version + TTL. Consumer-group records never carry a TTL in
+    /// production; generating some keeps the envelope part of the laws honest.
+    fn env_strategy() -> impl Strategy<Value = (Dot, u64)> {
+        (
+            (1u64..20, 0u16..3),
+            prop::sample::select(vec![0u64, 0, 0, 7, 9]),
+        )
+            .prop_map(|((h, o), ttl)| (dot(h, o), ttl))
+    }
+
+    fn with_ttl(mut rec: Vec<u8>, ttl: u64) -> Vec<u8> {
+        rec[11..19].copy_from_slice(&ttl.to_be_bytes());
+        rec
+    }
+
+    fn cursor_strategy() -> impl Strategy<Value = Cursor> {
+        (0u64..12, 0u64..3, -1i64..12).prop_map(|(ms, seq, er)| Cursor {
+            id: (ms, seq),
+            entries_read: er,
+        })
+    }
+
+    fn group_state_strategy() -> impl Strategy<Value = GroupState> {
+        let live = (
+            (1u64..5, 0u16..2),
+            (0u64..4, 0u16..2),
+            cursor_strategy(),
+            prop::option::of(cursor_strategy()),
+        )
+            .prop_map(|((ih, io), (sv, so), set, adv)| GroupState::Live {
+                inc: dot(ih, io),
+                set_v: dot(ih + sv, so),
+                set,
+                adv,
+            });
+        let dead = ((1u64..5, 0u16..2), (1u64..4, 0u16..2)).prop_map(|((ih, io), (lh, lo))| {
+            GroupState::Destroyed {
+                inc: dot(ih, io),
+                life: dot(ih + lh, lo),
+            }
+        });
+        prop_oneof![3 => live, 1 => dead]
+    }
+
+    fn group_record_strategy() -> impl Strategy<Value = Vec<u8>> {
+        (env_strategy(), group_state_strategy())
+            .prop_map(|((v, ttl), st)| with_ttl(encode_group_record(v, &st), ttl))
+    }
+
+    fn consumer_record_strategy() -> impl Strategy<Value = Vec<u8>> {
+        (env_strategy(), 0u32..3, any::<bool>(), 0u64..50, 0u64..50).prop_map(
+            |((v, ttl), epoch, deleted, seen, active)| {
+                let st = if deleted {
+                    ConsumerState::deleted(epoch)
+                } else {
+                    ConsumerState {
+                        epoch,
+                        deleted: false,
+                        seen_ms: seen,
+                        active_ms: active,
+                    }
+                };
+                with_ttl(encode_consumer_record(v, &st), ttl)
+            },
+        )
+    }
+
+    fn pel_state_strategy() -> impl Strategy<Value = PelState> {
+        (
+            0u32..3,
+            any::<bool>(),
+            prop::sample::select(vec![&b"a"[..], b"b", b"c"]),
+            0u64..50,
+            0u64..5,
+        )
+            .prop_map(|(epoch, acked, owner, ms, count)| {
+                if acked {
+                    PelState::acked(epoch)
+                } else {
+                    PelState {
+                        epoch,
+                        acked: false,
+                        owner: owner.to_vec(),
+                        delivery_ms: ms,
+                        delivery_count: count,
+                    }
+                }
+            })
+    }
+
+    fn pel_record_strategy() -> impl Strategy<Value = Vec<u8>> {
+        (env_strategy(), pel_state_strategy())
+            .prop_map(|((v, ttl), st)| with_ttl(encode_pel_record(v, &st), ttl))
+    }
+
+    /// Commutative, associative, idempotent, canonical, and independent of
+    /// delivery order — on stored bytes, which is what anti-entropy compares.
+    fn check_laws(kind: u8, recs: &[Vec<u8>]) -> Result<(), TestCaseError> {
+        let (a, b) = (&recs[0], &recs[1]);
+        prop_assert_eq!(sg2(kind, a, b), sg2(kind, b, a), "commutative");
+        if recs.len() >= 3 {
+            let c = &recs[2];
+            prop_assert_eq!(
+                sg2(kind, &sg2(kind, a, b), c),
+                sg2(kind, a, &sg2(kind, b, c)),
+                "associative"
+            );
+        }
+        let m = sg2(kind, a, b);
+        prop_assert_eq!(sg2(kind, &m, &m), m.clone(), "idempotent");
+        prop_assert_eq!(sg2(kind, &m, a), m.clone(), "absorbs a");
+        prop_assert_eq!(sg2(kind, &m, b), m.clone(), "absorbs b");
+        prop_assert_eq!(sg2(kind, a, a), a.clone(), "a ⊔ a = a");
+        if let MergeOutcome::Merged(mm) = merge_stream_group(kind, a, b) {
+            prop_assert_eq!(merge_stream_group(kind, &mm, a), MergeOutcome::KeepLocal);
+            prop_assert_eq!(merge_stream_group(kind, &mm, b), MergeOutcome::KeepLocal);
+        }
+        let base: Vec<usize> = (0..recs.len()).collect();
+        let baseline = fold(kind, recs, &base);
+        for rot in 0..recs.len() {
+            let mut order = base.clone();
+            order.rotate_left(rot);
+            prop_assert_eq!(&fold(kind, recs, &order), &baseline, "order");
+            order.reverse();
+            prop_assert_eq!(&fold(kind, recs, &order), &baseline, "order");
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        #[test]
+        fn group_merge_laws(recs in prop::collection::vec(group_record_strategy(), 2..6)) {
+            check_laws(SG_GROUP, &recs)?;
+        }
+
+        #[test]
+        fn consumer_merge_laws(recs in prop::collection::vec(consumer_record_strategy(), 2..6)) {
+            check_laws(SG_CONSUMER, &recs)?;
+        }
+
+        #[test]
+        fn pel_merge_laws(recs in prop::collection::vec(pel_record_strategy(), 2..6)) {
+            check_laws(SG_PEL, &recs)?;
+        }
+
+        /// XACK is terminal within an epoch: whatever deliveries and claims
+        /// of that epoch arrive, in whatever order and with whatever HLCs,
+        /// the entry ends acknowledged.
+        #[test]
+        fn ack_dominates_same_epoch_deliveries(
+            deliveries in prop::collection::vec(
+                (env_strategy(), pel_state_strategy()), 1..5),
+            ack_v in env_strategy(),
+            epoch in 0u32..3,
+            insert_at in 0usize..5,
+        ) {
+            let mut recs: Vec<Vec<u8>> = deliveries
+                .into_iter()
+                .map(|((v, _), mut st)| {
+                    st.epoch = epoch;
+                    st.acked = false;
+                    encode_pel_record(v, &st)
+                })
+                .collect();
+            let ack = encode_pel_record(ack_v.0, &PelState::acked(epoch));
+            recs.insert(insert_at.min(recs.len()), ack);
+            let order: Vec<usize> = (0..recs.len()).collect();
+            let (env, st) = decode_pel_record(&fold(SG_PEL, &recs, &order)).unwrap();
+            prop_assert!(st.acked && env.is_tombstone());
+        }
+
+        /// DESTROY beats every concurrent operation on the incarnation it
+        /// ended (advances, SETIDs), regardless of their HLCs.
+        #[test]
+        fn destroy_dominates_its_incarnation(
+            ops in prop::collection::vec(
+                (env_strategy(), 0u64..30, cursor_strategy(), prop::option::of(cursor_strategy())),
+                1..5),
+            life in 1u64..3,
+        ) {
+            let inc = dot(10, 1);
+            let mut recs: Vec<Vec<u8>> = ops
+                .into_iter()
+                .map(|((v, _), sv, set, adv)| {
+                    let st = GroupState::Live { inc, set_v: dot(10 + sv, 0), set, adv };
+                    encode_group_record(v, &st)
+                })
+                .collect();
+            recs.push(encode_group_record(
+                dot(10 + life, 2),
+                &GroupState::Destroyed { inc, life: dot(10 + life, 2) },
+            ));
+            let order: Vec<usize> = (0..recs.len()).rev().collect();
+            let (env, st) = decode_group_record(&fold(SG_GROUP, &recs, &order)).unwrap();
+            prop_assert!(!st.is_live() && env.is_tombstone());
+        }
+
+        /// Concurrent advances against the same SETID keep the furthest one;
+        /// none moves the cursor backwards.
+        #[test]
+        fn advances_keep_the_maximum(
+            reads in prop::collection::vec(cursor_strategy(), 1..6),
+        ) {
+            let inc = dot(10, 1);
+            let base = GroupState::Live {
+                inc,
+                set_v: inc,
+                set: Cursor { id: (0, 0), entries_read: -1 },
+                adv: None,
+            };
+            let recs: Vec<Vec<u8>> = reads
+                .iter()
+                .enumerate()
+                .map(|(i, c)| encode_group_record(dot(20 + i as u64, i as u16), &base.advanced(*c)))
+                .collect();
+            let order: Vec<usize> = (0..recs.len()).collect();
+            let (_, st) = decode_group_record(&fold(SG_GROUP, &recs, &order)).unwrap();
+            let want = reads.iter().copied().filter(|c| c.id > (0, 0)).max();
+            let got = st.cursor().unwrap();
+            match want {
+                Some(w) => prop_assert_eq!(got.id, w.id),
+                None => prop_assert_eq!(got.id, (0, 0)),
+            }
+        }
+    }
+}
