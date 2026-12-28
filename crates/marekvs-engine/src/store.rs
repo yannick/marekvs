@@ -44,6 +44,24 @@ pub fn gc_grace() -> Duration {
     })
 }
 
+/// How long past a TTL deadline the expiry sweep waits before it writes the
+/// expiry tombstone (docs/consistency.md "TTL convergence"). Reads treat the
+/// key as gone from the deadline itself; only the stored, replicated state
+/// waits. Env `MAREKVS_TTL_SKEW_GRACE_MS` (default 5000, `0` = at the
+/// deadline). Should be uniform across the cluster and above the clock skew
+/// between nodes.
+pub fn ttl_skew_grace() -> Duration {
+    static V: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        Duration::from_millis(
+            std::env::var("MAREKVS_TTL_SKEW_GRACE_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(5000),
+        )
+    })
+}
+
 /// `usize` knob from the environment, falling back to ondaDB's default.
 fn env_usize(var: &str, default: usize) -> usize {
     std::env::var(var)

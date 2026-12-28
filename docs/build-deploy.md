@@ -156,7 +156,11 @@ default:
 | `MAREKVS_SEEDS` | *(empty)* | Comma-separated gossip seeds, `host:7946`. One DNS name suffices — chitchat re-resolves it. Empty + `REPLICAS_N=1` = standalone. |
 | `MAREKVS_REPLICAS_N` | `3` | Home replicas per partition. `1` for a single node. |
 | `MAREKVS_CLUSTER_SECRET` | *(empty — mesh open)* | Shared secret for mesh peer authentication; must be identical on every node. When set, every mesh connection runs a mutual HMAC-SHA256 challenge-response and unauthenticated peers are dropped. Enabling it is **not** rolling-safe — see [Securing the mesh](../replication/#securing-the-mesh). |
-| `MAREKVS_BOOTSTRAP_MAX_STREAMS` | `4` | Partition streams a donor serves concurrently; further requests queue. |
+| `MAREKVS_BOOTSTRAP_MAX_STREAMS` | `8` | Partition streams (and seed-sync serves) a donor runs concurrently; further requests queue. Each is paced by `MAREKVS_BOOTSTRAP_RATE_MB` (64 MiB/s). |
+| `MAREKVS_REPAIR_DELAY_MS` | `30000` | How long a node waits before repairing partitions it gained because an owner dropped out of placement (crash, restart, exit after a drain); `0` repairs at once. See [crash handling](../membership/#crash-handling). |
+| `MAREKVS_REPAIR_DELAY_JITTER_MS` | `10000` | Upper bound of the uniform per-partition jitter added to the repair delay. |
+| `MAREKVS_TTL_SKEW_GRACE_MS` | `5000` | How long past a TTL deadline the expiry sweep waits before writing the expiry tombstone (reads expire at the deadline). Keep it uniform and above inter-node clock skew. See [TTL convergence](../consistency/#ttl-convergence). |
+| `MAREKVS_REPL_LINGER_US` | `2000` | After a write, how long the replication sender waits for a batch to fill (a full batch is sent at once); `0` = send on every write. |
 | `MAREKVS_REQUIREPASS` | *(empty — auth off)* | `AUTH` password. Live-settable via `CONFIG SET requirepass`. |
 | `MAREKVS_SHARDS` | auto (`available_parallelism`) | Shard-thread count; defaults to the number of CPU cores. |
 | `MAREKVS_SCRIPT_TIME_LIMIT_MS` | `20` | `EVAL`/`EVALSHA` wall-clock budget in ms. Live-settable via `CONFIG SET lua-time-limit`. |

@@ -139,6 +139,25 @@ impl Ring {
         (out, gap)
     }
 
+    /// Whether the entries after `after` hold at least `max_ops` ops or
+    /// `max_bytes` payload bytes (the sender's batch bounds). Walks at most
+    /// `max_ops` entries.
+    pub fn backlog_reaches(&self, after: u64, max_ops: usize, max_bytes: usize) -> bool {
+        let g = self.inner.lock();
+        let start = g.buf.partition_point(|e| e.seq <= after);
+        if g.buf.len() - start >= max_ops {
+            return true;
+        }
+        let mut bytes = 0usize;
+        for e in g.buf.iter().skip(start) {
+            bytes += e.op.ikey.len() + e.op.value.len();
+            if bytes >= max_bytes {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Current occupancy: (ops, bytes) — for the metrics gauges.
     pub fn occupancy(&self) -> (usize, usize) {
         let g = self.inner.lock();

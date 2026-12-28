@@ -504,6 +504,8 @@ impl ReplEngine {
                     (o, f)
                 })
                 .collect();
+            // Owners promoted by a lost owner refuse until repaired: last.
+            let co = self.settled_first(pid, co, |(o, _)| *o);
             let candidates = match seed::donors(&co) {
                 None => {
                     tracing::info!(
@@ -1112,6 +1114,9 @@ impl ReplEngine {
         }
         if !self.cluster.is_home(pid) {
             return Some("not an owner");
+        }
+        if self.gained_unrepaired(pid) {
+            return Some("gained partition not repaired yet");
         }
         None
     }
