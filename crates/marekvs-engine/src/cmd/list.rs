@@ -12,11 +12,11 @@
 //! Head/tail discovery uses a per-shard in-memory hint stored in the same
 //! `pop_hints` map the set/zset pop cursors use, namespaced by the ListElem
 //! collection prefix. The hint caches `(head_pos, tail_pos)`; on a miss (fresh
-//! process, post-rebuild, or when a cheap verify finds the cached head no
-//! longer live) a full prefix scan recovers the live min/max position. The
-//! hint is a pure optimization — reads (LLEN/LRANGE/LINDEX/LPOS) always walk
-//! the records — so a wrong hint can at worst cost a rescan, never a wrong
-//! answer.
+//! process, or after a record was dropped outside the merge path) a scan from
+//! each end recovers it. The invariant is that every live element lies inside
+//! the cached range: the store widens it for every live element it writes,
+//! whatever the source. An end that died is moved inward when next used. Reads
+//! (LLEN/LRANGE/LINDEX/LPOS) walk the records and never use the hint.
 //!
 //! Concurrency (design/02): positions are salted with the allocating node's id
 //! (`ikey::LIST_POS_STRIDE`), so two nodes pushing concurrently land in the
@@ -31,7 +31,7 @@ use std::sync::Arc;
 use crate::cmd::{eq_ignore_case, norm_index, parse_i64};
 use crate::reply::Reply;
 use crate::store::{
-    check_type, ensure_head, get_raw, new_lww, new_tombstone, now_ms, scan_from_cmd,
+    check_type, ensure_head, get_raw, new_lww, new_tombstone, now_ms, scan_back_cmd, scan_from_cmd,
     scan_prefix_cmd, visible, write_merged, ShardCtx,
 };
 use crate::Engine;
@@ -87,17 +87,22 @@ fn set_empty(ctx: &ShardCtx, key: &[u8]) {
     ctx.pop_hints.borrow_mut().insert(hint_key(key), Vec::new());
 }
 
-/// Drop the cached head/tail range so the next list op re-derives it by scan.
-///
-/// The position hint is node-local derived state, like the zset score index.
-/// A list element that lands via replication/anti-entropy/bootstrap goes
-/// straight through `write_merged` and never touches this hint, so a replica
-/// that had cached an `Empty` (or now-stale) range would otherwise keep
-/// serving it and miss the new element (e.g. a cross-node BLPOP that blocks
-/// before the push arrives). The replication apply path calls this for every
-/// incoming list-element record — analogous to `zset::apply_member_record`
-/// rebuilding the score index — so the derived state re-syncs. Local pushes
-/// and pops maintain the hint directly and never need this.
+/// A live element landed at `pos`, from whatever source: widen the cached range
+/// to include it. Called by the store's write path for every list element, so
+/// a push from another node (replication, anti-entropy, bootstrap) is found by
+/// the next pop here. Dropping the hint instead made every list command after
+/// a replicated push or pop rescan the whole list, tombstones included.
+pub(crate) fn widen_hint(ctx: &ShardCtx, key: &[u8], pos: u64) {
+    match get_hint(ctx, key) {
+        Hint::Unknown => {}
+        Hint::Empty => set_known(ctx, key, pos, pos),
+        Hint::Known(h, t) if pos < h || pos > t => set_known(ctx, key, h.min(pos), t.max(pos)),
+        Hint::Known(..) => {}
+    }
+}
+
+/// Forget the cached range; the next list op recovers it by a full scan. For
+/// records dropped or unmasked outside the merge path.
 pub fn invalidate_hint(ctx: &ShardCtx, key: &[u8]) {
     ctx.pop_hints.borrow_mut().remove(&hint_key(key));
 }
@@ -129,56 +134,46 @@ fn tombstone_elem(ctx: &ShardCtx, key: &[u8], pos: u64) {
 // live-position discovery
 // ---------------------------------------------------------------------------
 
-/// Full scan for the live (min, max) position. Ascending scan → first live is
-/// the head, last live is the tail. None when no element is live.
-fn scan_minmax(ctx: &ShardCtx, key: &[u8], del: u64) -> Option<(u64, u64)> {
-    let now = now_ms();
-    let mut lo: Option<u64> = None;
-    let mut hi = 0u64;
-    scan_prefix_cmd(ctx, &hint_key(key), |k, v| {
-        if let (Some(p), Some((env, pay))) = (ikey::parse(k), Envelope::decode(v)) {
-            if visible(&env, pay, del, now).is_some() {
-                if let Some(pos) = ikey::list_pos(p.suffix) {
-                    if lo.is_none() {
-                        lo = Some(pos);
-                    }
-                    hi = pos;
-                }
-            }
-        }
-        true
-    });
-    lo.map(|l| (l, hi))
-}
-
+/// Find the live range with nothing cached: from each end of the list inward to
+/// the first live element.
 fn recover(ctx: &ShardCtx, key: &[u8], del: u64) -> Option<(u64, u64)> {
-    match scan_minmax(ctx, key, del) {
-        Some((h, t)) => {
-            set_known(ctx, key, h, t);
-            Some((h, t))
-        }
-        None => {
-            set_empty(ctx, key);
-            None
-        }
-    }
+    let Some((head, _)) = find_front(ctx, key, 0, del) else {
+        set_empty(ctx, key);
+        return None;
+    };
+    let tail = find_back(ctx, key, u64::MAX, del).map_or(head, |(p, _)| p);
+    set_known(ctx, key, head, tail);
+    Some((head, tail))
 }
 
 /// Current (head, tail) live positions, hint-cached. None = empty list.
-/// A cached range is verified cheaply against the head record so a DEL, TTL
-/// expiry, or remote pop that killed the cached head triggers a rescan.
+///
+/// Every live element lies inside the cached range (see [`widen_hint`]), but its
+/// ends may have died since: popped on another node, deleted, expired. Each end
+/// is verified with one read and, when dead, moved inward to the nearest live
+/// element, so a tombstone is walked past once instead of on every command.
 fn list_range(ctx: &ShardCtx, key: &[u8], del: u64) -> Option<(u64, u64)> {
-    match get_hint(ctx, key) {
-        Hint::Empty => None,
-        Hint::Known(h, t) => {
-            if read_elem(ctx, key, h, del).is_some() {
-                Some((h, t))
-            } else {
-                recover(ctx, key, del)
-            }
-        }
-        Hint::Unknown => recover(ctx, key, del),
+    let (h, t) = match get_hint(ctx, key) {
+        Hint::Empty => return None,
+        Hint::Unknown => return recover(ctx, key, del),
+        Hint::Known(h, t) => (h, t),
+    };
+    let Some((head, _)) = find_front(ctx, key, h, del) else {
+        set_empty(ctx, key);
+        return None;
+    };
+    let tail = find_back(ctx, key, t.max(head), del).map_or(head, |(p, _)| p);
+    if (head, tail) != (h, t) {
+        set_known(ctx, key, head, tail);
     }
+    Some((head, tail))
+}
+
+fn live_at(k: &[u8], v: &[u8], del: u64, now: u64) -> Option<(u64, Vec<u8>)> {
+    let pos = ikey::list_pos(ikey::parse(k)?.suffix)?;
+    let (env, pay) = Envelope::decode(v)?;
+    visible(&env, pay, del, now)?;
+    Some((pos, pay.to_vec()))
 }
 
 /// First live element at/after `from`. Fast when `from` is live (one read);
@@ -188,42 +183,28 @@ fn find_front(ctx: &ShardCtx, key: &[u8], from: u64, del: u64) -> Option<(u64, V
         return Some((from, val));
     }
     let now = now_ms();
-    let prefix = hint_key(key);
-    let start = ikey::list_elem_key(key, from);
     let mut found = None;
-    scan_from_cmd(ctx, &start, &prefix, |k, v| {
-        if let (Some(p), Some((env, pay))) = (ikey::parse(k), Envelope::decode(v)) {
-            if visible(&env, pay, del, now).is_some() {
-                if let Some(pos) = ikey::list_pos(p.suffix) {
-                    found = Some((pos, pay.to_vec()));
-                    return false;
-                }
-            }
-        }
-        true
+    let start = ikey::list_elem_key(key, from);
+    scan_from_cmd(ctx, &start, &hint_key(key), |k, v| {
+        found = live_at(k, v, del, now);
+        found.is_none()
     });
     found
 }
 
-/// Live element at the tail. Fast when the cached `tail` is live; otherwise
-/// (no reverse iterator) scans the range once for the true max live position.
-fn find_back(ctx: &ShardCtx, key: &[u8], tail: u64, del: u64) -> Option<(u64, Vec<u8>)> {
-    if let Some(val) = read_elem(ctx, key, tail, del) {
-        return Some((tail, val));
+/// Last live element at/before `from`: [`find_front`] from the other end.
+fn find_back(ctx: &ShardCtx, key: &[u8], from: u64, del: u64) -> Option<(u64, Vec<u8>)> {
+    if let Some(val) = read_elem(ctx, key, from, del) {
+        return Some((from, val));
     }
     let now = now_ms();
-    let mut last = None;
-    scan_prefix_cmd(ctx, &hint_key(key), |k, v| {
-        if let (Some(p), Some((env, pay))) = (ikey::parse(k), Envelope::decode(v)) {
-            if visible(&env, pay, del, now).is_some() {
-                if let Some(pos) = ikey::list_pos(p.suffix) {
-                    last = Some((pos, pay.to_vec()));
-                }
-            }
-        }
-        true
+    let mut found = None;
+    let end = ikey::list_elem_key(key, from);
+    scan_back_cmd(ctx, Some(&end), &hint_key(key), |k, v| {
+        found = live_at(k, v, del, now);
+        found.is_none()
     });
-    last
+    found
 }
 
 /// All live values in list order (O(n)); used by LLEN/full LRANGE/LPOS/rebuild.

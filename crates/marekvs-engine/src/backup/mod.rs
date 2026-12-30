@@ -1276,6 +1276,8 @@ fn run_blocking(job: Job) -> Result<Done, Failure> {
         parent: parent.as_ref().map(ParentRec::to_checkpoint),
         receipts: false,
         upload_concurrency: concurrency,
+        // marekvs prepares no transactions; nothing can be undecided.
+        refuse_undecided_prepares: false,
     };
     let ckpt = job
         .db

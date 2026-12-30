@@ -8,6 +8,59 @@ New entries go under **Unreleased** in the same pull request as the change.
 
 ## Unreleased
 
+## 0.8.1 — 2026-12-31
+
+Fixes runaway CPU use: a cluster kept old tombstones alive for good and spent
+more time every day comparing them, even with no clients. The storage engine
+moves to ondaDB 0.24.1, which groups concurrent commits into one WAL write
+(group commit). The on-disk format is unchanged: a node can
+roll back to 0.8.0 with no steps. [Full release notes](https://marekvs.com/docs/releases/0.8.1/).
+
+### Changed
+
+- **ondaDB 0.23.6 → 0.24.1.** Contended commits are grouped into one critical
+  section and one WAL write, which removes the convoy that made aggregate write
+  throughput fall as writers were added. marekvs enables none of 0.24's new
+  value-file options, so the database never takes the format bits that 0.23
+  binaries refuse.
+
+### Fixed
+
+- **Tombstones were never purged once anti-entropy had copied them.** Each copy
+  restarted the one-hour `gc_grace` from the time it was stored, so replicas
+  purged at different times and handed the tombstone back to each other for
+  good. They piled up in lists, streams and expiring keys, and every scan of
+  their partition got slower. The hour now counts from the delete itself. Old
+  tombstones disappear within an hour of upgrading every node.
+- **Anti-entropy never settled for `PFADD` keys**, and could fail to for
+  consumer-group and budget records. Their merge can keep the older copy, but
+  only the newer one was ever sent, so the same records were exchanged every
+  round and replicas could keep different consumer-group or budget state.
+- **Anti-entropy scanned a partition once per differing bucket**, up to 256
+  times, to repair it. It now takes one scan.
+- **`LPOP`, `RPOP` and `RPUSH` rescanned the whole list** after any push or pop
+  replicated from another node.
+- **`XADD` read the whole stream**, tombstones included, to find the last id, and
+  again to trim.
+
+  With 300 commands/s on three nodes and the data of a three-day-old cluster,
+  CPU per node falls from 1.1–1.6 cores to 0.3. With no clients it falls from
+  0.9 to 0.08, and repairs from 548/s to none.
+
+### Fixed (in ondaDB)
+
+- **A level with overlapping tables is repaired on open.** ondaDB before
+  0.20.1, marekvs 0.3.6 and earlier included, could leave two overlapping
+  tables in a level, and a point read could then return a deleted key. Every
+  read-write open now checks that each level above L0 is span-disjoint and
+  compacts an overlapping run into place, dropping nothing.
+- ondaDB 0.24 also fixes crash-safety bugs in parts, tiers, clears and
+  prepared transactions. marekvs uses none of these.
+
+### Upgrade
+
+- Nothing to prepare. Rolling upgrade and rollback to 0.8.0 need no steps.
+
 ## 0.8.0 — 2026-12-28
 
 Redis stream consumer groups, `MOVED` redirects for Redis Cluster clients, a

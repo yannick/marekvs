@@ -150,8 +150,14 @@ A delete is never a raw storage delete at write time — it is an envelope with
 the tombstone flag set (and, for element removes, the observed dots). GC works
 off the storage engine's per-key TTL:
 
-- Every tombstone carries **ondaDB per-key TTL = `gc_grace = 1 h`**, so the
-  engine purges it automatically at the safe point — no sweep needed.
+- Every tombstone is kept until **`gc_grace` (1 h) after the delete**, as an
+  ondaDB per-key TTL, so the engine purges it automatically at the safe point —
+  no sweep needed. The time counts from the tombstone's own HLC, not from when
+  this node stored it, so every replica purges it at the same moment, however
+  late its copy arrived.
+- A tombstone past its safe point is not stored where the key is absent, and
+  anti-entropy ignores it. A replica that has not purged one yet cannot hand it
+  back to one that has.
 - **Safety invariant.** A replica partitioned or down longer than `gc_grace`
   may hold data whose covering tombstone was already purged elsewhere; merging
   it back would resurrect the delete.
@@ -205,8 +211,10 @@ pending list except by an acknowledgement or `DELCONSUMER`.
 - `EXPIRE` / `PERSIST` / `EXPIREAT` are ordinary LWW envelope writes and
   replicate like any write.
 
-Merkle digests hash the stored records `(ikey, hlc, value_hash)` and never look
-at the clock. From the deadline until the first replica's sweep, every replica
+Merkle digests hash the stored records `(ikey, hlc, value_hash)`. They look at
+the clock only to leave out records past their
+[GC safe point](#tombstone-lifecycle-gc-safe-point), never for a TTL deadline.
+From the deadline until the first replica's sweep, every replica
 holds the same expired record, so digests agree. They differ only from the
 first tombstone commit until it arrives elsewhere, normally milliseconds by the
 push path. If anti-entropy runs in that window, the tombstone, the newer
@@ -229,7 +237,7 @@ below 5 s:
   win the merge everywhere and the write would be lost. A push that misses the
   window, for example because the peer is down, can still lose that race.
 
-Digests deliberately do **not** drop expired records. A clock-based exclusion
+Digests deliberately do **not** drop records that have merely expired. A clock-based exclusion
 would make two replicas' digests differ, around every deadline, for as long as
 their clocks differ, and anti-entropy would repair the record back and forth
 in that window.

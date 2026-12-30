@@ -5,7 +5,10 @@
 //! so it needs no sorting and updates incrementally. The root hashes the 256
 //! digests. Only stored bytes matter: version equality ⇒ value equality
 //! (envelopes are stamped once at the origin). The local-only zset score
-//! index (tag 'Z') is excluded.
+//! index (tag 'Z') is excluded, and so is a record past its GC safe point
+//! (`store::is_retired`): the replicas purge it at that time, each on its own
+//! clock, and comparing it in between would hand it back to one that already
+//! has.
 //!
 //! # Where the scans run (plan 05)
 //!
@@ -68,8 +71,8 @@ fn record_vhash(value: &[u8]) -> u64 {
 
 /// Fold one record into a set of bucket digests (the local-only zset score
 /// index, tag 'Z', is skipped).
-fn fold_record(digests: &mut [u64], k: &[u8], v: &[u8]) {
-    if let Some((bucket, h)) = entry_of(k, v) {
+fn fold_record(digests: &mut [u64], k: &[u8], v: &[u8], now_ms: u64) {
+    if let Some((bucket, h)) = entry_of(k, v, now_ms) {
         digests[bucket as usize] ^= h;
     }
 }
@@ -82,9 +85,14 @@ fn bucket_of(k: &[u8]) -> Option<u8> {
     Some((xxh3_64(k) & 0xFF) as u8)
 }
 
-/// `(bucket, entry hash)` of a record, `None` for the derived zset index.
-fn entry_of(k: &[u8], v: &[u8]) -> Option<(u8, u64)> {
-    bucket_of(k).map(|b| (b, entry_hash(k, record_hlc(v), record_vhash(v))))
+/// The bucket of a record that takes part in anti-entropy at `now_ms`.
+fn live_bucket_of(k: &[u8], v: &[u8], now_ms: u64) -> Option<u8> {
+    bucket_of(k).filter(|_| !store::is_retired(k, v, now_ms))
+}
+
+/// `(bucket, entry hash)` of a record that takes part in anti-entropy.
+fn entry_of(k: &[u8], v: &[u8], now_ms: u64) -> Option<(u8, u64)> {
+    live_bucket_of(k, v, now_ms).map(|b| (b, entry_hash(k, record_hlc(v), record_vhash(v))))
 }
 
 /// A partition scan source: the owning shard's context, or a view.
@@ -202,8 +210,9 @@ where
 
 fn digests_of(src: &dyn PartitionRead, pid: Pid) -> AeResult<Vec<u64>> {
     let mut digests = vec![0u64; BUCKETS];
+    let now = store::now_ms();
     src.scan(&ikey::partition_prefix(pid), &mut |k, v| {
-        fold_record(&mut digests, k, v);
+        fold_record(&mut digests, k, v, now);
         true
     })?;
     Ok(digests)
@@ -271,17 +280,18 @@ fn bucket_entry(k: &[u8], v: &[u8]) -> BucketEntry {
 /// is buffered while digesting); otherwise a second scan of the same view
 /// collects only the differing buckets. It used to be one digest scan plus a
 /// whole-partition scan per differing bucket, up to 257, each its own job.
+///
+/// Also returns the partition generation the digests describe.
 pub async fn digests_and_entries(
     store: &Arc<Store>,
     pid: Pid,
     theirs: Vec<u64>,
     buffer_max: usize,
-) -> AeResult<DigestsAndEntries> {
+) -> AeResult<(DigestsAndEntries, u64)> {
     read_partition(store, pid, ReadMode::Auto, move |src| {
         digests_and_entries_of(src, pid, &theirs, buffer_max)
     })
     .await
-    .map(|(r, _)| r)
 }
 
 fn digests_and_entries_of(
@@ -291,10 +301,11 @@ fn digests_and_entries_of(
     buffer_max: usize,
 ) -> AeResult<DigestsAndEntries> {
     let prefix = ikey::partition_prefix(pid);
+    let now = store::now_ms();
     let mut digests = vec![0u64; BUCKETS];
     let mut buffered: Option<Vec<(u8, BucketEntry)>> = Some(Vec::new());
     src.scan(&prefix, &mut |k, v| {
-        let Some((bucket, h)) = entry_of(k, v) else {
+        let Some((bucket, h)) = entry_of(k, v, now) else {
             return true;
         };
         digests[bucket as usize] ^= h;
@@ -324,7 +335,7 @@ fn digests_and_entries_of(
         }
         None if differs.iter().any(|d| *d) => {
             src.scan(&prefix, &mut |k, v| {
-                if let Some(bucket) = bucket_of(k) {
+                if let Some(bucket) = live_bucket_of(k, v, now) {
                     if differs[bucket as usize] {
                         per_bucket[bucket as usize].push(bucket_entry(k, v));
                     }
@@ -343,34 +354,75 @@ fn digests_and_entries_of(
     Ok((digests, entries))
 }
 
-/// Compare a peer's bucket entries against ours.
-/// Returns (records to push to the peer, ikey-hashes we want from the peer).
-pub async fn diff_bucket(
+/// Records whose merge can keep the copy with the LOWER envelope version: a
+/// HyperLogLog register keeps the higher rank, and the older copy of an equal
+/// one; budget and consumer-group records have rules of their own. Sending only
+/// the newer copy never repairs these. The receiver rejects it, the winner is
+/// never offered, and the exchange repeats every round for good.
+fn newer_can_lose(k: &[u8]) -> bool {
+    use ikey::Tag;
+    ikey::parse(k).is_some_and(|p| {
+        [Tag::HllRegister, Tag::Budget, Tag::StreamGroup]
+            .iter()
+            .any(|t| p.tag == *t as u8)
+    })
+}
+
+/// One bucket's comparison: records to push to the peer, and the ikey hashes
+/// we want from it.
+#[derive(Debug, Default)]
+pub struct BucketDiff {
+    pub bucket: u8,
+    pub push: Vec<ReplOp>,
+    pub want: Vec<u64>,
+}
+
+/// Compare a peer's entries for some buckets of `pid` against ours, in one scan
+/// of the partition however many buckets there are. A bucket named twice
+/// counts once, with its last entries.
+pub async fn diff_buckets(
     store: &Arc<Store>,
     pid: Pid,
-    bucket: u8,
-    theirs: &[BucketEntry],
-) -> AeResult<(Vec<ReplOp>, Vec<u64>)> {
-    let theirs: std::collections::HashMap<u64, (u64, u64)> = theirs
-        .iter()
-        .map(|(h, hlc, vh)| (*h, (*hlc, *vh)))
+    theirs: Vec<(u8, Vec<BucketEntry>)>,
+) -> AeResult<Vec<BucketDiff>> {
+    type Versions = std::collections::HashMap<u64, (u64, u64)>;
+    let theirs: std::collections::BTreeMap<u8, Versions> = theirs
+        .into_iter()
+        .map(|(bucket, entries)| {
+            let versions = entries.into_iter().map(|(h, hlc, vh)| (h, (hlc, vh)));
+            (bucket, versions.collect())
+        })
         .collect();
     read_partition(store, pid, ReadMode::Auto, move |src| {
-        let mut push = Vec::new();
-        let mut mine = std::collections::HashMap::new();
+        let now = store::now_ms();
+        // Per bucket: what we push, and the peer's entries we do not already
+        // hold at the same or a newer version.
+        let mut out: std::collections::BTreeMap<u8, (Vec<ReplOp>, Versions)> = theirs
+            .iter()
+            .map(|(b, versions)| (*b, (Vec::new(), versions.clone())))
+            .collect();
         src.scan(&ikey::partition_prefix(pid), &mut |k, v| {
-            if bucket_of(k) != Some(bucket) {
+            let Some(bucket) = live_bucket_of(k, v, now) else {
                 return true;
-            }
-            let (h, hlc, vh) = bucket_entry(k, v);
-            mine.insert(h, (hlc, vh));
-            // Push when we are strictly newer, OR same version but
-            // different content (divergent merged CRDT state — both
-            // sides push, both merge, digests converge).
-            let send = match theirs.get(&h) {
-                None => true,
-                Some((thlc, tvh)) => hlc > *thlc || (hlc == *thlc && vh != *tvh),
             };
+            let Some((push, want)) = out.get_mut(&bucket) else {
+                return true;
+            };
+            let (h, hlc, vh) = bucket_entry(k, v);
+            // Push when we are strictly newer. Same version but different
+            // content (divergent merged CRDT state), or a record whose merge
+            // may keep the older copy: both sides push, both merge, digests
+            // converge.
+            let (send, request) = match want.get(&h) {
+                None => (true, false),
+                Some((thlc, tvh)) => {
+                    let diverged = vh != *tvh && (hlc == *thlc || newer_can_lose(k));
+                    (hlc > *thlc || diverged, hlc < *thlc || diverged)
+                }
+            };
+            if !request {
+                want.remove(&h);
+            }
             if send {
                 push.push(ReplOp {
                     ikey: k.to_vec(),
@@ -379,21 +431,21 @@ pub async fn diff_bucket(
             }
             true
         })?;
-        let want: Vec<u64> = theirs
-            .iter()
-            .filter(|(h, (thlc, tvh))| {
-                mine.get(*h)
-                    .is_none_or(|(mhlc, mvh)| mhlc < thlc || (mhlc == thlc && mvh != tvh))
+        Ok(out
+            .into_iter()
+            .map(|(bucket, (push, want))| BucketDiff {
+                bucket,
+                push,
+                want: want.into_keys().collect(),
             })
-            .map(|(h, _)| *h)
-            .collect();
-        Ok((push, want))
+            .collect())
     })
     .await
     .map(|(r, _)| r)
 }
 
-/// Full records whose xxh3(ikey) is in `hashes` (RequestKeys handler).
+/// Full records of the requested `(bucket, ikey hashes)` (RequestKeys handler),
+/// in one scan of the partition.
 ///
 /// The gc_grace rejoin branch deletes every record returned, so it must ask
 /// for [`ReadMode::OnShard`]: evidence for a deletion is never read through a
@@ -401,15 +453,17 @@ pub async fn diff_bucket(
 pub async fn records_by_hash(
     store: &Arc<Store>,
     pid: Pid,
-    bucket: u8,
-    hashes: &[u64],
+    wanted: &[(u8, Vec<u64>)],
     mode: ReadMode,
 ) -> AeResult<Vec<ReplOp>> {
-    let wanted: std::collections::HashSet<u64> = hashes.iter().copied().collect();
+    let wanted: std::collections::HashSet<(u8, u64)> = wanted
+        .iter()
+        .flat_map(|(b, hashes)| hashes.iter().map(|h| (*b, *h)))
+        .collect();
     read_partition(store, pid, mode, move |src| {
         let mut ops = Vec::new();
         src.scan(&ikey::partition_prefix(pid), &mut |k, v| {
-            if bucket_of(k) == Some(bucket) && wanted.contains(&xxh3_64(k)) {
+            if bucket_of(k).is_some_and(|b| wanted.contains(&(b, xxh3_64(k)))) {
                 ops.push(ReplOp {
                     ikey: k.to_vec(),
                     value: v.to_vec(),
@@ -473,7 +527,7 @@ mod tests {
         let store = open(dir.path());
         const PID: Pid = 7;
         for i in 0..200u32 {
-            put(&store, PID, format!("k{i}").into_bytes(), vec![1; 32]).await;
+            put(&store, PID, format!("k{i}").into_bytes(), vec![0; 32]).await;
         }
         let stop = Arc::new(AtomicBool::new(false));
         let writer = {
@@ -510,7 +564,7 @@ mod tests {
                     }
                     let mut d = vec![0u64; BUCKETS];
                     store::scan_prefix(ctx, &ikey::partition_prefix(PID), |k, v| {
-                        fold_record(&mut d, k, v);
+                        fold_record(&mut d, k, v, store::now_ms());
                         true
                     })
                     .unwrap();
@@ -654,9 +708,10 @@ mod tests {
             theirs[b] = 1;
         }
         for buffer_max in [AE_ENTRY_BUFFER_MAX, 10] {
-            let (digests, entries) = digests_and_entries(&store, PID, theirs.clone(), buffer_max)
-                .await
-                .unwrap();
+            let ((digests, entries), _) =
+                digests_and_entries(&store, PID, theirs.clone(), buffer_max)
+                    .await
+                    .unwrap();
             assert_eq!(digests, ours);
             let want: Vec<u8> = (0..BUCKETS)
                 .filter(|b| ours[*b] != theirs[*b])
@@ -672,7 +727,7 @@ mod tests {
             }
         }
         // Nothing differs: nothing to send.
-        let (_, entries) = digests_and_entries(&store, PID, ours.clone(), 10)
+        let ((_, entries), _) = digests_and_entries(&store, PID, ours.clone(), 10)
             .await
             .unwrap();
         assert!(entries.is_empty());
@@ -720,15 +775,24 @@ mod tests {
         // The peer lacks our first record and has one we lack.
         let mut theirs: Vec<BucketEntry> = mine[1..].to_vec();
         theirs.push((12345, 1, 1));
-        let (push, want) = diff_bucket(&store, PID, bucket, &theirs).await.unwrap();
+        // Several buckets in one call; the other one agrees.
+        let other = bucket.wrapping_add(1);
+        let same = on_shard_entries(&store, PID, other).await;
+        let mut diffs = diff_buckets(&store, PID, vec![(bucket, theirs), (other, same)])
+            .await
+            .unwrap();
+        assert_eq!(diffs.len(), 2);
+        let i = diffs.iter().position(|d| d.bucket == bucket).unwrap();
+        let BucketDiff { push, want, .. } = diffs.swap_remove(i);
+        assert!(diffs[0].push.is_empty() && diffs[0].want.is_empty());
         assert_eq!(push.len(), 1);
         assert_eq!(xxh3_64(&push[0].ikey), mine[0].0);
         assert_eq!(want, vec![12345]);
-        let hashes: Vec<u64> = mine.iter().map(|e| e.0).collect();
-        let auto = records_by_hash(&store, PID, bucket, &hashes, ReadMode::Auto)
+        let hashes = [(bucket, mine.iter().map(|e| e.0).collect::<Vec<u64>>())];
+        let auto = records_by_hash(&store, PID, &hashes, ReadMode::Auto)
             .await
             .unwrap();
-        let shard = records_by_hash(&store, PID, bucket, &hashes, ReadMode::OnShard)
+        let shard = records_by_hash(&store, PID, &hashes, ReadMode::OnShard)
             .await
             .unwrap();
         assert_eq!(auto.len(), mine.len());
@@ -736,6 +800,81 @@ mod tests {
             auto.iter().map(|o| &o.ikey).collect::<Vec<_>>(),
             shard.iter().map(|o| &o.ikey).collect::<Vec<_>>()
         );
+    }
+
+    /// The register both sides must end up with can be the older one, so a
+    /// single exchange has to move both copies, whichever side runs the diff.
+    #[tokio::test]
+    async fn hll_registers_converge_when_the_older_copy_wins() {
+        use marekvs_core::envelope::RecordType;
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (open(da.path()), open(db.path()));
+        let reg = |age: u64, rank: u8| {
+            let hlc = marekvs_core::hlc::hlc_pack(store::now_ms() - age, 0);
+            Envelope::new(RecordType::HllRegister, hlc, 1).encode_with(&[rank])
+        };
+        let pid = marekvs_core::pid_of(b"visitors");
+        let write = |s: Arc<Store>, bucket: u16, v: Vec<u8>| async move {
+            let k = ikey::hll_register_key(b"visitors", bucket);
+            s.run(pid, move |ctx| store::write_merged(ctx, &k, &v))
+                .await
+        };
+        // Older with the higher rank; older with the same rank.
+        write(a.clone(), 1, reg(9000, 7)).await;
+        write(b.clone(), 1, reg(1000, 3)).await;
+        write(a.clone(), 2, reg(9000, 4)).await;
+        write(b.clone(), 2, reg(1000, 4)).await;
+
+        let theirs = bucket_digests(&a, pid).await.unwrap();
+        let ((_, entries), _) = digests_and_entries(&b, pid, theirs, 1000).await.unwrap();
+        let diffs = diff_buckets(&a, pid, entries).await.unwrap();
+        let wanted: Vec<(u8, Vec<u64>)> =
+            diffs.iter().map(|d| (d.bucket, d.want.clone())).collect();
+        let back = records_by_hash(&b, pid, &wanted, ReadMode::Auto)
+            .await
+            .unwrap();
+        let push: Vec<ReplOp> = diffs.into_iter().flat_map(|d| d.push).collect();
+        assert_eq!((push.len(), back.len()), (2, 2));
+        for (s, ops) in [(&a, back), (&b, push)] {
+            s.run(pid, move |ctx| {
+                for op in &ops {
+                    store::write_merged(ctx, &op.ikey, &op.value);
+                }
+            })
+            .await;
+        }
+        assert_eq!(
+            bucket_digests(&a, pid).await.unwrap(),
+            bucket_digests(&b, pid).await.unwrap()
+        );
+    }
+
+    /// A tombstone past its GC safe point is in no digest, bucket or diff:
+    /// the peer that still holds it must not hand it back.
+    #[tokio::test]
+    async fn retired_tombstones_take_no_part() {
+        use marekvs_core::envelope::RecordType;
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        const PID: Pid = 22;
+        let tomb = |age_ms: u64| {
+            let hlc = marekvs_core::hlc::hlc_pack(store::now_ms() - age_ms, 0);
+            Envelope::tombstone(RecordType::String, hlc, 1).encode_with(&[])
+        };
+        let grace = store::gc_grace().as_millis() as u64;
+        // Written with no storage TTL, as if this node had not purged it yet.
+        put(&store, PID, b"old".to_vec(), tomb(grace + 1000)).await;
+        let digests = bucket_digests(&store, PID).await.unwrap();
+        assert_eq!(root_of(&digests), 0, "a retired tombstone was digested");
+        let bucket = bucket_of(&key_in(PID, b"old")).unwrap();
+        let diffs = diff_buckets(&store, PID, vec![(bucket, Vec::new())])
+            .await
+            .unwrap();
+        assert!(diffs[0].push.is_empty(), "a retired tombstone was pushed");
+
+        put(&store, PID, b"new".to_vec(), tomb(grace / 2)).await;
+        let digests = bucket_digests(&store, PID).await.unwrap();
+        assert_ne!(root_of(&digests), 0, "a tombstone within grace counts");
     }
 
     fn bucket_len(store: &Arc<Store>, pid: Pid, bucket: u8) -> usize {
@@ -776,7 +915,7 @@ mod tests {
                     s2.views
                         .sweep(std::time::Instant::now() + Duration::from_secs(3600));
                 }
-                fold_record(&mut d, k, v);
+                fold_record(&mut d, k, v, store::now_ms());
                 true
             })?;
             Ok(d)

@@ -15,6 +15,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -1800,7 +1801,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-cluster"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "chitchat",
@@ -1813,7 +1814,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "proptest",
  "serde_json",
@@ -1821,7 +1822,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-diff"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "marekvs-core",
  "proptest",
@@ -1833,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-engine"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1864,7 +1865,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-operator"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -1882,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-pg"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bytes",
  "marekvs-cluster",
@@ -1904,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-proto"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "arbitrary",
  "postcard",
@@ -1914,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "marekvs-repl"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "getrandom 0.3.4",
@@ -1937,11 +1938,11 @@ dependencies = [
 
 [[package]]
 name = "marekvs-resp"
-version = "0.8.0"
+version = "0.8.1"
 
 [[package]]
 name = "marekvs-server"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "marekvs-cluster",
@@ -2198,8 +2199,8 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "ondadb"
-version = "0.23.6"
-source = "git+https://github.com/yannick/ondadb.git?tag=v0.23.6#711f52eb150a21883e260f05fa459a7afc080be0"
+version = "0.24.1"
+source = "git+https://github.com/yannick/ondadb.git?tag=v0.24.1#1f06225071fb65413e8e02255b475a69bf321136"
 dependencies = [
  "brotli-decompressor",
  "crc32c",
@@ -3542,7 +3543,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

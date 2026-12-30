@@ -933,3 +933,40 @@ async fn getex_keeps_a_counter_a_counter() {
     assert_eq!(cmd(&e, &["GETEX", "nokey", "EX", "10"]).await, Reply::Null);
     assert_eq!(int(cmd(&e, &["EXISTS", "nokey"]).await), 0);
 }
+
+// ---- stream scan cursor ---------------------------------------------------
+
+/// Reads start past the trimmed front of a stream. An entry another node wrote
+/// there must still be found, and ids stay monotonic past a deleted tail.
+#[tokio::test]
+async fn stream_cursor_rewinds_for_an_older_remote_entry() {
+    use marekvs_core::envelope::{Envelope, RecordType};
+    let (_d, e) = engine();
+    for id in ["1-1", "2-1", "3-1", "4-1"] {
+        cmd(&e, &["XADD", "s", "MAXLEN", "2", id, "f", "v"]).await;
+    }
+    assert_eq!(int(cmd(&e, &["XLEN", "s"]).await), 2);
+    e.store
+        .run_key(b"s", |ctx| {
+            let have = marekvs_engine::store::get_raw(
+                ctx,
+                &marekvs_core::ikey::stream_entry_key(b"s", 4, 1),
+            )
+            .unwrap();
+            let (_, pay) = Envelope::decode(&have).unwrap();
+            let rec = Envelope::new(RecordType::StreamEntry, ctx.hlc.now(), 9).encode_with(pay);
+            let k = marekvs_core::ikey::stream_entry_key(b"s", 1, 9);
+            assert!(marekvs_engine::store::write_merged(ctx, &k, &rec));
+        })
+        .await;
+    assert_eq!(int(cmd(&e, &["XLEN", "s"]).await), 3);
+    assert_eq!(arr_len(cmd(&e, &["XRANGE", "s", "-", "+"]).await), 3);
+    // Everything deleted: empty, but the last id is remembered.
+    for id in ["1-9", "3-1", "4-1"] {
+        assert_eq!(int(cmd(&e, &["XDEL", "s", id]).await), 1);
+    }
+    assert_eq!(int(cmd(&e, &["XLEN", "s"]).await), 0);
+    err(cmd(&e, &["XADD", "s", "4-1", "f", "v"]).await);
+    cmd(&e, &["XADD", "s", "4-2", "f", "v"]).await;
+    assert_eq!(int(cmd(&e, &["XLEN", "s"]).await), 1);
+}

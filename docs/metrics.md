@@ -188,7 +188,7 @@ the profiler's own operation counts, not by `marekvs_commands_total`.
 
 ### Engine statistics not exported
 
-Checked against ondaDB 0.23.6 and left out on purpose:
+Checked against ondaDB 0.24.1 and left out on purpose:
 
 - `DbStats::managed_*` (five counters): marekvs does not use managed mode.
 - `PerfContext::multiget_parallel_reads`, `multiget_io_waits`: only cold
