@@ -14,6 +14,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use marekvs_core::envelope::{Envelope, RecordType};
 use marekvs_engine::store::{self, put_raw, Store, StoreConfig, SCRATCH_RETAIN_BYTES};
 use marekvs_engine::{Engine, Session};
 use marekvs_resp::ReplyBuf;
@@ -290,14 +291,14 @@ async fn nested_scratch_reads() {
     let (k1c, k2c) = (k1.clone(), k2.clone());
     e.store
         .run(1, move |ctx| {
-            put_raw(ctx, &k1c, b"outer-value-that-is-longer");
+            put_raw(ctx, &k1c, b"outer-longer-value");
             put_raw(ctx, &k2c, b"inner");
             let (outer, inner) = store::with_raw(ctx, &k1c, |raw| {
                 let inner = store::with_raw(ctx, &k2c, |raw| raw.map(<[u8]>::to_vec)).unwrap();
                 (raw.map(<[u8]>::to_vec), inner)
             })
             .unwrap();
-            assert_eq!(outer.as_deref(), Some(&b"outer-value-that-is-longer"[..]));
+            assert_eq!(outer.as_deref(), Some(&b"outer-longer-value"[..]));
             assert_eq!(inner.as_deref(), Some(&b"inner"[..]));
             assert!(ctx.scratch.borrow().is_empty());
             // Long, then short, then a miss: each sees only its own record.
@@ -318,7 +319,7 @@ async fn scratch_is_released_past_the_cap() {
     e.store
         .run(1, move |ctx| {
             let k = b"\x00\x01large".to_vec();
-            let v = big();
+            let v = Envelope::new(RecordType::String, 1, 1).encode_with(&big());
             put_raw(ctx, &k, &v);
             let n = store::with_raw(ctx, &k, |raw| raw.map(<[u8]>::len)).unwrap();
             assert_eq!(n, Some(v.len()));

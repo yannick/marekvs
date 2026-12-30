@@ -146,6 +146,8 @@ impl ParentRec {
             next_file_id: self.next_file_id,
             tables: self.tables.iter().map(CheckpointTable::from).collect(),
             receipts: Vec::new(),
+            // The parent record of an incremental: only its table set is read.
+            omitted_prepares: Vec::new(),
         }
     }
 }

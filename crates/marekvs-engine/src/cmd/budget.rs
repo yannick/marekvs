@@ -194,7 +194,7 @@ fn commit_ops(ctx: &ShardCtx, ops: &[(Vec<u8>, Vec<u8>)]) -> bool {
     let _g = store::suppress_commit_hook();
     let mut txn = ctx.db.begin();
     for (k, v) in ops {
-        if let Err(e) = txn.put(&ctx.data, k, v, store::onda_ttl_for(v)) {
+        if let Err(e) = txn.put(&ctx.data, k, v, store::onda_ttl_for_keyed(k, v)) {
             store::fault::record_write_error("budget txn put", &e);
             return false;
         }

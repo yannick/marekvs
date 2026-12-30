@@ -451,6 +451,32 @@ pub fn scan_from(
     scan_outcome(&it)
 }
 
+/// Scan backward from `end` (visited when present; `None` = the last key) while
+/// keys still match `prefix`, for command handlers (see [`scan_prefix_cmd`]).
+pub fn scan_back_cmd(
+    ctx: &ShardCtx,
+    end: Option<&[u8]>,
+    prefix: &[u8],
+    mut f: impl FnMut(&[u8], &[u8]) -> bool,
+) {
+    let upper = prefix_upper_bound(prefix);
+    let txn = ctx.db.begin();
+    let mut it = bounded_iter(&txn, ctx, prefix, upper.as_deref());
+    match end {
+        Some(end) => it.seek_for_prev(end),
+        None => it.seek_to_last(),
+    }
+    while it.valid() && it.key().starts_with(prefix) {
+        if !f(it.key(), it.value()) {
+            break;
+        }
+        it.prev();
+    }
+    if let Err(e) = scan_outcome(&it) {
+        fault::record("scan", &e);
+    }
+}
+
 pub struct Store {
     /// Raw access for reads/maintenance. Every data mutation must execute
     /// through run/run_key on its owning shard, including direct transactions.
@@ -1485,50 +1511,80 @@ pub fn delete_partition_range(ctx: &ShardCtx, pid: Pid) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn onda_ttl_for(value: &[u8]) -> Duration {
-    match Envelope::decode(value) {
-        Some((env, _)) if env.is_tombstone() => gc_grace(),
-        Some((env, _)) if env.ttl_deadline_ms != 0 => {
-            let now = now_ms();
-            let remain = env.ttl_deadline_ms.saturating_sub(now);
-            Duration::from_millis(remain) + gc_grace()
-        }
-        _ => Duration::ZERO,
-    }
+/// How long the storage engine keeps a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retention {
+    Forever,
+    /// Purged at this wall-clock time (ms).
+    Until(u64),
 }
 
-/// Like [`onda_ttl_for`] but with the RGA-anchor exception (design/16): a
-/// JSON array-element tombstone must survive physical GC — dropping one
-/// dangles other elements' left refs and reorders the array on rebuild. It
-/// is retained (no backstop TTL) until the doc's records are rewritten.
-/// Map-entry tombstones keep the normal `gc_grace` window: they are pure OR
-/// state with the same resurrection story as hash fields.
-pub(crate) fn onda_ttl_for_keyed(ikey_bytes: &[u8], value: &[u8]) -> Duration {
-    if let Some((env, _)) = Envelope::decode(value) {
-        if env.is_tombstone() && env.ttl_deadline_ms == 0 {
-            if let Some(p) = ikey::parse(ikey_bytes) {
-                if p.tag == Tag::Json as u8
-                    && matches!(
-                        marekvs_core::json::split_last(p.suffix),
-                        Some((_, marekvs_core::json::Seg::Elem(_)))
-                    )
-                {
-                    return Duration::ZERO;
-                }
-                // Proto repeated-element tombstones are RGA anchors too (their
-                // map-key segment tag differs from JSON, so use pdoc's codec).
-                if p.tag == Tag::ProtoField as u8
-                    && matches!(
-                        marekvs_core::pdoc::split_last(p.suffix),
-                        Some((_, marekvs_core::pdoc::PSeg::Elem(_)))
-                    )
-                {
-                    return Duration::ZERO;
-                }
-            }
+/// The GC safe point of a record, from the record alone.
+///
+/// A tombstone is kept for `gc_grace` after the DELETE, an expiring record for
+/// `gc_grace` after its deadline: never after the moment this node stored it.
+/// Every replica therefore purges a record at the same time. Counting from the
+/// store restarted the clock whenever anti-entropy copied a tombstone: replicas
+/// purged it a round apart, the one still holding it gave it back with a fresh
+/// hour, and the pair kept it alive for good (tombstones over a day old, and
+/// every scan of their partition slower by the day).
+///
+/// RGA anchors are the exception (design/16): the tombstone of a JSON or proto
+/// array element must survive physical GC, because dropping one dangles other
+/// elements' left refs and reorders the array on rebuild. Map-entry tombstones
+/// keep the normal window: they are pure OR state with the same resurrection
+/// story as hash fields.
+fn retention(ikey_bytes: &[u8], value: &[u8]) -> Retention {
+    let Some((env, _)) = Envelope::decode(value) else {
+        return Retention::Forever;
+    };
+    let from = if env.is_tombstone() {
+        if env.ttl_deadline_ms == 0 && is_rga_anchor(ikey_bytes) {
+            return Retention::Forever;
         }
+        marekvs_core::hlc::hlc_phys_ms(env.hlc)
+    } else if env.ttl_deadline_ms != 0 {
+        env.ttl_deadline_ms
+    } else {
+        return Retention::Forever;
+    };
+    Retention::Until(from.saturating_add(gc_grace().as_millis() as u64))
+}
+
+fn is_rga_anchor(ikey_bytes: &[u8]) -> bool {
+    let Some(p) = ikey::parse(ikey_bytes) else {
+        return false;
+    };
+    if p.tag == Tag::Json as u8 {
+        return matches!(
+            marekvs_core::json::split_last(p.suffix),
+            Some((_, marekvs_core::json::Seg::Elem(_)))
+        );
     }
-    onda_ttl_for(value)
+    // Proto repeated elements: their map-key segment tag differs from JSON's,
+    // so use pdoc's codec.
+    p.tag == Tag::ProtoField as u8
+        && matches!(
+            marekvs_core::pdoc::split_last(p.suffix),
+            Some((_, marekvs_core::pdoc::PSeg::Elem(_)))
+        )
+}
+
+/// True once a record is past its GC safe point: every replica has purged it
+/// or is about to. Such a record is not stored where it is absent and takes no
+/// part in anti-entropy.
+pub fn is_retired(ikey_bytes: &[u8], value: &[u8], now_ms: u64) -> bool {
+    matches!(retention(ikey_bytes, value), Retention::Until(at) if at <= now_ms)
+}
+
+/// ondaDB TTL for a record: the time left to its safe point.
+pub(crate) fn onda_ttl_for_keyed(ikey_bytes: &[u8], value: &[u8]) -> Duration {
+    match retention(ikey_bytes, value) {
+        Retention::Forever => Duration::ZERO,
+        // Never zero, which means "no TTL": a record past its safe point that
+        // still has to shadow an older one lapses at once.
+        Retention::Until(at) => Duration::from_millis(at.saturating_sub(now_ms()).max(1)),
+    }
 }
 
 /// Batched blind LWW puts: one ondadb transaction (one WAL group-commit
@@ -1570,6 +1626,7 @@ pub fn write_merged_batch(ctx: &ShardCtx, items: &[(Vec<u8>, Vec<u8>)]) -> usize
         let put = with_raw(ctx, ikey, |local| {
             let outcome;
             let winner = match local {
+                None if is_retired(ikey, incoming, now_ms()) => return Ok(false),
                 None => &incoming[..],
                 Some(local) => {
                     outcome = merge_for_key(ikey, local, incoming);
@@ -1598,6 +1655,9 @@ pub fn write_merged_batch(ctx: &ShardCtx, items: &[(Vec<u8>, Vec<u8>)]) -> usize
         if let Err(e) = txn.commit() {
             fault::record_write_error("batched commit", &e);
             return 0;
+        }
+        for (ikey, incoming) in items {
+            note_live_element(ctx, ikey, incoming);
         }
     }
     changed
@@ -1648,22 +1708,42 @@ pub fn try_write_merged(ctx: &ShardCtx, ikey: &[u8], incoming: &[u8]) -> anyhow:
     // may borrow from it, so the put happens inside the closure (ondaDB copies
     // the value before `put` returns). A read error fails the write.
     let changed = with_raw(ctx, ikey, |local| merge_put(ctx, ikey, local, incoming))??;
-    // Pop-cursor maintenance for set members: a LIVE member landing on a
-    // popped-from collection must rewind the cursor / clear the drained
-    // marker, whatever its source (local SADD, replication, AE, bootstrap).
-    // Zset score-index writes have their own hook (cmd::zset::put_index).
     if changed {
-        if let Some(p) = ikey::parse(ikey) {
-            if p.tag == Tag::SetMember as u8 {
-                let live = Envelope::decode(incoming).is_some_and(|(e, _)| !e.is_tombstone());
-                if live {
-                    let prefix = ikey::collection_prefix(Tag::SetMember, p.userkey);
-                    pop_hint_on_insert(ctx, &prefix, ikey);
-                }
-            }
-        }
+        note_live_element(ctx, ikey, incoming);
     }
     Ok(changed)
+}
+
+/// Keep the node-local scan cursors true when a record lands, whatever its
+/// source (a local command, replication, anti-entropy, bootstrap): a LIVE
+/// element outside the range a cursor calls live must widen that range. Dead
+/// elements need nothing; the next reader walks past them. Zset score-index
+/// writes have their own hook (cmd::zset::put_index).
+fn note_live_element(ctx: &ShardCtx, ikey: &[u8], incoming: &[u8]) {
+    let Some(p) = ikey::parse(ikey) else {
+        return;
+    };
+    let tag = if p.tag == Tag::SetMember as u8 {
+        Tag::SetMember
+    } else if p.tag == Tag::StreamEntry as u8 {
+        Tag::StreamEntry
+    } else if p.tag == Tag::ListElem as u8 {
+        Tag::ListElem
+    } else {
+        return;
+    };
+    if ctx.pop_hints.borrow().is_empty()
+        || !Envelope::decode(incoming).is_some_and(|(e, _)| !e.is_tombstone())
+    {
+        return;
+    }
+    if matches!(tag, Tag::ListElem) {
+        if let Some(pos) = ikey::list_pos(p.suffix) {
+            crate::cmd::list::widen_hint(ctx, p.userkey, pos);
+        }
+    } else {
+        pop_hint_on_insert(ctx, &ikey::collection_prefix(tag, p.userkey), ikey);
+    }
 }
 
 /// The write half of [`try_write_merged`]: merge `incoming` into the
@@ -1683,6 +1763,8 @@ fn merge_put(
             })
     };
     Ok(match local {
+        // Nothing here to shadow, and the other replicas have purged it too.
+        None if is_retired(ikey, incoming, now_ms()) => false,
         None => {
             put(incoming)?;
             true
@@ -2121,5 +2203,75 @@ mod env_knob_tests {
             assert!(!env_bool(VAR, false), "{junk:?} should keep default false");
         }
         std::env::remove_var(VAR);
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+    use marekvs_core::hlc::hlc_pack;
+
+    fn tomb(at_ms: u64) -> Vec<u8> {
+        Envelope::tombstone(RecordType::String, hlc_pack(at_ms, 0), 1).encode_with(&[])
+    }
+
+    /// The safe point is counted from the delete, so a copy made later by
+    /// anti-entropy is purged with the original instead of an hour after it.
+    #[test]
+    fn a_copied_tombstone_keeps_its_purge_time() {
+        let k = ikey::string_key(b"k");
+        let grace = gc_grace().as_millis() as u64;
+        let left = |age: u64| onda_ttl_for_keyed(&k, &tomb(now_ms() - age)).as_millis() as u64;
+        let near = |got: u64, want: u64| got <= want && want - got < 5_000;
+        assert!(near(left(0), grace));
+        assert!(
+            near(left(grace - 60_000), 60_000),
+            "{}",
+            left(grace - 60_000)
+        );
+        // Past it: lapses at once, never the "keep forever" zero.
+        assert_eq!(left(grace + 60_000), 1);
+        assert!(is_retired(&k, &tomb(now_ms() - grace - 1), now_ms()));
+        assert!(!is_retired(&k, &tomb(now_ms()), now_ms()));
+        // An expired record too: its deadline plus the grace.
+        let dead = Envelope::new(RecordType::String, hlc_pack(now_ms(), 0), 1)
+            .with_ttl(now_ms() - grace + 60_000)
+            .encode_with(b"v");
+        let ttl = onda_ttl_for_keyed(&k, &dead).as_millis() as u64;
+        assert!(near(ttl, 60_000), "{ttl}");
+        // Records without a deadline stay.
+        let live = Envelope::new(RecordType::String, 1, 1).encode_with(b"v");
+        assert_eq!(onda_ttl_for_keyed(&k, &live), Duration::ZERO);
+        assert!(!is_retired(&k, &live, now_ms()));
+    }
+
+    /// A retired tombstone is not stored where there is nothing to shadow,
+    /// and still deletes an older live record that missed it.
+    #[tokio::test]
+    async fn a_retired_tombstone_is_not_stored_but_still_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&StoreConfig {
+            data_dir: dir.path().to_string_lossy().into_owned(),
+            node_id: 1,
+            shard_threads: 1,
+            sync_mode: SyncMode::Interval,
+        })
+        .unwrap();
+        let grace = gc_grace().as_millis() as u64;
+        store
+            .run(0, move |ctx| {
+                let old = now_ms() - grace - 10_000;
+                let (gone, held) = (ikey::string_key(b"gone"), ikey::string_key(b"held"));
+                assert!(!write_merged(ctx, &gone, &tomb(old)));
+                assert!(get_raw(ctx, &gone).is_none());
+                assert_eq!(write_merged_batch(ctx, &[(gone.clone(), tomb(old))]), 0);
+                let v =
+                    Envelope::new(RecordType::String, hlc_pack(old - 1, 0), 2).encode_with(b"v");
+                assert!(write_merged(ctx, &held, &v));
+                assert!(write_merged(ctx, &held, &tomb(old)));
+                std::thread::sleep(Duration::from_millis(20));
+                assert!(get_raw(ctx, &held).is_none(), "the old value came back");
+            })
+            .await;
     }
 }

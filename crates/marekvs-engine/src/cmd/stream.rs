@@ -11,8 +11,9 @@ use std::sync::Arc;
 use crate::cmd::{eq_ignore_case, parse_u64};
 use crate::reply::Reply;
 use crate::store::{
-    check_type, ensure_head, get_raw, key_type, new_lww, new_tombstone, now_ms, scan_prefix_cmd,
-    visible, write_merged, ShardCtx,
+    check_type, ensure_head, get_pop_hint, get_raw, key_type, new_lww, new_tombstone, now_ms,
+    scan_back_cmd, scan_from_cmd, set_pop_hint, set_pop_hint_empty, visible, write_merged, PopHint,
+    ShardCtx,
 };
 use crate::Engine;
 use marekvs_core::envelope::{head, Envelope, RecordType};
@@ -241,44 +242,64 @@ pub(crate) fn parse_range_id(b: &[u8], is_start: bool) -> Option<(u64, u64)> {
 // ---------------------------------------------------------------------------
 
 /// Visible entries in ascending id order: `(ms, seq, payload)`.
+///
+/// Trimming leaves tombstones at the front of the stream, so the scan starts
+/// at a cached cursor: no live entry sorts before it. The store rewinds it when
+/// a live entry lands earlier, from any source (`note_live_element`).
 pub(crate) fn collect_entries(ctx: &ShardCtx, key: &[u8], del: u64) -> Vec<(u64, u64, Vec<u8>)> {
     let now = now_ms();
     let mut out = Vec::new();
-    scan_prefix_cmd(
-        ctx,
-        &ikey::collection_prefix(Tag::StreamEntry, key),
-        |k, v| {
-            if let (Some(p), Some((env, pay))) = (ikey::parse(k), Envelope::decode(v)) {
-                if p.suffix.len() == 16 && visible(&env, pay, del, now).is_some() {
-                    let ms = u64::from_be_bytes(p.suffix[..8].try_into().unwrap());
-                    let seq = u64::from_be_bytes(p.suffix[8..16].try_into().unwrap());
-                    out.push((ms, seq, pay.to_vec()));
+    let prefix = ikey::collection_prefix(Tag::StreamEntry, key);
+    let start = match get_pop_hint(ctx, &prefix) {
+        Some(PopHint::Empty) => return out,
+        Some(PopHint::At(k)) => k,
+        None => prefix.clone(),
+    };
+    let mut first: Option<Vec<u8>> = None;
+    let mut any = false;
+    scan_from_cmd(ctx, &start, &prefix, |k, v| {
+        any = true;
+        if let (Some(id), Some((env, pay))) = (entry_id(k), Envelope::decode(v)) {
+            if visible(&env, pay, del, now).is_some() {
+                if first.is_none() {
+                    first = Some(k.to_vec());
                 }
+                out.push((id.0, id.1, pay.to_vec()));
             }
-            true
-        },
-    );
+        }
+        true
+    });
+    // Neither records anything after a failed scan (store::fault).
+    match first {
+        Some(k) => set_pop_hint(ctx, &prefix, &k),
+        // Not for a key that holds no entries at all: reading missing streams
+        // must not grow the map.
+        None if any => set_pop_hint_empty(ctx, &prefix),
+        None => {}
+    }
     out
 }
 
+fn entry_id(k: &[u8]) -> Option<(u64, u64)> {
+    let p = ikey::parse(k)?;
+    if p.suffix.len() != 16 {
+        return None;
+    }
+    Some((
+        u64::from_be_bytes(p.suffix[..8].try_into().unwrap()),
+        u64::from_be_bytes(p.suffix[8..16].try_into().unwrap()),
+    ))
+}
+
 /// The greatest id ever written (including tombstoned entries), for
-/// monotonic-id enforcement and `$`.
+/// monotonic-id enforcement and `$`. Ids sort in key order: read the last one.
 pub(crate) fn stream_last_id(ctx: &ShardCtx, key: &[u8]) -> Option<(u64, u64)> {
     let mut last = None;
-    scan_prefix_cmd(
-        ctx,
-        &ikey::collection_prefix(Tag::StreamEntry, key),
-        |k, _v| {
-            if let Some(p) = ikey::parse(k) {
-                if p.suffix.len() == 16 {
-                    let ms = u64::from_be_bytes(p.suffix[..8].try_into().unwrap());
-                    let seq = u64::from_be_bytes(p.suffix[8..16].try_into().unwrap());
-                    last = Some((ms, seq));
-                }
-            }
-            true
-        },
-    );
+    let prefix = ikey::collection_prefix(Tag::StreamEntry, key);
+    scan_back_cmd(ctx, None, &prefix, |k, _v| {
+        last = entry_id(k);
+        last.is_none()
+    });
     last
 }
 

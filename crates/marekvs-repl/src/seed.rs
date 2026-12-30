@@ -330,9 +330,6 @@ pub fn apply_record(ctx: &ShardCtx, op: &ReplOp) {
         marekvs_engine::cmd::zset::apply_member_record(ctx, p.userkey, p.suffix, &op.value);
     } else {
         store::write_merged(ctx, &op.ikey, &op.value);
-        if p.tag == Tag::ListElem as u8 {
-            marekvs_engine::cmd::list::invalidate_hint(ctx, p.userkey);
-        }
     }
 }
 
@@ -345,11 +342,16 @@ pub fn shed_record(ctx: &ShardCtx, k: &[u8]) {
         Some(p) if p.tag == Tag::ZsetMember as u8 => {
             marekvs_engine::cmd::zset::drop_member_record(ctx, p.userkey, p.suffix)
         }
-        Some(p) if p.tag == Tag::ListElem as u8 => {
+        Some(p) => {
             store::del_raw(ctx, k);
+            // Dropping a collection head can unmask elements its delete clock
+            // hid, so no cached range of this key holds any more.
             marekvs_engine::cmd::list::invalidate_hint(ctx, p.userkey);
+            for tag in [Tag::SetMember, Tag::StreamEntry, Tag::ZsetScore] {
+                store::clear_pop_hint(ctx, &ikey::collection_prefix(tag, p.userkey));
+            }
         }
-        _ => store::del_raw(ctx, k),
+        None => store::del_raw(ctx, k),
     }
 }
 

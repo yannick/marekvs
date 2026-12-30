@@ -461,6 +461,99 @@ fn resolve_debt_water_marks(high: Option<u64>, low: Option<u64>) -> (u64, u64) {
     (high, low.unwrap_or(4 << 30).min(high - 1))
 }
 
+/// Messages taken off an incoming lane at once, so that a peer's bucket
+/// messages for one partition can be answered together.
+const INCOMING_BATCH: usize = 256;
+
+/// One incoming message, or a run of bucket messages answered by one scan.
+#[derive(Debug)]
+enum Incoming {
+    Msg(PeerMsg),
+    /// `BucketKeys` of one partition.
+    Keys {
+        pid: Pid,
+        no_backfill: bool,
+        buckets: Vec<(u8, Vec<ae::BucketEntry>)>,
+    },
+    /// `RequestKeys` of one partition.
+    Request {
+        pid: Pid,
+        buckets: Vec<(u8, Vec<u64>)>,
+    },
+}
+
+/// Drain `batch`, joining each peer's consecutive `BucketKeys` (and
+/// `RequestKeys`) for one partition. A peer sends one message per differing
+/// bucket, and each used to cost a scan of the whole partition: up to 256 scans
+/// to repair one partition, every round for a partition under steady writes.
+///
+/// A peer's own messages keep their order; only messages of other peers may be
+/// overtaken, and the lanes promise nothing across peers.
+fn coalesce_buckets(batch: &mut Vec<(NodeId, PeerMsg)>) -> Vec<(NodeId, Incoming)> {
+    let mut out: Vec<(NodeId, Incoming)> = Vec::with_capacity(batch.len());
+    let mut last: HashMap<NodeId, usize> = HashMap::new();
+    for (peer, msg) in batch.drain(..) {
+        let prev = last.get(&peer).map(|i| &mut out[*i].1);
+        let next = match (msg, prev) {
+            (
+                PeerMsg::BucketKeys {
+                    pid,
+                    bucket,
+                    entries,
+                    no_backfill,
+                },
+                Some(Incoming::Keys {
+                    pid: p,
+                    no_backfill: n,
+                    buckets,
+                }),
+            ) if *p == pid && *n == no_backfill => {
+                buckets.push((bucket, entries));
+                continue;
+            }
+            (
+                PeerMsg::RequestKeys {
+                    pid,
+                    bucket,
+                    ikey_hashes,
+                },
+                Some(Incoming::Request { pid: p, buckets }),
+            ) if *p == pid => {
+                buckets.push((bucket, ikey_hashes));
+                continue;
+            }
+            (
+                PeerMsg::BucketKeys {
+                    pid,
+                    bucket,
+                    entries,
+                    no_backfill,
+                },
+                _,
+            ) => Incoming::Keys {
+                pid,
+                no_backfill,
+                buckets: vec![(bucket, entries)],
+            },
+            (
+                PeerMsg::RequestKeys {
+                    pid,
+                    bucket,
+                    ikey_hashes,
+                },
+                _,
+            ) => Incoming::Request {
+                pid,
+                buckets: vec![(bucket, ikey_hashes)],
+            },
+            (msg, _) => Incoming::Msg(msg),
+        };
+        last.insert(peer, out.len());
+        out.push((peer, next));
+    }
+    out
+}
+
 /// Refresh even clean cached AE roots this often: ondadb's TTL backstop
 /// purges expired records/tombstones WITHOUT a commit hook, so a purely
 /// dirty-driven cache could hold a stale root forever on a quiescent pid.
@@ -2949,6 +3042,19 @@ impl ReplEngine {
                 }
             }
         }
+        self.partition_root_scan(pid)
+            .await
+            .map(|(root, generation, digests)| (root, generation, Some(digests)))
+    }
+
+    fn cache_root(&self, pid: Pid, root: u64, generation: u64) {
+        self.ae_roots
+            .lock()
+            .insert(pid, (root, generation, Instant::now()));
+    }
+
+    /// Compute the root by a scan, whatever is cached, and cache it.
+    async fn partition_root_scan(&self, pid: Pid) -> ae::AeResult<(u64, u64, Vec<u64>)> {
         // Clear BEFORE scanning: writes landing mid-scan re-mark the pid,
         // so an invalidation can never be lost (worst case: one extra scan).
         self.ae_dirty.lock().remove(&pid);
@@ -2970,11 +3076,9 @@ impl ReplEngine {
                     return Err(e);
                 }
             };
-        self.ae_roots
-            .lock()
-            .insert(pid, (root, generation, Instant::now()));
+        self.cache_root(pid, root, generation);
         self.engine.metrics.ae_digest_scans_total.inc();
-        Ok((root, generation, Some(digests)))
+        Ok((root, generation, digests))
     }
 
     // ------------------------------------------------------------------
@@ -2983,13 +3087,182 @@ impl ReplEngine {
 
     fn spawn_incoming(self: Arc<Self>, mut rx: mpsc::Receiver<(NodeId, PeerMsg)>) {
         tokio::spawn(async move {
-            while let Some((peer, msg)) = rx.recv().await {
-                self.handle(peer, msg).await;
+            let mut batch = Vec::with_capacity(INCOMING_BATCH);
+            while rx.recv_many(&mut batch, INCOMING_BATCH).await > 0 {
+                for (peer, msg) in coalesce_buckets(&mut batch) {
+                    self.handle(peer, msg).await;
+                }
             }
         });
     }
 
-    async fn handle(self: &Arc<Self>, peer: NodeId, msg: PeerMsg) {
+    async fn handle(self: &Arc<Self>, peer: NodeId, msg: Incoming) {
+        match msg {
+            Incoming::Msg(msg) => self.handle_msg(peer, msg).await,
+            Incoming::Keys { pid, .. } | Incoming::Request { pid, .. }
+                if pid >= marekvs_core::PARTITIONS as Pid =>
+            {
+                tracing::warn!(peer, "ignoring peer message with invalid partition");
+            }
+            Incoming::Keys {
+                pid,
+                no_backfill,
+                buckets,
+            } => {
+                self.handle_bucket_keys(peer, pid, buckets, no_backfill)
+                    .await
+            }
+            Incoming::Request { pid, buckets } => {
+                self.handle_request_keys(peer, pid, buckets).await
+            }
+        }
+    }
+
+    /// Compare a peer's entries for the differing buckets of `pid` with ours:
+    /// push what we hold newer, request what it does.
+    async fn handle_bucket_keys(
+        &self,
+        peer: NodeId,
+        pid: Pid,
+        buckets: Vec<(u8, Vec<ae::BucketEntry>)>,
+        no_backfill: bool,
+    ) {
+        // Stranded exchange: never GROW the non-owner's cache, but DO refresh
+        // records it already holds (it offered them). A stale non-owner cache
+        // otherwise serves lease-valid stale reads for up to the 60 s lease —
+        // e.g. a delete it missed while ownership flapped through a partition
+        // (chaos: partition_no_resurrect).
+        let offered: Option<HashSet<u64>> = no_backfill.then(|| {
+            let entries = buckets.iter().flat_map(|(_, e)| e);
+            entries.map(|(h, _, _)| *h).collect()
+        });
+        let Ok(diffs) = ae::diff_buckets(&self.store, pid, buckets).await else {
+            // A partial diff both under-pushes and over-requests; the
+            // next round recomputes it from a complete scan.
+            self.engine.metrics.ae_scan_failures_total.inc();
+            return;
+        };
+        // Never push what a quarantined node holds (see `quarantined`), nor a
+        // partition a forced seed finish could not purge: only pull what it
+        // lacks.
+        let may_push = !(self.quarantined() || self.seed_unpurged(pid));
+        let mut push = Vec::new();
+        for diff in diffs {
+            if may_push {
+                push.extend(diff.push);
+            }
+            if !diff.want.is_empty() {
+                self.mesh.send_ctl(
+                    peer,
+                    PeerMsg::RequestKeys {
+                        pid,
+                        bucket: diff.bucket,
+                        ikey_hashes: diff.want,
+                    },
+                );
+            }
+        }
+        if let Some(offered) = offered {
+            push.retain(|op| offered.contains(&xxhash_rust::xxh3::xxh3_64(&op.ikey)));
+        }
+        if !push.is_empty() {
+            self.send_repair_ops(peer, pid, push);
+        }
+    }
+
+    /// Serve the records a peer asked for after comparing buckets.
+    async fn handle_request_keys(&self, peer: NodeId, pid: Pid, buckets: Vec<(u8, Vec<u64>)>) {
+        // The rejoin branch below DELETES every record in `ops`, and the
+        // serve branch treats it as the complete answer to the peer's
+        // request. A partial scan must reach neither.
+        let rejoin_drop = || {
+            let (rejoin_active, rejoin_home) = {
+                let r = self.rejoin.lock();
+                (r.active, r.unsynced.contains(&pid))
+            };
+            (
+                rejoin_active,
+                rejoin_active && rejoin_home && self.cluster.future_co_owners(pid).contains(&peer),
+            )
+        };
+        // Evidence for the rejoin deletion is read on the shard, never
+        // through a view; serving may use one.
+        let mode = if rejoin_drop().1 {
+            ae::ReadMode::OnShard
+        } else {
+            ae::ReadMode::Auto
+        };
+        let Ok(ops) = ae::records_by_hash(&self.store, pid, &buckets, mode).await else {
+            self.engine.metrics.ae_scan_failures_total.inc();
+            return;
+        };
+        let (rejoin_active, drop_extras) = rejoin_drop();
+        if drop_extras && mode != ae::ReadMode::OnShard {
+            // The rejoin state changed under the read (it never
+            // starts mid-run today). Answer nothing; the co-owner
+            // asks again next round and the read is then on-shard.
+            return;
+        }
+        if drop_extras {
+            // gc_grace rejoin: every record our CO-OWNER requests
+            // from an unsynced home partition is dropped
+            // UNCONDITIONALLY (Cassandra's down-past-gc_grace rule).
+            // A node down longer than gc_grace received nothing while
+            // down, so everything it holds predates its crash; the
+            // co-owner had the whole outage to converge and is
+            // authoritative. A record it lacks (hence requests) is
+            // either a replicated-then-deleted resurrection or a
+            // never-shipped write forfeit by the rule — both drop.
+            //
+            // (An earlier HLC-vs-last-heartbeat gate left records
+            // written in the seconds between the final heartbeat and
+            // the crash neither dropped nor served — the partition
+            // root then never re-matched and the rejoin hung forever.
+            // The co-owner restriction is what makes unconditional
+            // drop safe: any OTHER requester — e.g. a crash-era owner
+            // still re-replicating — legitimately lacks most of the
+            // partition and is refused below WITHOUT deletion.)
+            let mut dropped = 0u64;
+            for op in ops {
+                let ik = op.ikey;
+                let shed = self
+                    .store
+                    .run(pid, move |ctx| {
+                        let _g = store::suppress_commit_hook();
+                        // With the record's node-local derived state:
+                        // a plain delete left a zset member's score
+                        // index entry behind for good.
+                        seed::shed_record(ctx, &ik);
+                        // A failed read fenced the delete.
+                        !store::fault::job_failed()
+                    })
+                    .await;
+                dropped += u64::from(shed);
+            }
+            if dropped > 0 {
+                self.engine
+                    .metrics
+                    .rejoin_dropped_records_total
+                    .inc_by(dropped);
+                tracing::info!(pid, dropped, "rejoin: dropped stale extra records");
+            }
+        } else if rejoin_active {
+            // While rejoining, NEVER serve records to anyone else:
+            // - home pids to a non-co-owner (e.g. a crash-era owner
+            //   being re-replicated): our records may be stale
+            //   post-gc_grace state — serving them is the
+            //   resurrection vector via a third party. Refuse, but
+            //   do NOT delete (only the co-owner's want-set is
+            //   proof of "extras only we hold").
+            // - non-home stranded data: refuse but keep — it may be
+            //   the last copy of validly-unshipped writes. (After
+            //   Active, stranded-AE resumes; documented residual.)
+        } else if !ops.is_empty() {
+            self.send_repair_ops(peer, pid, ops);
+        }
+    }
+
+    async fn handle_msg(self: &Arc<Self>, peer: NodeId, msg: PeerMsg) {
         // Wire pids are u16, but runtime arrays contain exactly 4096 entries.
         // Drop malformed frames before any generation or placement lookup.
         if !valid_message_partition(&msg) {
@@ -3281,8 +3554,15 @@ impl ReplEngine {
                     // a cached root needs a second scan.
                     let digests = match fresh {
                         Some(d) => d,
-                        None => match ae::bucket_digests(&self.store, pid).await {
-                            Ok(d) => d,
+                        None => match self.partition_root_scan(pid).await {
+                            // The cached root was out of date, not the
+                            // partition: the storage TTL purges records
+                            // without marking it dirty.
+                            Ok((fresh, _, _)) if fresh == root => {
+                                self.mesh.send_ctl(peer, PeerMsg::MerkleRootMatch { pid });
+                                return;
+                            }
+                            Ok((_, _, digests)) => digests,
                             Err(_) => {
                                 self.engine.metrics.ae_scan_failures_total.inc();
                                 return;
@@ -3309,13 +3589,17 @@ impl ReplEngine {
                 // that differs, from one view: the entries always agree with
                 // the digests that selected them, and a divergent partition
                 // costs at most two scans instead of one per bucket.
-                let Ok((_, differing)) =
+                let Ok(((ours, differing), generation)) =
                     ae::digests_and_entries(&self.store, pid, digests, ae::AE_ENTRY_BUFFER_MAX)
                         .await
                 else {
                     self.engine.metrics.ae_scan_failures_total.inc();
                     return;
                 };
+                // Newer than whatever root we offered: a storage TTL purge
+                // leaves the cached one out of date without marking it dirty,
+                // and it would mismatch every round until it aged out.
+                self.cache_root(pid, ae::root_of(&ours), generation);
                 // A delayed gained partition is offered push-only, like
                 // stranded data: refresh what we hold, never backfill.
                 let we_own =
@@ -3338,149 +3622,8 @@ impl ReplEngine {
                     );
                 }
             }
-            PeerMsg::BucketKeys {
-                pid,
-                bucket,
-                entries,
-                no_backfill,
-            } => {
-                let Ok((mut push, want)) =
-                    ae::diff_bucket(&self.store, pid, bucket, &entries).await
-                else {
-                    // A partial diff both under-pushes and over-requests; the
-                    // next round recomputes it from a complete scan.
-                    self.engine.metrics.ae_scan_failures_total.inc();
-                    return;
-                };
-                if self.quarantined() || self.seed_unpurged(pid) {
-                    // Never push what a quarantined node holds (see
-                    // `quarantined`), nor a partition a forced seed finish
-                    // could not purge: only pull what it lacks.
-                    push.clear();
-                }
-                if no_backfill {
-                    // Stranded exchange: never GROW the non-owner's cache,
-                    // but DO refresh records it already holds (it offered
-                    // them). A stale non-owner cache otherwise serves
-                    // lease-valid stale reads for up to the 60 s lease —
-                    // e.g. a delete it missed while ownership flapped
-                    // through a partition (chaos: partition_no_resurrect).
-                    let offered: std::collections::HashSet<u64> =
-                        entries.iter().map(|(h, _, _)| *h).collect();
-                    push.retain(|op| offered.contains(&xxhash_rust::xxh3::xxh3_64(&op.ikey)));
-                }
-                if !push.is_empty() {
-                    self.send_repair_ops(peer, pid, push);
-                }
-                if !want.is_empty() {
-                    self.mesh.send_ctl(
-                        peer,
-                        PeerMsg::RequestKeys {
-                            pid,
-                            bucket,
-                            ikey_hashes: want,
-                        },
-                    );
-                }
-            }
-            PeerMsg::RequestKeys {
-                pid,
-                bucket,
-                ikey_hashes,
-            } => {
-                // The rejoin branch below DELETES every record in `ops`, and the
-                // serve branch treats it as the complete answer to the peer's
-                // request. A partial scan must reach neither.
-                let rejoin_drop = || {
-                    let (rejoin_active, rejoin_home) = {
-                        let r = self.rejoin.lock();
-                        (r.active, r.unsynced.contains(&pid))
-                    };
-                    (
-                        rejoin_active,
-                        rejoin_active
-                            && rejoin_home
-                            && self.cluster.future_co_owners(pid).contains(&peer),
-                    )
-                };
-                // Evidence for the rejoin deletion is read on the shard, never
-                // through a view; serving may use one.
-                let mode = if rejoin_drop().1 {
-                    ae::ReadMode::OnShard
-                } else {
-                    ae::ReadMode::Auto
-                };
-                let Ok(ops) =
-                    ae::records_by_hash(&self.store, pid, bucket, &ikey_hashes, mode).await
-                else {
-                    self.engine.metrics.ae_scan_failures_total.inc();
-                    return;
-                };
-                let (rejoin_active, drop_extras) = rejoin_drop();
-                if drop_extras && mode != ae::ReadMode::OnShard {
-                    // The rejoin state changed under the read (it never
-                    // starts mid-run today). Answer nothing; the co-owner
-                    // asks again next round and the read is then on-shard.
-                    return;
-                }
-                if drop_extras {
-                    // gc_grace rejoin: every record our CO-OWNER requests
-                    // from an unsynced home partition is dropped
-                    // UNCONDITIONALLY (Cassandra's down-past-gc_grace rule).
-                    // A node down longer than gc_grace received nothing while
-                    // down, so everything it holds predates its crash; the
-                    // co-owner had the whole outage to converge and is
-                    // authoritative. A record it lacks (hence requests) is
-                    // either a replicated-then-deleted resurrection or a
-                    // never-shipped write forfeit by the rule — both drop.
-                    //
-                    // (An earlier HLC-vs-last-heartbeat gate left records
-                    // written in the seconds between the final heartbeat and
-                    // the crash neither dropped nor served — the partition
-                    // root then never re-matched and the rejoin hung forever.
-                    // The co-owner restriction is what makes unconditional
-                    // drop safe: any OTHER requester — e.g. a crash-era owner
-                    // still re-replicating — legitimately lacks most of the
-                    // partition and is refused below WITHOUT deletion.)
-                    let mut dropped = 0u64;
-                    for op in ops {
-                        let ik = op.ikey;
-                        let shed = self
-                            .store
-                            .run(pid, move |ctx| {
-                                let _g = store::suppress_commit_hook();
-                                // With the record's node-local derived state:
-                                // a plain delete left a zset member's score
-                                // index entry behind for good.
-                                seed::shed_record(ctx, &ik);
-                                // A failed read fenced the delete.
-                                !store::fault::job_failed()
-                            })
-                            .await;
-                        dropped += u64::from(shed);
-                    }
-                    if dropped > 0 {
-                        self.engine
-                            .metrics
-                            .rejoin_dropped_records_total
-                            .inc_by(dropped);
-                        tracing::info!(pid, dropped, "rejoin: dropped stale extra records");
-                    }
-                } else if rejoin_active {
-                    // While rejoining, NEVER serve records to anyone else:
-                    // - home pids to a non-co-owner (e.g. a crash-era owner
-                    //   being re-replicated): our records may be stale
-                    //   post-gc_grace state — serving them is the
-                    //   resurrection vector via a third party. Refuse, but
-                    //   do NOT delete (only the co-owner's want-set is
-                    //   proof of "extras only we hold").
-                    // - non-home stranded data: refuse but keep — it may be
-                    //   the last copy of validly-unshipped writes. (After
-                    //   Active, stranded-AE resumes; documented residual.)
-                } else if !ops.is_empty() {
-                    self.send_repair_ops(peer, pid, ops);
-                }
-            }
+            // Always joined into `Incoming` by `coalesce_buckets`.
+            PeerMsg::BucketKeys { .. } | PeerMsg::RequestKeys { .. } => {}
             PeerMsg::RepairOps { pid, ops } => {
                 self.engine
                     .metrics
@@ -3667,12 +3810,6 @@ impl ReplEngine {
                 marekvs_engine::cmd::zset::apply_member_record(ctx, &userkey, &suffix, &op.value);
             } else {
                 store::write_merged(ctx, &op.ikey, &op.value);
-                // List elements carry a node-local head/tail position hint
-                // that write_merged does not maintain; drop it so the next
-                // local list op re-derives the range including this record.
-                if tag == b'q' {
-                    marekvs_engine::cmd::list::invalidate_hint(ctx, &userkey);
-                }
             }
             // A storage fault left the record unapplied (never applied
             // against a false "absent": the fault scope fenced the
@@ -3733,9 +3870,6 @@ impl ReplEngine {
                         );
                     } else {
                         store::write_merged(ctx, &op.ikey, &op.value);
-                        if p.tag == b'q' {
-                            marekvs_engine::cmd::list::invalidate_hint(ctx, p.userkey);
-                        }
                     }
                     if store::fault::job_failed() {
                         failed += 1;
@@ -5416,7 +5550,7 @@ mod bootstrap_stream_tests {
             .unwrap();
         tokio::time::timeout(
             Duration::from_secs(2),
-            repl.handle(2, PeerMsg::BootstrapReq { pid: PID }),
+            repl.handle_msg(2, PeerMsg::BootstrapReq { pid: PID }),
         )
         .await
         .expect("BootstrapReq handling blocked the lane task");
@@ -5434,6 +5568,61 @@ mod bootstrap_stream_tests {
                 .unwrap();
             saw_done = matches!(msg, PeerMsg::BootstrapDone { .. });
         }
+    }
+
+    /// A run of one peer's bucket messages for one partition becomes one
+    /// scan; a peer's own order is kept.
+    #[test]
+    fn bucket_messages_are_joined_per_peer_and_partition() {
+        let keys = |pid, bucket, no_backfill| PeerMsg::BucketKeys {
+            pid,
+            bucket,
+            entries: vec![(bucket as u64, 1, 1)],
+            no_backfill,
+        };
+        let want = |pid, bucket| PeerMsg::RequestKeys {
+            pid,
+            bucket,
+            ikey_hashes: vec![bucket as u64],
+        };
+        let mut batch = vec![
+            (2, keys(7, 1, false)),
+            (3, keys(7, 9, false)), // another peer in between
+            (2, keys(7, 2, false)),
+            (2, keys(7, 3, true)), // other mode
+            (2, keys(8, 4, true)), // other partition
+            (2, want(8, 5)),
+            (2, want(8, 6)),
+            (2, PeerMsg::MerkleRootMatch { pid: 8 }),
+            (2, want(8, 7)), // not joined across another message
+        ];
+        let got: Vec<String> = coalesce_buckets(&mut batch)
+            .into_iter()
+            .map(|(peer, m)| match m {
+                Incoming::Keys { pid, buckets, .. } => {
+                    let b: Vec<u8> = buckets.iter().map(|(b, _)| *b).collect();
+                    format!("{peer} keys {pid} {b:?}")
+                }
+                Incoming::Request { pid, buckets } => {
+                    let b: Vec<u8> = buckets.iter().map(|(b, _)| *b).collect();
+                    format!("{peer} want {pid} {b:?}")
+                }
+                Incoming::Msg(_) => format!("{peer} msg"),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "2 keys 7 [1, 2]",
+                "3 keys 7 [9]",
+                "2 keys 7 [3]",
+                "2 keys 8 [4]",
+                "2 want 8 [5, 6]",
+                "2 msg",
+                "2 want 8 [7]",
+            ]
+        );
+        assert!(batch.is_empty());
     }
 
     /// Seed-sync serving walks the partition and paces itself, so it too runs
@@ -5466,7 +5655,7 @@ mod bootstrap_stream_tests {
             .unwrap();
         tokio::time::timeout(
             Duration::from_secs(2),
-            repl.handle(2, PeerMsg::SeedSyncReq { pid: PID, id: 5 }),
+            repl.handle_msg(2, PeerMsg::SeedSyncReq { pid: PID, id: 5 }),
         )
         .await
         .expect("SeedSyncReq handling blocked the lane task");

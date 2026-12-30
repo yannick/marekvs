@@ -341,3 +341,64 @@ async fn move_ops() {
         ["b", "a"]
     );
 }
+
+/// Apply records another node wrote, the way replication does.
+async fn remote(e: &Arc<Engine>, key: &[u8], recs: Vec<(u64, Option<&'static [u8]>)>) {
+    use marekvs_core::envelope::{Envelope, RecordType};
+    let k = key.to_vec();
+    e.store
+        .run_key(key, move |ctx| {
+            for (pos, val) in recs {
+                let hlc = ctx.hlc.now();
+                let rec = match val {
+                    Some(v) => Envelope::new(RecordType::List, hlc, 9).encode_with(v),
+                    None => Envelope::tombstone(RecordType::List, hlc, 9).encode_with(&[]),
+                };
+                let ik = marekvs_core::ikey::list_elem_key(&k, pos);
+                assert!(marekvs_engine::store::write_merged(ctx, &ik, &rec));
+            }
+        })
+        .await;
+}
+
+// The cached head/tail range must stay true when other nodes push and pop: it
+// is widened by their pushes and moves past what they popped, at both ends.
+#[tokio::test]
+async fn cached_range_follows_remote_pushes_and_pops() {
+    use marekvs_core::ikey::list_pos_nth;
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine_in(dir.path());
+    let args = a(&[b"RPUSH", b"l", b"a", b"b", b"c", b"d"]);
+    assert_eq!(int(list::push(&e, &args, false, false).await), 4);
+    let nth = |i| list_pos_nth(i, 3);
+
+    // Another node pops both ends.
+    remote(&e, b"l", vec![(nth(0), None), (nth(3), None)]).await;
+    assert_eq!(
+        bulk(list::pop(&e, &a(&[b"RPOP", b"l"]), false).await),
+        Some(b"c".to_vec())
+    );
+    assert_eq!(
+        bulk(list::pop(&e, &a(&[b"LPOP", b"l"]), true).await),
+        Some(b"b".to_vec())
+    );
+    assert_eq!(bulk(list::pop(&e, &a(&[b"LPOP", b"l"]), true).await), None);
+
+    // Known empty here; another node pushes outside the old range, both sides.
+    let before = nth(0) - 5 * marekvs_core::ikey::LIST_POS_STRIDE;
+    remote(&e, b"l", vec![(nth(20), Some(b"y")), (before, Some(b"x"))]).await;
+    list::push(&e, &a(&[b"RPUSH", b"l", b"z"]), false, false).await;
+    assert_eq!(
+        strs(arr(
+            list::lrange(&e, &a(&[b"LRANGE", b"l", b"0", b"-1"])).await
+        )),
+        ["x", "y", "z"]
+    );
+    for want in [b"x", b"y", b"z"] {
+        assert_eq!(
+            bulk(list::pop(&e, &a(&[b"LPOP", b"l"]), true).await),
+            Some(want.to_vec())
+        );
+    }
+    assert_eq!(bulk(list::pop(&e, &a(&[b"LPOP", b"l"]), true).await), None);
+}
