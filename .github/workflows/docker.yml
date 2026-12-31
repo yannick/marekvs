@@ -171,6 +171,10 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
+          # metadata-action adds `latest` on semver tags by default, which made
+          # the debug image race the production one for it on every release.
+          flavor: |
+            latest=false
           tags: |
             type=raw,value=debug,enable={{is_default_branch}}
             type=sha,prefix=debug-sha-
